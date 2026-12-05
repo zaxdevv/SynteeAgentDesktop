@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { Provider } from '../../../../../shared/types'
 import DialogShell from './DialogShell'
 import CodexAuthPanel from './CodexAuthPanel'
+import { localInferenceUrl } from '../../../../../shared/localInference'
 
 type Props = { provider: Provider; onClose: () => void; onSaved: () => Promise<void> }
 const requiredKey = (id: string) => id === 'opencode' || id === 'opencode-go'
@@ -10,6 +11,7 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
   const anonymous = provider.id === 'opencode-free'
   // ChatGPT-подписка: API-ключ не нужен, вход — OAuth/импорт из Codex CLI.
   const isCodex = provider.type === 'openai-codex'
+  const isLocalPreset = provider.type === 'lm-studio' || provider.type === 'llama-cpp'
   const [name, setName] = useState(provider.name)
   const [baseUrl, setBaseUrl] = useState(provider.baseUrl)
   const [keys, setKeys] = useState<string[]>(
@@ -25,7 +27,7 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [testResult, setTestResult] = useState('')
-  const validKeys = keys.map((k) => k.trim()).filter(Boolean)
+  const validKeys = [...new Set(keys.map(key => key.trim()).filter(Boolean))]
   const validate = () => {
     if (!name.trim()) return 'Введите название провайдера.'
     try {
@@ -38,6 +40,8 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
       return 'Для OpenCode требуется API-ключ.'
     if (isCodex && !baseUrl.trim().startsWith('https://'))
       return 'ChatGPT-провайдер должен использовать https.'
+    if (isLocalPreset && !localInferenceUrl(baseUrl.trim()))
+      return 'Укажите адрес сервера на этом ПК.'
     return ''
   }
   const draft = (): Provider => ({
@@ -139,6 +143,11 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
         {provider.id === 'ollama' && (
           <p className="provider-dialog-hint">URL локального сервера Ollama.</p>
         )}
+        {isLocalPreset && (
+          <p className="provider-dialog-hint">{provider.type === 'lm-studio'
+            ? 'Syntee автоматически обновляет каталог запущенного сервера LM Studio. Если включена авторизация, укажите API-токен.'
+            : 'Запустите локальный сервер, затем загрузите список моделей. Ключ нужен, если на сервере включена авторизация.'}</p>
+        )}
         {isCodex && (
           <CodexAuthPanel onConnected={connectedRefresh} />
         )}
@@ -156,10 +165,10 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
         {!anonymous && !isCodex && (
           <>
             <span className="provider-form-label">
-              API keys{' '}
-              {keys.length > 1 && (
+              Ключи API{' '}
+              {validKeys.length > 1 && (
                 <span className="provider-form-rr-badge">
-                  round-robin · {validKeys.length} ключей
+                  Автопереключение · {validKeys.length}
                 </span>
               )}
             </span>
@@ -169,6 +178,9 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
                   <input
                     className="provider-form-input provider-key-input"
                     type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-label={`Ключ API ${i + 1}`}
                     value={key}
                     placeholder={`API key ${i + 1}`}
                     onChange={(e) =>
@@ -180,7 +192,7 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
                       type="button"
                       className="provider-key-remove"
                       onClick={() => setKeys((old) => old.filter((_, n) => n !== i))}
-                      aria-label="Удалить ключ"
+                      aria-label={`Удалить ключ ${i + 1}`}
                     >
                       ×
                     </button>

@@ -5,11 +5,13 @@ export const AGENT_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'spawn_agent',
-      description: 'Launch a sub-agent for a subtask with a clean context. Blocks the turn until completion, returns a full summary (what was done, changed files, diffs, executed commands — NOT truncated). For 2+ genuinely independent areas, prefer 2+ spawn_agent calls in the SAME assistant response so they run in parallel; for large multi-module tasks normally launch 2-3 specialized agents. maxParallelSubAgents is only a concurrency ceiling, not a target. Use your own tools for small local or strictly sequential tasks. The sub-agent already gets the parent context, so do not duplicate it. The task must be self-contained. Up to the configured maximum agents can run in parallel, then a queue.',
+      description: 'Delegate an independent subtask. Send several spawn calls together to run them in parallel. Use background=true to continue working before the result, and local=true for a short text-only task on a configured local model.',
       parameters: {
         type: 'object',
         properties: {
-          task: { type: 'string', description: 'A detailed description of the task for the sub-agent' },
+          task: { type: 'string', description: 'Self-contained task with relevant files, findings, user constraints, expected result and verification. Parent chat history is not copied.' },
+          background: { type: 'boolean', description: 'Return the agent ID immediately. For cloud background jobs use a read-only role (researcher by default). Wait only when you need the result.' },
+          local: { type: 'boolean', description: 'Use the configured on-device model, with the selected role. Include the needed source text unless local workspace reads are enabled for researcher or reviewer.' },
           role: {
             type: 'string',
             enum: ['researcher', 'deep-researcher', 'editor', 'implementer', 'reviewer'],
@@ -25,10 +27,11 @@ export const AGENT_TOOL_SCHEMAS = [
     type: 'function' as const,
     function: {
       name: 'get_agent_status',
-      description: 'Check the status of a sub-agent — whether it is active, what it is doing now, how many steps it has done. Use rarely — spawn_agent waits for completion itself. Useful only for UI or to check the progress of an already-finished agent.',
+      description: 'Get a subagent status and its result when available. Use wait=true when your next action depends on it. Avoid repeated polling.',
       parameters: {
         type: 'object',
         properties: {
+          wait: { type: 'boolean', description: 'Wait for completion of this background subagent.' },
           agent_id: { type: 'string', description: 'Sub-agent ID from the [AGENT:id] marker' },
         },
         required: ['agent_id'],

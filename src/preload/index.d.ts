@@ -749,6 +749,10 @@ declare const synteeAPI: {
         children: (parentId: string) => Promise<any>;
         clearChat: (chatId: string) => Promise<any>;
         getSettings: () => Promise<any>;
+        loadLocalModel: (role: string) => Promise<{
+            model: string;
+            contextLength?: number;
+        }>;
         setSettings: (s: unknown) => Promise<any>;
         getPermissions: () => Promise<any>;
         setAutoPermissions: (auto: unknown) => Promise<any>;
@@ -799,6 +803,7 @@ declare const synteeAPI: {
     };
     providers: {
         getAll: () => Promise<any>;
+        lmStudioStatus: () => Promise<boolean>;
         save: (provider: unknown) => Promise<any>;
         delete: (id: string) => Promise<any>;
         testKey: (providerId: string, provider?: unknown) => Promise<any>;

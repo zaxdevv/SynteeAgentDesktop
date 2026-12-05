@@ -1,8 +1,7 @@
-import { Watcher, type WatcherTrigger, hashContext } from '../../core/agent/watcher'
+import { Watcher, type WatcherTrigger, hashContext, watcherQuery } from '../../core/agent/watcher'
 import { DEFAULT_ASSISTANTS_SETTINGS, type AssistantsSettings, type AssistantsWeights, type HintCandidate, type AssistantLogEntry, type AgentStatsMap, ASSISTANTS_LOG_MAX_ENTRIES, ASSISTANTS_LOG_RETENTION_MS } from '../../shared/assistants'
 import { log, isPrivateLogContext, withLogPrivacy } from '../../core/logger'
 import { judgeDrift, distillSession } from './llmClient'
-import { getServerState } from './llmServer'
 import { saveMemoryItem, decayAutoFacts } from '../../core/memory/MemoryStore'
 import { getMemorySettings } from '../../core/memory/globalMemorySettings'
 import { sidecarSemanticSearch, resolveSemanticModelPaths } from '../../core/sidecar/sidecarClient'
@@ -18,6 +17,8 @@ interface ActiveAssistant {
   projectId?: string
   incognito?: boolean
   memoryAllowed?: boolean
+  parentChatId?: string
+  canLoadSkills?: boolean
   recentTriggers: Set<string>
   controller: AbortController
   /** Последний известный круг рана и ревизия задачи (steer). События с
@@ -240,7 +241,7 @@ export function updateAssistantsSettings(patch: Partial<AssistantsSettings>): As
     for (const chatId of [...archivistJobs.keys()]) cancelArchivistJob(chatId, 'роль выключена')
   }
   for (const a of active.values()) {
-    a.settings = scopedSettings(a.memoryAllowed)
+    a.settings = scopedSettings(a)
     if (!globalSettings.enabled || advisorySettingsChanged) a.controller.abort()
     if (globalSettings.enabled && a.controller.signal.aborted) a.controller = new AbortController()
     a.watcher.updateSettings(a.settings)
@@ -263,6 +264,7 @@ function applyModelSize(): void {
   localModels.setCtxSetting(globalSettings.ctxSize)
   // Устройство (auto/cpu/gpu) — тоже аргумент запуска; смена рестартит сервер.
   localModels.setDevice(globalSettings.device)
+  localModels.setIdleTimeout(globalSettings.idleTimeoutMinutes)
 }
 
 export type { SetupProgress }
@@ -281,59 +283,65 @@ export async function downloadAndStart(): Promise<{ ok: boolean; error?: string 
 export { getServerState } from './llmServer'
 export { detectModelSize, isModelDownloaded, getModelPath } from './modelManager'
 
-// После idle-выгрузки сервер поднимается лениво на первом же событии агента.
-function serverReady(): boolean {
-  if (!globalSettings.enabled) return false
-  if (getServerState() === 'ready') return true
-  void localModels.ensureReady()
-  return false
+// All callers share the runtime startup. Cancellation retires only this job.
+async function serverReadyOrWake(signal: AbortSignal): Promise<boolean> {
+  if (!globalSettings.enabled || signal.aborted) return false
+  return new Promise(resolve => {
+    const finish = (ready: boolean) => {
+      signal.removeEventListener('abort', abort)
+      resolve(ready)
+    }
+    const abort = () => finish(false)
+    signal.addEventListener('abort', abort, { once: true })
+    void localModels.ensureReady().then(
+      ready => finish(ready && globalSettings.enabled && !signal.aborted),
+      () => finish(false),
+    )
+  })
 }
 
-// Ожидание холодного старта: serverReady() лениво запускает ensureReady после
-// idle-выгрузки или на старте приложения. Раньше мы не ждали и сразу уходили
-// в fallback — инжектили сырые memory-хинты без LLM-судьи (главный источник
-// мусора у watcher'а). Несколько секунд ожидания для advisory-события ничего
-// не блокируют, а хинт всё равно consumed на следующей границе раунда.
-const SERVER_WAKE_TIMEOUT_MS = 12_000
-async function serverReadyOrWake(signal?: AbortSignal): Promise<boolean> {
-  if (signal?.aborted) return false
-  if (serverReady()) return true
-  const deadline = Date.now() + SERVER_WAKE_TIMEOUT_MS
-  while (Date.now() < deadline) {
-    if (!globalSettings.enabled || signal?.aborted) return false
-    // 'error' — сервер упал окончательно (исчерпал рестарты): ждём зря.
-    if (localModels.getState() === 'error') return false
-    await new Promise(r => setTimeout(r, 400))
-    if (!signal?.aborted && serverReady()) return true
+function scopedSettings(opts: { memoryAllowed?: boolean; parentChatId?: string; canLoadSkills?: boolean }): AssistantsSettings {
+  if (opts.parentChatId !== undefined) {
+    return {
+      ...globalSettings,
+      archivistEnabled: false,
+      hintBudgetTokens: Math.min(120, globalSettings.hintBudgetTokens),
+      navigatorInterval: Math.max(10, globalSettings.navigatorInterval),
+      sources: {
+        ...globalSettings.sources,
+        memory: opts.memoryAllowed === true && globalSettings.sources.memory,
+        skills: opts.canLoadSkills === true && globalSettings.sources.skills,
+      },
+    }
   }
-  return false
-}
-
-function scopedSettings(memoryAllowed?: boolean): AssistantsSettings {
-  return memoryAllowed === false
+  return opts.memoryAllowed === false
     ? { ...globalSettings, sources: { ...globalSettings.sources, memory: false } }
     : globalSettings
 }
 
-export function attachAssistants(chatId: string, worker: Worker, opts: { projectWorkdir?: string; projectId?: string; incognito?: boolean; memoryAllowed?: boolean } = {}): void {
+export function attachAssistants(chatId: string, worker: Worker, opts: {
+  projectWorkdir?: string; projectId?: string; incognito?: boolean; memoryAllowed?: boolean;
+  parentChatId?: string; canLoadSkills?: boolean
+} = {}): void {
   if (!globalSettings.enabled) {
     log('[Assistants] attach skipped (disabled) chat=%s', chatId)
     return
   }
   const dbPath = dbPathResolver?.() ?? ''
-  const settings = scopedSettings(opts.memoryAllowed)
+  const settings = scopedSettings(opts)
   const watcher = new Watcher(settings, dbPath, { ...opts, chatId })
   active.get(chatId)?.controller.abort()
   const a: ActiveAssistant = {
     watcher, chatId, worker, settings,
     projectId: opts.projectId, incognito: opts.incognito, memoryAllowed: opts.memoryAllowed,
+    parentChatId: opts.parentChatId, canLoadSkills: opts.canLoadSkills,
     recentTriggers: new Set(), controller: new AbortController(),
     round: 0, taskRevision: 0, lastNavigatorRound: -1, lastUsefulRound: -100,
   }
   active.set(chatId, a)
   // Archivist больше не привязан к воркеру (см. agent_archivist): его фоновая
   // задача продолжается после exit и пишет факты в доверенный контекст.
-  worker.once('exit', () => { if (active.get(chatId) === a) detachAssistants(chatId, true) })
+  worker.once('exit', () => { if (active.get(chatId) === a) detachAssistants(chatId, opts.parentChatId === undefined) })
   worker.postMessage({ type: 'assistants_settings', settings })
   log('[Assistants] attached to chat %s (watcher=%s janitor=%s)', chatId, globalSettings.watcherEnabled, globalSettings.janitorEnabled)
 }
@@ -353,12 +361,14 @@ export function detachAssistants(chatId: string, preserveHintHistory = false): v
 }
 
 export function setActiveAssistantMemoryAllowed(chatId: string, allowed: boolean): void {
-  const a = active.get(chatId)
-  if (!a || a.memoryAllowed === allowed) return
-  a.memoryAllowed = allowed
-  a.settings = scopedSettings(allowed)
-  a.watcher.updateSettings(a.settings, allowed)
-  a.worker?.postMessage({ type: 'assistants_settings', settings: a.settings })
+  if (!allowed) cancelArchivistJob(chatId, 'память чата выключена')
+  for (const a of active.values()) {
+    if ((a.chatId !== chatId && a.parentChatId !== chatId) || a.memoryAllowed === allowed) continue
+    a.memoryAllowed = allowed
+    a.settings = scopedSettings(a)
+    a.watcher.updateSettings(a.settings, allowed)
+    a.worker?.postMessage({ type: 'assistants_settings', settings: a.settings })
+  }
 }
 
 export async function onAgentEvent(chatId: string, trigger: WatcherTrigger): Promise<void> {
@@ -374,9 +384,10 @@ async function onAgentEventScoped(chatId: string, trigger: WatcherTrigger): Prom
   try {
     // Only the user's current request and a concrete tool failure can trigger retrieval.
     if (trigger.kind !== 'task_start' && trigger.kind !== 'user_message' && trigger.kind !== 'tool_error') return
+    if (a.parentChatId !== undefined && (injectedHints.get(chatId)?.length ?? 0) >= 2) return
     const revision = a.taskRevision
     const text = trigger.kind === 'tool_error' ? trigger.error : trigger.text
-    const triggerKey = trigger.kind + ':' + hashContext(text.replace(/\s+/g, ' ').trim())
+    const triggerKey = trigger.kind + ':' + hashContext(watcherQuery(text))
     if (a.recentTriggers.has(triggerKey)) return
     a.recentTriggers.add(triggerKey)
     if (a.recentTriggers.size > 24) {
@@ -544,7 +555,12 @@ async function onAssistantEventScoped(chatId: string, evt: Record<string, unknow
   if (Number.isFinite(evtRound)) a.lastNavigatorRound = evtRound
   const signal = a.controller.signal
   const ready = await serverReadyOrWake(signal)
-  if (!ready || !globalSettings.enabled || signal.aborted || !isCurrent(a)) return
+  if (signal.aborted || !isCurrent(a)) return
+  if (!ready) {
+    appendLog({ ts: Date.now(), role: 'navigator', kind: 'skip', detail: 'Локальная модель не запустилась' })
+    bump('navigator', 'skipped')
+    return
+  }
   try {
     await singleflight(`navigator:${chatId}`, signal, async () => {
       if (!a.settings.navigatorEnabled) return
@@ -577,7 +593,7 @@ async function onAssistantEventScoped(chatId: string, evt: Record<string, unknow
  * факт уедет в чужой проект.
  */
 function startArchivistJob(a: ActiveAssistant, evt: Record<string, unknown>): void {
-  if (!a.settings.archivistEnabled || a.incognito) return
+  if (!a.settings.archivistEnabled || a.incognito || a.memoryAllowed === false) return
   const mem = getMemorySettings()
   if (!mem.enabled || !mem.auto || !(a.projectId ? mem.project : mem.global)) {
     appendLog({ ts: Date.now(), role: 'archivist', kind: 'skip', detail: 'память (или авто-запись) выключена — дистилляция пропущена' })
@@ -609,7 +625,12 @@ function startArchivistJob(a: ActiveAssistant, evt: Record<string, unknown>): vo
     const signal = controller.signal
     try {
       const ready = await serverReadyOrWake(signal)
-      if (!ready || signal.aborted) return
+      if (signal.aborted) return
+      if (!ready) {
+        appendLog({ ts: Date.now(), role: 'archivist', kind: 'skip', detail: 'Локальная модель не запустилась' })
+        bump('archivist', 'skipped')
+        return
+      }
       const facts = await distillSession(transcript, files, signal)
       if (signal.aborted || !facts.length) {
         appendLog({ ts: Date.now(), role: 'archivist', kind: 'skip', detail: `0 фактов: модель вернула пустоту/мусор или задача отменена` })

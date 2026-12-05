@@ -24,6 +24,15 @@ export function hashContext(s: string): string {
 
 const MAX_HINTS_PER_TRIGGER = 2
 const MIN_E5_SCORE = 0.65
+const MAX_QUERY_CHARS = 1200
+
+export function watcherQuery(text: string): string {
+  const normalized = text.trim().replace(/\s+/g, ' ')
+  if (normalized.length <= MAX_QUERY_CHARS) return normalized
+  const head = normalized.slice(0, 800).replace(/[\uD800-\uDBFF]$/, '')
+  const tail = normalized.slice(-399).replace(/^[\uDC00-\uDFFF]/, '')
+  return `${head} ${tail}`
+}
 
 export interface WatcherContext {
   projectWorkdir?: string
@@ -164,7 +173,7 @@ export class Watcher {
     if (!beginsTask && trigger.kind !== 'tool_error') return { memory: [], skills: [] }
     // The tool name describes where a failure happened. Match the error itself
     // and require the retrieved excerpt to also match the current user's task.
-    const query = (trigger.kind === 'tool_error' ? trigger.error : trigger.text).slice(0, 500)
+    const query = watcherQuery(trigger.kind === 'tool_error' ? trigger.error : trigger.text)
     const evidence = buildRecallEvidence(query)
     if (beginsTask) {
       this.invalidateSearch()

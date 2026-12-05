@@ -455,3 +455,19 @@
   flex-shrink: 0;
   box-shadow: 0 0 4px rgba(251, 191, 36, 0.5);
 }
+
+.titlebar {
+  background: var(--workspace-lens);
+  border-bottom-color: var(--workspace-edge);
+  box-shadow: inset 0 1px var(--workspace-rim);
+  backdrop-filter: var(--workspace-frost);
+}
+.titlebar .titlebar-tab {
+  position: relative;
+  isolation: isolate;
+  border-radius: 999px;
+}
+.titlebar .titlebar-tab--active,
+.titlebar .titlebar-tab--active:hover { background: transparent; }
+.titlebar .titlebar-right .icon-button,
+.titlebar .titlebar-btn { border-radius: 999px; }

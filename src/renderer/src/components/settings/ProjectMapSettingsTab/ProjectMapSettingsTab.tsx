@@ -35,6 +35,8 @@ export default function ProjectMapSettingsTab() {
   const [mapProject, setMapProject] = useState<ProjectMapProjectStats | null>(null)
   const [device, setDevice] = useState<'auto' | 'cpu' | 'gpu'>('auto')
   const [deviceActive, setDeviceActive] = useState<string | null>(null)
+  const [rebuilds, setRebuilds] = useState<Record<string, number | null>>({})
+  const [rebuildError, setRebuildError] = useState<string | null>(null)
   const lastStatsReload = useRef(0)
 
   const loadStats = useCallback(() => {
@@ -91,15 +93,45 @@ export default function ProjectMapSettingsTab() {
           loadStats()
         }
       }
-      if (!isCodeMapPhaseTerminal(p.phase)) return
+      if (p.phase === 'semantic') return
+      if (p.incremental) {
+        if (isCodeMapPhaseTerminal(p.phase)) loadStats()
+        return
+      }
+      if (!isCodeMapPhaseTerminal(p.phase)) {
+        setRebuilds(prev => ({ ...prev, [p.projectId]: p.percent }))
+        return
+      }
+      setRebuilds(prev => {
+        const next = { ...prev }
+        delete next[p.projectId]
+        return next
+      })
+      if (p.error) setRebuildError(p.error)
       if (t) clearTimeout(t)
       t = setTimeout(loadStats, 400)
     })
     return () => { if (t) clearTimeout(t); unsub() }
   }, [loadStats])
 
+  const rebuild = async (projectId: string) => {
+    setRebuildError(null)
+    setRebuilds(prev => ({ ...prev, [projectId]: null }))
+    try {
+      await window.syntee.projectMap.rebuild(projectId)
+    } catch (error) {
+      setRebuilds(prev => {
+        const next = { ...prev }
+        delete next[projectId]
+        return next
+      })
+      setRebuildError((error as Error).message)
+    }
+  }
+
   const saveEnabled = (v: boolean) => {
     setEnabled(v)
+    if (!v) setRebuilds({})
     void window.syntee.settings.set('projectMapEnabled', v)
   }
   const saveSpeed = (patch: Partial<ProjectMapSpeedSettings>) => {
@@ -181,6 +213,7 @@ export default function ProjectMapSettingsTab() {
       </Group>
 
       <Group id="pmap-projects" icon="chart" title="Проекты" note="Статистика карт и ручная пересборка.">
+        {rebuildError && <p className="pmap-rebuild-error" role="alert">{rebuildError}</p>}
         <div className="pmap-settings-table">
           <div className="pmap-settings-row pmap-settings-row--head">
             <span>Проект</span><span>Статус</span><span>Файлы</span><span>Узлы</span><span>Связи</span><span>Семантика</span><span />
@@ -192,7 +225,8 @@ export default function ProjectMapSettingsTab() {
             // Отсутствующая папка проекта — не «ошибка карты»: подписываем явно,
             // иначе выглядит как сломанный граф (было: две строки «ошибка»).
             const missingDir = s.state === 'error' && (s.error ?? '').includes('не найдена')
-            const stateLabel = missingDir ? 'нет папки' : (STATE_LABELS[s.state] ?? s.state)
+            const progress = rebuilds[s.projectId]
+            const stateLabel = progress === null ? 'В очереди' : progress !== undefined ? `Сборка ${progress}%` : missingDir ? 'нет папки' : (STATE_LABELS[s.state] ?? s.state)
             return (
               <div key={s.projectId} className="pmap-settings-row">
                 <span className="pmap-settings-name" title={s.workdir}>{s.name}</span>
@@ -214,7 +248,7 @@ export default function ProjectMapSettingsTab() {
                   {sem && sem.totalDocs > 0 ? `${sem.indexedDocs}/${sem.totalDocs}` : '—'}{sem && sem.totalDocs > 0 ? ` · ${semLabel}` : ''}
                 </span>
                 <span className="pmap-settings-actions">
-                  <button type="button" className="settings-btn" title="Пересобрать карту" onClick={() => { void window.syntee.projectMap.rebuild(s.projectId); setTimeout(loadStats, 600) }}>
+                  <button type="button" className="settings-btn" title="Пересобрать карту" disabled={!enabled || progress !== undefined} onClick={() => void rebuild(s.projectId)}>
                     Пересобрать
                   </button>
                   <button type="button" className="settings-btn" title="Открыть карту" onClick={() => setMapProject(s)}>

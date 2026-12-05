@@ -129,6 +129,7 @@ export function upsertNode(params: {
   sourceId?: string
   metadata?: Record<string, unknown>
   weightBoost?: number
+  preserveWeight?: boolean
 }): string {
   const db = getDB()
   const now = Date.now()
@@ -157,7 +158,7 @@ export function upsertNode(params: {
            metadata = ?, updated_at = ?
        WHERE id = ?`
     ).run(
-      existing.weight + boost,
+      params.preserveWeight ? existing.weight : existing.weight + boost,
       params.sourceKind ?? null,
       params.sourceId ?? null,
       mergedMeta ? JSON.stringify(mergedMeta) : null,
@@ -197,6 +198,7 @@ export function upsertEdge(params: {
   type: EdgeType
   metadata?: Record<string, unknown>
   weightBoost?: number
+  preserveWeight?: boolean
   // Опционально: source для узлов (если надо создать с sourceKind/sourceId)
   fromSourceKind?: NodeSourceKind
   fromSourceId?: string
@@ -206,11 +208,11 @@ export function upsertEdge(params: {
   const db = getDB()
   const fromId = upsertNode({
     projectId: params.projectId, type: params.fromType, label: params.fromLabel,
-    sourceKind: params.fromSourceKind, sourceId: params.fromSourceId,
+    sourceKind: params.fromSourceKind, sourceId: params.fromSourceId, preserveWeight: params.preserveWeight,
   })
   const toId = upsertNode({
     projectId: params.projectId, type: params.toType, label: params.toLabel,
-    sourceKind: params.toSourceKind, sourceId: params.toSourceId,
+    sourceKind: params.toSourceKind, sourceId: params.toSourceId, preserveWeight: params.preserveWeight,
   })
   if (!fromId || !toId) return null
 
@@ -225,7 +227,7 @@ export function upsertEdge(params: {
   if (existing) {
     db.prepare(
       `UPDATE memory_graph_edges SET weight = ?, metadata = COALESCE(?, metadata) WHERE id = ?`
-    ).run(existing.weight + boost, metadataJson, existing.id)
+    ).run(params.preserveWeight ? existing.weight : existing.weight + boost, metadataJson, existing.id)
     return existing.id
   }
 

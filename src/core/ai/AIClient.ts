@@ -22,6 +22,8 @@ import { resolveMediaTransport, requestMediaAnalysis, type AuxiliaryMediaInput, 
 import { observeAIRequest, cacheReadTokensOf, cacheWriteTokensOf, type AIUsageContext } from './requestUsage'
 import type { RealUsage } from '../tokens/usageTracker'
 import { randomUUID } from 'node:crypto'
+import { KeyFailover } from './keyFailover'
+import { localInferenceUrl, localSampling, type LocalInferenceSettings } from '../../shared/localInference'
 
 // ── Gateway token holder + refresher (ретрай на 401) ────────────────────────
 // Worker thread не может импортировать gatewayClient/tokenStore (electron-store
@@ -196,6 +198,7 @@ function mergeChatUsage(previous: ChatUsage | null, packet: {
 
 export class AIClient {
   private client: OpenAI
+  private keyFailover = new KeyFailover()
   private maxRetries = 6
 
   constructor(private store: Store, private usageContext: AIUsageContext = {}) {
@@ -367,12 +370,12 @@ export class AIClient {
 
     // Round-robin: выбираем следующий ключ из списка
     const { key, updatedProviders } = getNextApiKey(providers || [], assignment.providerId)
-    if (!key) return null
+    if (!key && !localInferenceUrl(provider.baseUrl)) return null
 
     // Сохраняем обновлённый индекс в store
     this.store.set('providers', updatedProviders)
 
-    return { provider, apiKey: key }
+    return { provider, apiKey: key || 'local' }
   }
 
   /**
@@ -391,9 +394,9 @@ export class AIClient {
       return { provider, apiKey: CODEX_KEY_MARKER }
     }
     const { key, updatedProviders } = getNextApiKey(providers || [], providerId)
-    if (!key) return null
+    if (!key && !localInferenceUrl(provider.baseUrl)) return null
     this.store.set('providers', updatedProviders)
-    return { provider, apiKey: key }
+    return { provider, apiKey: key || 'local' }
   }
 
   /** Responses-API нужен модели по её провайдеру (фазовый override). */
@@ -414,7 +417,8 @@ export class AIClient {
     role: string,
     providerIdOverride?: string,
   ): { reasoning?: { supported: boolean; levels: string[] }; reasoningOptions?: ReasoningOptionSpec[] } | null {
-    const providerId = providerIdOverride ?? this.getProviderInfoForRole(role)?.provider.id
+    const assignments = this.store.get('modelAssignments') as Array<{ role: string; providerId: string }> | undefined
+    const providerId = providerIdOverride ?? assignments?.find(assignment => assignment.role === role)?.providerId
     if (!providerId) return null
     if (providerId === 'syntee-gateway') {
       return getGatewayModelsCache().find(m => m.id === model) ?? null
@@ -486,7 +490,12 @@ export class AIClient {
         defaultHeaders: { ...this.identityHeaders(), ...codexHeaders(accountId) },
       }), info.provider.id, type)
     }
-    return this.observeClient(new OpenAI({ apiKey: info.apiKey, baseURL: info.provider.baseUrl, defaultHeaders: this.providerHeaders(info.provider) }), info.provider.id, type)
+    return this.observeClient(new OpenAI({
+      apiKey: info.apiKey,
+      baseURL: info.provider.baseUrl,
+      defaultHeaders: this.providerHeaders(info.provider),
+      fetch: this.keyFailover.forProvider(info.provider, info.apiKey),
+    }), info.provider.id, type)
   }
 
   /**
@@ -1349,6 +1358,7 @@ export class AIClient {
     // §orchestration — явная модель фазы (provider/model/effort). undefined =
     // прежнее поведение: модель и провайдер берутся из назначений роли.
     override?: ModelOverride,
+    local?: LocalInferenceSettings,
   ): Promise<{ content: string; tool_calls?: unknown[]; reasoning?: string; hadStreamedTokens?: boolean; thinking_blocks?: Array<{ thinking: string; signature: string }> }> {
     // Slicing inherited history/compaction may leave orphan tool outputs.
     // Repair before both API paths, including gateways converting to Responses.
@@ -1400,10 +1410,11 @@ export class AIClient {
         throw new Error('Not authenticated with Syntee-Gateway. Sign in via Profile → Sign In.')
       }
     }
-    const temperature = DEFAULT_TEMPERATURE
-    const maxTokensRaw = DEFAULT_MAX_TOKENS
+    const sampling = local ? localSampling(local) : undefined
+    const temperature = sampling?.temperature ?? DEFAULT_TEMPERATURE
+    const maxTokensRaw = sampling?.maxTokens ?? DEFAULT_MAX_TOKENS
     // §orchestration: effort фазы (если задан) перекрывает глобальный тумблер.
-    const reasoningValue = override?.reasoningValue ?? ((this.store.get('reasoningValue') as string) || '')
+    const reasoningValue = local ? '' : override?.reasoningValue ?? ((this.store.get('reasoningValue') as string) || '')
     const reasoningExtra = reasoningValue
       ? buildReasoningParams(
           reasoningValue,
@@ -1411,9 +1422,9 @@ export class AIClient {
         )
       : {}
     // Responses-API решается провайдером фазы, а не ролью чата.
-    const responsesApi = override?.providerId
+    const responsesApi = !local && (override?.providerId
       ? this.usesResponsesApiForProvider(model, providerInfo?.provider)
-      : this.usesResponsesApi(model, resolvedRole)
+      : this.usesResponsesApi(model, resolvedRole))
 
     // Для Anthropic extended thinking: max_tokens ВКЛЮЧАЕТ reasoning токены.
     // Если budget_tokens > max_tokens, API обрежет на max_tokens и ответ будет пустой.
@@ -1515,6 +1526,8 @@ export class AIClient {
           defaultHeaders: isCodex
             ? { ...this.identityHeaders(), ...codexHeaderExtras }
             : this.providerHeaders(providerInfo.provider),
+          fetch: local ? (url, init) => fetch(url as string | URL, { ...init, redirect: 'error' } as RequestInit)
+            : isGateway || isCodex ? undefined : this.keyFailover.forProvider(providerInfo.provider, providerInfo.apiKey),
         }), providerInfo.provider.id, resolvedRole)
       : this.client
     reportContextEstimate()
@@ -1561,13 +1574,13 @@ export class AIClient {
         const stream = await (client.chat.completions.create as any)({
           model,
           messages,
-          tools,
-          tool_choice: 'auto',
+          ...(local && !tools.length ? {} : { tools, tool_choice: 'auto' }),
           stream: true,
           stream_options: { include_usage: true },
           ...this.promptCacheKeyParam(providerInfo?.provider, model),
           temperature,
           max_tokens: maxTokens,
+          ...(providerInfo?.provider.type === 'llama-cpp' && typeof local?.cachePrompt === 'boolean' ? { cache_prompt: local.cachePrompt } : {}),
           ...reasoningExtra,
         }, { signal })
         console.log('[AIClient] stream opened, reading chunks...')

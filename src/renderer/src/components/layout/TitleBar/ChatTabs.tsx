@@ -1,6 +1,7 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { Reorder, motion } from 'framer-motion'
 import AppIcon from '../../ui/AppIcon/AppIcon'
+import GlassCapsule from '../../ui/GlassCapsule/GlassCapsule'
 import ChatTabContextMenu from './ChatTabContextMenu'
 import { useChatStore } from '../../../store/chat.store'
 import { useNavStore } from '../../../store/nav.store'
@@ -106,7 +107,7 @@ export default function ChatTabs() {
 
   return (
     <div className="titlebar-tabs-wrap drag-region">
-    <div className="titlebar-tabs" ref={tabsRef} onWheel={handleWheel}>
+    <motion.div layoutScroll className="titlebar-tabs" ref={tabsRef} onWheel={handleWheel}>
       {/* ── Табы чатов ── */}
       <Reorder.Group
         as="div"
@@ -138,6 +139,7 @@ export default function ChatTabs() {
               title={chat.title}
               transition={{ type: 'spring', stiffness: 500, damping: 35 }}
             >
+              {active && <GlassCapsule layoutId="titlebar-active-chat" />}
               {running ? (
                 <span className="titlebar-tab-spinner" title={status === 'compacting' ? 'Сжимает контекст' : status === 'queued' ? 'В очереди' : 'Работает'} />
               ) : (
@@ -210,6 +212,7 @@ export default function ChatTabs() {
         onCloseTab={handleClose}
         tabsCount={tabIds.length}
       />
+      </motion.div>
 
       {/* Кастомный скроллбар-индикатор (без стрелок, тонкий) — OUTSIDE скролл-контейнера */}
       {scrollThumb && (
@@ -220,7 +223,6 @@ export default function ChatTabs() {
           />
         </div>
       )}
-    </div>
     </div>
   )
 }

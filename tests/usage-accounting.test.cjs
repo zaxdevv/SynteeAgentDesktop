@@ -294,6 +294,8 @@ test('AIClient SDK boundary counts complete, plugin tools, empty-stream fallback
     '../tokens/gatewayModelsCache': { getGatewayModelsCache: () => [] },
     '../tokens/modelCatalog': { getCatalogModel: () => null },
     '../../shared/roundRobin': { getNextApiKey: providers => ({ key: 'fixture', updatedProviders: providers }) },
+    './keyFailover': { KeyFailover: class { forProvider() { return undefined } } },
+    '../../shared/localInference': { localInferenceUrl: () => undefined },
     '../../shared/constants': { getIdentityHeaders: () => ({}), getOpencodeZenHeaders: () => ({}), isOpencodeProvider: () => false },
     './anthropicConverters': { isAnthropicProvider: () => false },
     './shared': { log: () => {}, sleep: async () => {}, backoffDelay: () => 0, OVERALL_TIMEOUT_MS: 1000, DEFAULT_TEMPERATURE: 0.3, DEFAULT_MAX_TOKENS: 1024, extractReasoningText: value => value },

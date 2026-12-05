@@ -9,6 +9,7 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import AppIcon from '../AppIcon/AppIcon'
+import GlassCapsule from '../GlassCapsule/GlassCapsule'
 import IconButton from '../IconButton/IconButton'
 import TerminalView from '../TerminalView/TerminalView'
 import { disposeTerminal } from '../../../utils/terminalRegistry'
@@ -140,7 +141,7 @@ export default function BottomDock() {
             <div className="bottom-dock__resize-bar" onMouseDown={handleDragStart} />
 
             <div className="bottom-dock__header">
-              <div className="bottom-dock__tabs">
+              <motion.div layoutScroll className="bottom-dock__tabs">
                 {visibleSessions.map((s: TerminalSessionMeta) => (
                   <motion.button
                     key={s.id}
@@ -150,6 +151,7 @@ export default function BottomDock() {
                     whileTap={whileTapListItem}
                     transition={springHover}
                   >
+                    {s.id === activeSessionId && <GlassCapsule layoutId="dock-active-terminal" />}
                     {s.source === 'agent' && <AppIcon name="bot" size="xs" tone="accent" />}
                     <span className="bottom-dock__tab-shell">{shellIconLabel(s.shell)}</span>
                     <span className="bottom-dock__tab-title">{s.title}</span>
@@ -177,7 +179,7 @@ export default function BottomDock() {
                     <AppIcon name="plus" size="xs" />
                   </motion.button>
                 </div>
-              </div>
+              </motion.div>
 
               <div className="bottom-dock__actions">
                 <IconButton icon="chevronDown" label="Свернуть" onClick={() => setDockOpen(false)} />

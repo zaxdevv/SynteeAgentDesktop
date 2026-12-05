@@ -23,7 +23,8 @@ import { getGlobalMemoryEnabled, getMemorySettings } from '../../core/memory/glo
 import { onCompactionTrigger, extractAndSaveFacts } from '../../core/memory/extractor'
 import { extractAndSaveOutcomes } from '../../core/memory/outcomeExtractor'
 import { incrementalUpdateDecision, incrementalUpdateConversation } from '../../core/memory/graphBuilder'
-import { getSubagentRole, buildSubagentSystemPrompt } from '../../shared/subagent-roles'
+import { buildSubagentBriefing } from '../../core/context/subagentBriefing'
+import { persistProviderRotation } from '../services/providerRotation'
 import { AIClient } from '../../core/ai/AIClient'
 import { initialMcpSchemas } from '../../core/agent/deferredMcpTools'
 import { filterSchemasForPhase } from '../../core/agent/orchestration'
@@ -650,6 +651,7 @@ async function runChatSendScoped(
     ) => {
       if (run.doneSent) return
       run.doneSent = true
+      agentManager.cancelRunningInChat(params.chatId, assistantMsgId)
       // Останавливаем периодический checkpoint-таймер — финальный save
       // ниже перезапишет любую частичную запись полностью.
       if (run.streamCheckpointTimer) {
@@ -1123,7 +1125,7 @@ async function runChatSendScoped(
       attachAssistants(params.chatId, worker, {
         projectWorkdir: chatWorkdir, projectId: chatProjectId, incognito: !!params.incognito, memoryAllowed,
       })
-      void onAgentEvent(params.chatId, { kind: 'task_start', text: params.content.slice(0, 300) })
+      void onAgentEvent(params.chatId, { kind: 'task_start', text: params.content })
     }
     updateForegroundBusy()
 
@@ -1259,6 +1261,8 @@ async function runChatSendScoped(
     // Оценка контекста последнего запроса этого рана — нужна для калибровки:
     // когда придёт реальный usage, сравним его с этой оценкой (usageTracker).
     let lastEstimate: { estimated: number; key: string } | null = null
+    type DelegationResult = { summary: string; error?: string }
+    const backgroundAgents = new Map<string, Promise<DelegationResult>>()
 
     worker.on('message', (msg: Record<string, unknown>) => {
       switch (msg.type) {
@@ -1484,7 +1488,7 @@ async function runChatSendScoped(
               run.currentIterSteps.push(ts)
               if (rawStep.type === 'tool_result' && rawStep.success === false && rawStep.toolName) {
                 const errText = String(rawStep.content ?? '')
-                void onAgentEvent(params.chatId, { kind: 'tool_error', toolName: String(rawStep.toolName), error: errText.slice(0, 200) })
+                void onAgentEvent(params.chatId, { kind: 'tool_error', toolName: String(rawStep.toolName), error: errText })
               }
               if (rawStep.type === 'janitor') {
                 onJanitorAction(params.chatId, String(rawStep.janitorKind ?? ''), String(rawStep.content ?? ''), Number(rawStep.janitorTokensSaved ?? 0))
@@ -1699,7 +1703,16 @@ async function runChatSendScoped(
           break
 
         case 'spawn_agent': {
+          if (run.doneSent) break
           ;(async () => {
+            const id = msg.id as string
+            const local = msg.local === true
+            const background = msg.background === true
+            const role = (msg.role as string | undefined) ?? (background || local ? 'researcher' : undefined)
+            if (background && !local && !['researcher', 'reviewer', 'deep-researcher'].includes(role ?? '')) {
+              worker.postMessage({ replyId: msg.replyId, summary: '', error: 'Background cloud subagents require a read-only role.' })
+              return
+            }
             // Эмитим agent:spawn ДО запуска суб-агента — renderer сразу
             // показывает live-карточку на позиции tool_call'а (маппинг по
             // callId из live-итерации), не дожидаясь финального tool_result.
@@ -1715,7 +1728,7 @@ async function runChatSendScoped(
                   task: msg.task as string,
                   msgId: msg.msgId as string,
                   model: msg.model as string | undefined,
-                  role: (msg.role as string | undefined) ?? 'implementer',
+                  role: role ?? 'implementer',
                   ts: Date.now(),
                 }]
               }
@@ -1727,26 +1740,27 @@ async function runChatSendScoped(
               msgId: msg.msgId as string,
               chatId: msg.chatId as string,
               model: msg.model as string | undefined,
-              role: (msg.role as string | undefined) ?? 'implementer',
+              role: role ?? 'implementer',
               ts: Date.now(),
             })
-            const parentSummary = getChatSummary(msg.chatId as string)
-            const parentWorkingMemory = getWorkingMemory(msg.chatId as string)
-            const roleDef = getSubagentRole(msg.role as string | undefined)
-            // Every role, including the default implementer, must receive its
-            // specialized instructions. Previously implementer was omitted,
-            // making its role prompt effectively dead code.
-            const spawnResult = await agentManager.spawn({
-              id: msg.id as string,
-              parentId: msg.msgId as string,
-              chatId: msg.chatId as string,
-              task: msg.task as string,
+            const delegationTask = msg.task as string
+            const delegationMemory = !params.incognito && getContextPreferences(dbChatId).sources.memory
+            const miniAgents = getAssistantsSettings()
+            const briefing = !local && delegationMemory && getMemorySettings().enabled && miniAgents.enabled && miniAgents.briefingEnabled
+              ? buildSubagentBriefing(delegationTask, getWorkingMemory(dbChatId), getChatSummary(dbChatId))
+              : ''
+            const job = agentManager.spawn({
+              id,
+              parentId: assistantMsgId,
+              chatId: params.chatId,
+              task: delegationTask,
               model: msg.model as string | undefined,
-              isolation: msg.isolation as 'auto' | 'worktree' | 'none' | undefined,
-              role: msg.role as string | undefined,
+              isolation: background ? 'none' : msg.isolation as 'auto' | 'worktree' | 'none' | undefined,
+              role,
+              local,
               onFileSnapshot: (snapshots) => {
                 const parentRun = activeRuns.get(msg.chatId as string)
-                if (parentRun && !parentRun.doneSent) {
+                if (parentRun === run && !run.doneSent) {
                   parentRun.liveSnapshots.push(...snapshots)
                   parentRun.checkpointDirty = true
                 }
@@ -1754,20 +1768,21 @@ async function runChatSendScoped(
               mode: chatMode,
               storeData: { ...storeData, agentSettings },
               context: {
-                systemPrompt: buildSubagentSystemPrompt({
-                  role: roleDef,
-                  task: msg.task as string,
-                  parentSummary,
-                  parentWorkingMemory,
-                }),
-                history: processedHistory.slice(-12),
-                workingMemory: parentWorkingMemory,
+                briefing,
+                memoryAllowed: delegationMemory,
+                incognito: !!params.incognito,
                 mode: chatMode,
                 workdir: chatWorkdir,
                 projectId: chatProjectId,
               },
-            })
-            worker.postMessage({
+            }).catch((error: unknown) => ({ summary: '', error: error instanceof Error ? error.message : String(error) }))
+            if (background && agentManager.get(id)) {
+              backgroundAgents.set(id, job)
+              worker.postMessage({ type: 'spawn_agent_reply', replyId: msg.replyId, started: true, summary: '' })
+              return
+            }
+            const spawnResult = await job
+            if (!run.doneSent) worker.postMessage({
               type: 'spawn_agent_reply',
               replyId: msg.replyId,
               summary: spawnResult.summary,
@@ -1778,18 +1793,38 @@ async function runChatSendScoped(
         }
 
         case 'get_agent_status': {
-          const record = agentManager.get(msg.agent_id as string)
-          worker.postMessage({
-            type: 'get_agent_status_reply',
-            replyId: msg.replyId,
-            status: record ? {
-              status: record.status,
-              stepsCount: record.steps.length,
-              currentStep: record.steps.length > 0
-                ? record.steps[record.steps.length - 1].content?.slice(0, 80)
-                : undefined,
-            } : null,
-          })
+          void (async () => {
+            const id = msg.agent_id as string
+            const record = agentManager.get(id)
+            const owned = record?.chatId === params.chatId && record.parentId === assistantMsgId
+            const job = owned ? backgroundAgents.get(id) : undefined
+            const result = owned && job && (msg.wait === true || (record.status !== 'pending' && record.status !== 'running'))
+              ? await job : undefined
+            if (result) backgroundAgents.delete(id)
+            if (!run.doneSent) worker.postMessage({
+              type: 'get_agent_status_reply',
+              replyId: msg.replyId,
+              status: owned ? {
+                status: record.status,
+                stepsCount: record.steps.length,
+                currentStep: record.steps.at(-1)?.content?.slice(0, 80),
+                summary: result?.summary ?? record.summary,
+                error: result?.error ?? record.error,
+              } : null,
+            })
+          })()
+          break
+        }
+        case 'collect_background_agents': {
+          void (async () => {
+            const jobs = [...backgroundAgents]
+            backgroundAgents.clear()
+            const results = await Promise.all(jobs.map(async ([id, job]) => {
+              const { summary, error } = await job
+              return { id, summary: summary.length > 6000 ? summary.slice(0, 5999) + '…' : summary, error }
+            }))
+            if (!run.doneSent) worker.postMessage({ replyId: msg.replyId, results })
+          })()
           break
         }
 
@@ -2505,7 +2540,7 @@ async function runChatSendScoped(
             void onRunDone(params.chatId, String(msg.fullText ?? run.bufferedText ?? ''), { tools: invokedTools, skills: invokedSkills })
           }
           if (msg.updatedProviders) {
-            store.set('providers', msg.updatedProviders)
+            persistProviderRotation(store, msg.updatedProviders)
           }
           if (msg.fileCacheUpdates) {
             mergeFileCache(params.chatId, msg.fileCacheUpdates as Record<string, unknown> as never)
@@ -2538,7 +2573,7 @@ async function runChatSendScoped(
             params.chatId, msg.error, (msg.fullText as string)?.length ?? run.bufferedText.length, (msg.collectedSteps as unknown[])?.length ?? run.bufferedSteps.length)
           // это в историю чата вместо того чтобы просто выбросить прогресс.
           if (msg.updatedProviders) {
-            store.set('providers', msg.updatedProviders)
+            persistProviderRotation(store, msg.updatedProviders)
           }
           if (msg.fileCacheUpdates) {
             mergeFileCache(params.chatId, msg.fileCacheUpdates as Record<string, unknown> as never)

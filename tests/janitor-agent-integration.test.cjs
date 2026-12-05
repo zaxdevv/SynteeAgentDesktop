@@ -29,7 +29,8 @@ const tokens = {
   estimateTokensCalibrated: text => Math.ceil(text.length / 4),
   computeRequestContextSnapshot: (messages, maxTokens = 128000) => {
     const estimated = messages.reduce((n, message) => n + Math.ceil((typeof message.content === 'string' ? message.content : JSON.stringify(message.content)).length / 4), 0)
-    return { estimated, pct: Math.round(estimated / maxTokens * 100), limit: maxTokens, breakdown: {} }
+    const toolResults = messages.filter(message => message.role === 'tool').reduce((total, message) => total + Math.ceil(message.content.length / 4), 0)
+    return { estimated, pct: Math.round(estimated / maxTokens * 100), limit: maxTokens, breakdown: { toolResults } }
   },
 }
 const janitorModule = load('src/core/context/janitor.ts', { '../tokens/usageTracker': tokens, '../../shared/assistants': assistants })
@@ -46,6 +47,7 @@ const { Agent } = load('src/core/agent/Agent.ts', {
   '../ai/toolImageHistory': { hydrateHistoryContents: history => history.map(message => message.content) },
   './nativeImageAnalysis': { NativeImageAnalysis: class { fail() {} respond() {} } },
   '../context/structuredMemory': load('src/core/context/structuredMemory.ts'),
+  '../../shared/localInference': load('src/shared/localInference.ts'),
   '../context/janitor': janitorModule, '../context/assistantState': state, '../context/constitution': constitution,
   '../../shared/assistants': assistants,
   '../tokens/usageTracker': tokens,
@@ -118,6 +120,86 @@ test('a steer queued before run starts discards advice prepared for the old task
   await agent.run('Check the old project', { onStep() {}, onDone() {}, onError: error => { throw error } }, 8, undefined, 'test', [])
   assert.deepEqual(revisions, [{ kind: 'task_revised', taskRevision: 1, text: 'Verify the installer instead' }])
 })
+
+test('a provisional final answer waits for background results and synthesizes them in a new round', async () => {
+  const agent = new Agent({ get() {} })
+  agent.buildSummaryDetails = () => ({})
+  const requests = []
+  let final
+  let collected = false
+  agent.client = { chatWithTools: async messages => {
+    requests.push(messages.map(message => message.content))
+    return { content: collected ? 'Verified result' : 'Provisional answer', hadStreamedTokens: true }
+  } }
+  await agent.run('Check delegated work', {
+    onStep() {},
+    onDone: answer => { final = answer },
+    onError: error => { throw error },
+    onCollectBackgroundAgents: async () => {
+      if (collected) return []
+      collected = true
+      return [{ id: 'a1', summary: 'Finding in relevant file' }]
+    },
+  }, 8, undefined, 'test', [])
+  assert.equal(final, 'Verified result')
+  assert.equal(requests.length, 2)
+  assert.ok(requests[1].some(content => content.includes('Finding in relevant file')))
+})
+
+test('a local subagent near the 126k ceiling receives a report-only round and stops', async () => {
+  const agent = new Agent({ get() {} }, 'subagent')
+  agent.buildSummaryDetails = () => ({})
+  const task = 'explain documented results '.repeat(16_000)
+  let final
+  let requests = 0
+  agent.client = { chatWithTools: async (messages, schemas) => {
+    requests++
+    assert.deepEqual(schemas, [])
+    assert.match(messages.at(-1).content, /Finish now with a concise handoff/)
+    return { content: 'Completed review. Remaining: confirm test results.' }
+  } }
+  await agent.run(task, {
+    onStep() {},
+    onDone: answer => { final = answer },
+    onError: error => { throw error },
+  }, 8, undefined, 'test', [], [], { localInference: { budget: 126000 } })
+  assert.equal(requests, 1)
+  assert.match(final, /Completed review/)
+})
+
+async function checkEarlyCompaction(role, repetitions) {
+  const agent = new Agent({ get() {} }, role)
+  agent.setAssistantsSettings({ ...assistants.DEFAULT_ASSISTANTS_SETTINGS, janitorTailSteps: 10 })
+  agent.onGetWorkingMemory = () => 'Project decision about the delegated file'
+  agent.buildSummaryDetails = () => ({})
+  const original = 'start of diagnostic\n' + 'unique diagnostic evidence '.repeat(repetitions) + '\nend of diagnostic'
+  const history = [original, ...Array.from({ length: 4 }, () => 'recent output')].flatMap((content, index) => [
+    { role: 'assistant', content: '', tool_calls: [{ id: `call-${index}`, type: 'function', function: { name: 'run_command', arguments: '{}'} }] },
+    { role: 'tool', tool_call_id: `call-${index}`, name: 'run_command', content },
+  ])
+  const events = []
+  agent.client = { chatWithTools: async messages => {
+    const compressed = messages.find(message => message.tool_call_id === 'call-0').content
+    assert.match(compressed, /\[recall:jan-/)
+    assert.equal(messages.find(message => message.tool_call_id === 'call-1').content, 'recent output')
+    assert.ok(messages.some(message => message.content.includes('Project decision about the delegated file')))
+    const archiveId = /\[recall:([^\]]+)\]/.exec(compressed)[1]
+    assert.equal(agent.recallJanitorArchive(archiveId)[0].content, original)
+    return { content: 'done', hadStreamedTokens: true }
+  } }
+  await agent.run('Finish delegated task', {
+    onStep: step => events.push(step),
+    onDone() {},
+    onError: error => { throw error },
+  }, 8, undefined, 'test', history)
+  assert.ok(events.some(step => step.type === 'janitor' && step.janitorTokensSaved > 0))
+}
+
+test('a child run compacts older tool output earlier and keeps its exact contents recallable',
+  () => checkEarlyCompaction('subagent', 2800))
+
+test('tool output alone can trigger Janitor well below the main model window threshold',
+  () => checkEarlyCompaction('main', 4200))
 
 test('a worker keeps saved tool results exact and archived recall available when minis are disabled', async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'syntee-agent-restart-'))

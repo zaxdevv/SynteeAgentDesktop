@@ -141,6 +141,7 @@ function harness(responses, options = {}) {
     './goalEvaluator': { formatTranscript: () => '', makeGoalJudge: () => () => 'done' },
     'jsonrepair': { jsonrepair: raw => raw },
     '../context/structuredMemory': { updateStructuredMemory: () => '' },
+    '../../shared/localInference': loadTsModule('src/shared/localInference.ts'),
     '../context/contextManager': {
       truncateToolResult: IDENTITY,
       getContextSettings: () => ({ diffJournalEnabled: false, diffJournalLines: 0, fileMapEnabled: false }),

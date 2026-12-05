@@ -68,7 +68,8 @@ interface QueueItem {
 
 const DEFAULT_PORT = 18474
 const HEALTH_INTERVAL_MS = 10_000
-const IDLE_UNLOAD_MS = 5 * 60_000
+const HEALTH_FAILURE_LIMIT = 3
+const DEFAULT_IDLE_MINUTES = 5
 const STARTUP_TIMEOUT_MS = 60_000
 const MAX_QUEUE = 8
 const MAX_QUEUE_WAIT_MS = 45_000
@@ -112,6 +113,11 @@ class LocalModelManager {
   private restartTimer: NodeJS.Timeout | null = null
   private lastActivity = Date.now()
   private idleUnloaded = false
+  private idleTimeoutMinutes = DEFAULT_IDLE_MINUTES
+
+  setIdleTimeout(minutes: number): void {
+    this.idleTimeoutMinutes = minutes === 15 || minutes === 30 || minutes === 0 ? minutes : DEFAULT_IDLE_MINUTES
+  }
 
   // ── Public API ────────────────────────────────────────────────────────────
 
@@ -239,6 +245,7 @@ class LocalModelManager {
     this.stopWatchdog()
     this.killProcess()
     this.activeDevice = null
+    this.idleUnloaded = false
     this.rejectQueued('Manager shutting down')
     this.setState('idle')
   }
@@ -483,31 +490,34 @@ class LocalModelManager {
   private startWatchdog(): void {
     this.stopWatchdog()
     const signal = this.lifecycle.signal
+    let missedProbes = 0
     this.watchdog = setInterval(async () => {
-      if (this.state !== 'ready') return
+      if (this.state !== 'ready' || signal.aborted) return
       if (this.checkIdle()) return
+      let healthy = false
       try {
-        const res = await fetch(`${this.getBaseUrl()}/health`, { signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]) })
-        await res.body?.cancel()
-        if (!res.ok) void this.handleCrash(signal)
-      } catch {
-        void this.handleCrash(signal)
-      }
+        const response = await fetch(`${this.getBaseUrl()}/health`, { signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]) })
+        healthy = response.ok
+        await response.body?.cancel()
+      } catch { /* a slow local request can delay the health endpoint */ }
+      if (signal.aborted || this.state !== 'ready') return
+      missedProbes = healthy ? 0 : missedProbes + 1
+      if (missedProbes >= HEALTH_FAILURE_LIMIT) void this.handleCrash(signal)
     }, HEALTH_INTERVAL_MS)
   }
 
   /** Простой > 5 мин без вызовов — выгружаем сервер, RAM свободна; следующий вызов поднимет его сам. */
   private checkIdle(): boolean {
     if (this.queue.length > 0 || this.inFlight > 0) return false
-    if (Date.now() - this.lastActivity < IDLE_UNLOAD_MS) return false
-    log('[LocalModels] idle >%d min — unloading server to free RAM', IDLE_UNLOAD_MS / 60_000)
+    if (!this.idleTimeoutMinutes || Date.now() - this.lastActivity < this.idleTimeoutMinutes * 60_000) return false
+    log('[LocalModels] idle >%d min — unloading server to free RAM', this.idleTimeoutMinutes)
     this.stopWatchdog()
     this.lifecycle.abort()
-    this.setState('idle')
     this.killProcess()
     this.restarts = 0
     this.idleUnloaded = true
     this.activeDevice = null
+    this.setState('idle')
     return true
   }
 
@@ -636,6 +646,7 @@ class LocalModelManager {
     } catch (err) {
       item.reject(err as Error)
     } finally {
+      this.lastActivity = Date.now()
       this.inFlight--
       if (item.priority === 'janitor') this.backgroundInFlight--
       this.dispatch()

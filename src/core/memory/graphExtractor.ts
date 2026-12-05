@@ -64,8 +64,9 @@ export function extractFromDecisionHeuristic(params: {
   decisionLabel: string
   content: string
   memoryItemId: string
+  preserveWeight?: boolean
 }): { nodes: number; edges: number } {
-  const { projectId, decisionLabel, content, memoryItemId } = params
+  const { projectId, decisionLabel, content, memoryItemId, preserveWeight } = params
   let nodes = 0
   let edges = 0
   const db = getDB()
@@ -78,12 +79,13 @@ export function extractFromDecisionHeuristic(params: {
     label: decisionLabelShort,
     sourceKind: 'memory_item',
     sourceId: memoryItemId,
+    preserveWeight,
     metadata: { content },
   })
   nodes++
 
   // 2. Concept extraction
-  const conceptResult = extractConceptsHeuristic(projectId, decisionLabelShort, content)
+  const conceptResult = extractConceptsHeuristic(projectId, decisionLabelShort, content, preserveWeight)
   nodes += conceptResult.nodes
   edges += conceptResult.edges
 
@@ -112,6 +114,7 @@ export function extractFromDecisionHeuristic(params: {
           toType: 'decision',
           toLabel: ld.label,
           type: 'depends_on',
+          preserveWeight,
           metadata: { evidence: 'shared_concept', concept },
         })
         edges++
@@ -151,6 +154,7 @@ function extractConceptsHeuristic(
   projectId: string,
   decisionLabel: string,
   content: string,
+  preserveWeight?: boolean,
 ): { nodes: number; edges: number; concepts: string[] } {
   const nodes = 0
   let edges = 0
@@ -183,6 +187,7 @@ function extractConceptsHeuristic(
       toType: 'concept',
       toLabel: concept,
       type: 'mentions',
+      preserveWeight,
       toSourceKind: 'llm_extract',
       metadata: { evidence: 'heuristic_concept_match' },
     })

@@ -17,6 +17,9 @@ import AISettingsTab from '../../components/settings/AISettingsTab/AISettingsTab
 import ContextSettingsTab from '../../components/settings/ContextSettingsTab/ContextSettingsTab'
 import ToolsSettingsTab from '../../components/settings/ToolsSettingsTab/ToolsSettingsTab'
 import AssistantsSettingsTab from '../../components/settings/AssistantsSettingsTab/AssistantsSettingsTab'
+import GlassCapsule from '../../components/ui/GlassCapsule/GlassCapsule'
+import { DEFAULT_SUBAGENT_TIMEOUT_MINUTES, resolveSubagentTimeoutMinutes, SUBAGENT_TIMEOUT_OPTIONS } from '../../../../shared/subagentTimeout'
+import { DEFAULT_LOCAL_SUBAGENT_CONTEXT, LOCAL_SUBAGENT_CONTEXT_OPTIONS, localReportReserve, localSampling, localSubagentBudget, type LocalInferenceSettings } from '../../../../shared/localInference'
 import ProjectMapSettingsTab from '../../components/settings/ProjectMapSettingsTab/ProjectMapSettingsTab'
 import ChangelogSettingsTab from '../../components/settings/ChangelogSettingsTab/ChangelogSettingsTab'
 import ProfileSection from '../../components/settings/ProfileSection/ProfileSection'
@@ -161,6 +164,10 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   { section: 'agent', id: 'enableThinking', label: 'Режим размышлений', keywords: ['мышление', 'thinking', 'мысли'] },
   { section: 'agent', id: 'toolOutputMode', label: 'Вывод инструментов', keywords: ['инструменты', 'тул', 'вывод'] },
   { section: 'agent', id: 'maxParallelSubAgents', label: 'Параллельных суб-агентов', keywords: ['суб-агент', 'параллельно'] },
+  { section: 'agent', id: 'subagentTimeoutMinutes', label: 'Время работы суб-агента', keywords: ['таймаут', 'лимит', 'делегирование'] },
+  { section: 'agent', id: 'localSubagentContextTokens', label: 'Контекст локального субагента', keywords: ['llama.cpp', 'lm studio', 'токены'] },
+  { section: 'agent', id: 'localKvGpu', label: 'KV-кэш локальной модели', keywords: ['gpu', 'озу', 'llama.cpp', 'lm studio'] },
+  { section: 'agent', id: 'localFlashAttention', label: 'Flash Attention', keywords: ['gpu', 'локальные модели'] },
   { section: 'agent', id: 'autoMemoryInterval', label: 'Автосохранение рабочей памяти', keywords: ['память', 'автосохранение'] },
   { section: 'agent', id: 'maxRepeatedToolCalls', label: 'Повтор tool-call', keywords: ['зацикливание', 'повтор'] },
   { section: 'agent', id: 'maxRepeatedErrors', label: 'Повтор одной ошибки', keywords: ['ошибка', 'повтор'] },
@@ -614,7 +621,7 @@ export default function SettingsPage() {
                   aria-current={section === s.id ? 'page' : undefined}
                   onClick={() => handleSectionChange(s.id)}
                 >
-                  {section === s.id && <span className="settings-nav-selection" aria-hidden="true" />}
+                  {section === s.id && <GlassCapsule layoutId="settings-nav-selection" />}
                   <span className="settings-nav-icon"><AppIcon name={s.icon} size="sm" /></span>
                   <span className="settings-nav-item-label">{highlightLabel(s.label)}</span>
                   {/* Бейдж: количество хоткеев в конфликте (одинаковые комбинации) */}
@@ -639,7 +646,7 @@ export default function SettingsPage() {
                   aria-current={section === ps.key ? 'page' : undefined}
                   onClick={() => handleSectionChange(ps.key)}
                 >
-                  {section === ps.key && <span className="settings-nav-selection" aria-hidden="true" />}
+                  {section === ps.key && <GlassCapsule layoutId="settings-nav-selection" />}
                   <span className="settings-nav-icon"><AppIcon name={ps.icon} size="sm" /></span>
                   <span className="settings-nav-item-label">{highlightLabel(ps.title)}</span>
                 </button>
@@ -2561,6 +2568,22 @@ const AgentSection = memo(function AgentSection({ settings, onSet }: { settings:
     { value: 'normal',   label: 'Обычный',    desc: 'Название + первый аргумент каждого шага' },
     { value: 'detailed', label: 'Подробный',  desc: 'Все аргументы и результаты, раскрываются' },
   ]
+  const subagentTimeout = resolveSubagentTimeoutMinutes(agentSettings.subagentTimeoutMinutes)
+  const timeoutOptions = [...new Set([...SUBAGENT_TIMEOUT_OPTIONS, subagentTimeout])].sort((a, b) => a - b)
+  const localSettings = agentSettings.localInference
+  const localContext = localSubagentBudget(agentSettings.localSubagentContextTokens)
+  const contextOptions = [...new Set([...LOCAL_SUBAGENT_CONTEXT_OPTIONS, localContext])].sort((a, b) => a - b)
+  const sampling = localSampling(localSettings)
+  const updateLocal = (patch: Partial<LocalInferenceSettings>) => updateAgent({ localInference: { ...localSettings, ...patch } })
+  const cacheTypes = [{ value: 'auto', label: 'Авто' }, ...(['f16', 'q8_0', 'q4_0'] as const).map(value => ({ value, label: value }))]
+  const llamaFlags = [
+    '--ctx-size', localContext,
+    ...(localSettings?.flashAttention === undefined ? [] : ['--flash-attn', localSettings.flashAttention ? 'on' : 'off']),
+    ...(localSettings?.kvCacheOnGpu === false ? ['--no-kv-offload'] : []),
+    ...(localSettings?.evalBatchSize ? ['--batch-size', localSettings.evalBatchSize] : []),
+    ...(cacheTypes.slice(1).some(item => item.value === localSettings?.kvCacheTypeK) ? ['--cache-type-k', localSettings?.kvCacheTypeK] : []),
+    ...(cacheTypes.slice(1).some(item => item.value === localSettings?.kvCacheTypeV) ? ['--cache-type-v', localSettings?.kvCacheTypeV] : []),
+  ].join(' ')
 
   return (
     <>
@@ -2600,6 +2623,18 @@ const AgentSection = memo(function AgentSection({ settings, onSet }: { settings:
           </div>
         </Field>
 
+        <Field id="subagentTimeoutMinutes" label="Время работы суб-агента" description="Общий лимит на новый запуск. «Без лимита» отключает таймер запуска.">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <Stepper
+              value={subagentTimeout}
+              onChange={v => updateAgent({ subagentTimeoutMinutes: v })}
+              values={timeoutOptions}
+              format={value => value === 0 ? 'Без лимита' : `${value} мин`}
+            />
+            <ResetButton current={subagentTimeout} defaultValue={DEFAULT_SUBAGENT_TIMEOUT_MINUTES} onReset={() => updateAgent({ subagentTimeoutMinutes: DEFAULT_SUBAGENT_TIMEOUT_MINUTES })} />
+          </div>
+        </Field>
+
         <Field id="autoMemoryInterval" label="Автосохранение рабочей памяти" description="Через сколько шагов агент обновляет working memory во время длинной сессии">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <Stepper
@@ -2632,6 +2667,60 @@ const AgentSection = memo(function AgentSection({ settings, onSet }: { settings:
             />
             <ResetButton current={agentSettings.maxRepeatedErrors} defaultValue={DEFAULT_AGENT_SETTINGS.maxRepeatedErrors} onReset={() => updateAgent({ maxRepeatedErrors: DEFAULT_AGENT_SETTINGS.maxRepeatedErrors })} />
           </div>
+        </Field>
+      </Group>
+      <Group id="local-inference" icon="cpu" title="Локальные модели">
+        <Field id="localSubagentContextTokens" label="Контекст локального субагента"
+          description={`При остатке меньше ${localReportReserve(localContext).toLocaleString('ru-RU')} токенов агент завершает работу отчётом. На меньшем окне резерв уменьшается.`}>
+          <div className="settings-local-control">
+            <Stepper value={localContext} values={contextOptions}
+              onChange={value => updateAgent({ localSubagentContextTokens: value })}
+              format={value => value.toLocaleString('ru-RU')} suffix="ток." />
+            <ResetButton current={localContext} defaultValue={DEFAULT_LOCAL_SUBAGENT_CONTEXT}
+              onReset={() => updateAgent({ localSubagentContextTokens: DEFAULT_LOCAL_SUBAGENT_CONTEXT })} />
+          </div>
+        </Field>
+        <Field id="localWorkspaceReads" label="Чтение проекта" description="Локальные исследователи и ревьюеры могут читать проект. Остальные роли получают текст подзадачи. Требуется модель с поддержкой инструментов.">
+          <Toggle value={localSettings?.workspaceReads === true} onChange={value => updateLocal({ workspaceReads: value })} />
+        </Field>
+        <Field id="localTemperature" label="Температура">
+          <Stepper value={sampling.temperature} values={Array.from({ length: 21 }, (_, index) => index / 10)}
+            onChange={value => updateLocal({ temperature: value })} />
+        </Field>
+        <Field id="localMaxOutput" label="Лимит ответа">
+          <Stepper value={sampling.maxTokens} values={[128, 256, 512, 1024, 2048, 4096]}
+            onChange={value => updateLocal({ maxOutputTokens: value })} suffix="ток." />
+        </Field>
+        <Field id="localCachePrompt" label="Повторное использование KV-кэша" description="Для запросов к llama.cpp. Повторно использует совпадающую часть контекста.">
+          <Toggle value={localSettings?.cachePrompt !== false} onChange={value => updateLocal({ cachePrompt: value })} />
+        </Field>
+      </Group>
+      <Group id="local-model-loading" icon="settings" title="Загрузка локальной модели">
+        <Field id="localFlashAttention" label="Flash Attention" description="LM Studio применяет параметр при загрузке модели. Для llama.cpp используйте параметры запуска ниже.">
+          <SegmentedControl value={String(localSettings?.flashAttention ?? 'auto')}
+            options={[{ value: 'auto', label: 'Авто' }, { value: 'true', label: 'Вкл.' }, { value: 'false', label: 'Выкл.' }]}
+            onChange={value => updateLocal({ flashAttention: value === 'auto' ? undefined : value === 'true' })} />
+        </Field>
+        <Field id="localKvGpu" label="KV-кэш на GPU" description="В LM Studio можно оставить на усмотрение сервера, разместить на GPU или перенести в ОЗУ.">
+          <SegmentedControl value={String(localSettings?.kvCacheOnGpu ?? 'auto')}
+            options={[{ value: 'auto', label: 'Авто' }, { value: 'true', label: 'GPU' }, { value: 'false', label: 'ОЗУ' }]}
+            onChange={value => updateLocal({ kvCacheOnGpu: value === 'auto' ? undefined : value === 'true' })} />
+        </Field>
+        <Field id="localBatch" label="Размер пакета при чтении промпта">
+          <Stepper value={localSettings?.evalBatchSize ?? 0}
+            values={[0, 64, 128, 256, 512, 1024, 2048, 4096]} format={value => value ? String(value) : 'Авто'}
+            onChange={value => updateLocal({ evalBatchSize: value || undefined })} />
+        </Field>
+        <Field id="localKvCacheTypes" label="Точность KV-кэша в llama.cpp" description="K и V настраиваются отдельно. Квантизация уменьшает расход памяти. Доступность зависит от движка и Flash Attention.">
+          <div className="settings-local-cache-types">
+            <label>K <SegmentedControl options={cacheTypes} value={localSettings?.kvCacheTypeK ?? 'auto'}
+              onChange={value => updateLocal({ kvCacheTypeK: value === 'auto' ? undefined : value as LocalInferenceSettings['kvCacheTypeK'] })} /></label>
+            <label>V <SegmentedControl options={cacheTypes} value={localSettings?.kvCacheTypeV ?? 'auto'}
+              onChange={value => updateLocal({ kvCacheTypeV: value === 'auto' ? undefined : value as LocalInferenceSettings['kvCacheTypeV'] })} /></label>
+          </div>
+        </Field>
+        <Field id="localLlamaFlags" label="Параметры запуска llama.cpp">
+          <code className="settings-local-flags">{llamaFlags}</code>
         </Field>
       </Group>
     </>

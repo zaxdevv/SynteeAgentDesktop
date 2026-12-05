@@ -1,10 +1,13 @@
 // ── AI Providers & Models ───────────────────────────────────────────────
 
 import type { SubagentRoleId } from '../subagent-roles'
+import { DEFAULT_SUBAGENT_TIMEOUT_MINUTES } from '../subagentTimeout'
+import type { LocalInferenceSettings } from '../localInference'
 
 export type ProviderType =
   | 'openai' | 'anthropic' | 'google' | 'groq' | 'cerebras' | 'mistral'
   | 'ollama' | 'cohere' | 'together' | 'fireworks' | 'deepseek'
+  | 'lm-studio' | 'llama-cpp'
   | 'xai' | 'voidai' | 'custom'
   | 'opencode' | 'opencode-free' | 'opencode-go'
   | 'openrouter'
@@ -96,6 +99,8 @@ export type ModelRole =
   | 'memory'      // анализ памяти: экстракция фактов/исходов/графа
   | 'summary'     // авто-заголовки чатов
   | 'subagent'    // суб-агенты (generic fallback)
+  | 'local-subagent'
+  | `local-subagent:${SubagentRoleId}`
   // Per-subagent-role overrides: `subagent:researcher`, `subagent:editor`, ...
   // Пустой modelId в назначении = «не переопределять» (наследуется generic/main).
   | `subagent:${SubagentRoleId}`
@@ -200,6 +205,9 @@ export interface AgentSettings {
   toolOutputMode: ToolOutputMode
   enableThinking: boolean
   maxParallelSubAgents: number
+  subagentTimeoutMinutes?: number
+  localSubagentContextTokens?: number
+  localInference?: LocalInferenceSettings
   readFileCache: boolean
   autoMemoryInterval: number
   maxRepeatedToolCalls: number
@@ -215,6 +223,7 @@ export const DEFAULT_AGENT_SETTINGS: AgentSettings = {
   toolOutputMode: 'normal',
   enableThinking: false,
   maxParallelSubAgents: 5,
+  subagentTimeoutMinutes: DEFAULT_SUBAGENT_TIMEOUT_MINUTES,
   readFileCache: true,
   autoMemoryInterval: 5,
   maxRepeatedToolCalls: 3,

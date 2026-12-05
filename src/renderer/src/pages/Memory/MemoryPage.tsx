@@ -4,6 +4,7 @@ import ReactMarkdown from 'react-markdown'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import remarkGfm from 'remark-gfm'
 import AppIcon, { type IconName } from '../../components/ui/AppIcon/AppIcon'
+import GlassCapsule from '../../components/ui/GlassCapsule/GlassCapsule'
 import IconButton from '../../components/ui/IconButton/IconButton'
 import Toggle from '../../components/ui/Toggle/Toggle'
 import { useSettingsStore } from '../../store/settings.store'
@@ -424,11 +425,7 @@ export default function MemoryPage() {
             transition={springHover}
           >
             {activeTab === t && (
-              <motion.span
-                layoutId="memory-tab-active"
-                className="memory-tab-active-pill"
-                transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-              />
+              <GlassCapsule layoutId="memory-tab-active" />
             )}
             <AppIcon name={t === 'list' ? 'listChecks' : 'gitBranch'} size="sm" />
             <span className="memory-tab-label">{t === 'list' ? 'Записи' : 'Граф знаний'}</span>
@@ -438,7 +435,7 @@ export default function MemoryPage() {
 
       {/* Форма добавления */}
       {activeTab === 'list' && (
-      <>
+      <div className="memory-section memory-records-section" role="tabpanel" aria-label="Записи">
       <AnimatePresence>
         {adding && (
           <motion.div
@@ -503,11 +500,13 @@ export default function MemoryPage() {
         <div className="memory-filter-chips">
           <motion.button
             className={`memory-cat-btn ${filterKind === '' ? 'memory-cat-btn--active' : ''}`}
+            aria-pressed={filterKind === ''}
             onClick={() => setFilterKind('')}
             whileHover={whileHoverSm}
             whileTap={whileTapSm}
             transition={springHover}
           >
+            {filterKind === '' && <GlassCapsule layoutId="memory-active-kind" />}
             <AppIcon name="brain" size="sm" tone={filterKind === '' ? 'accent' : 'muted'} />
             Все {stats ? `(${stats.total})` : ''}
           </motion.button>
@@ -518,12 +517,13 @@ export default function MemoryPage() {
               <motion.button
                 key={k.id}
                 className={`memory-cat-btn ${active ? 'memory-cat-btn--active' : ''}`}
-                style={active ? { borderColor: color, background: `${color}22` } : {}}
+                aria-pressed={active}
                 onClick={() => setFilterKind(active ? '' : k.id)}
                 whileHover={whileHoverSm}
                 whileTap={whileTapSm}
                 transition={springHover}
               >
+                {active && <GlassCapsule layoutId="memory-active-kind" />}
                 <span className="memory-kind-dot" style={{ background: color }} />
                 {k.label} {stats?.byKind?.[k.id] ? `(${stats.byKind[k.id]})` : ''}
               </motion.button>
@@ -629,11 +629,7 @@ export default function MemoryPage() {
               transition={springHover}
             >
               {searchMode === m && (
-                <motion.span
-                  layoutId="memory-mode-active"
-                  className="memory-mode-active-pill"
-                  transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                />
+                <GlassCapsule layoutId="memory-mode-active" />
               )}
               <span className="memory-mode-label">{m === 'list' ? 'Список' : 'Семантика'}</span>
             </motion.button>
@@ -806,12 +802,12 @@ export default function MemoryPage() {
           </div>
         )}
       </div>
-      </>
+      </div>
       )}
 
       {/* Граф знаний */}
       {activeTab === 'graph' && (
-        <div className="memory-graph-container">
+        <div className="memory-graph-container memory-section" role="tabpanel" aria-label="Граф знаний">
           <MemoryGraphTab
             selectedProjectId={selectedProjectId}
             onSelectProject={setSelectedProjectId}

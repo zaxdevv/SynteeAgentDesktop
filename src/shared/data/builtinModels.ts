@@ -123,6 +123,8 @@ export const BUILTIN_PROVIDERS_META: Record<string, { name: string; baseUrl: str
   cerebras:  { name: 'Cerebras',    baseUrl: 'https://api.cerebras.ai/v1',                color: '#e0524d', docsUrl: 'https://inference.cerebras.ai' },
   mistral:   { name: 'Mistral AI',  baseUrl: 'https://api.mistral.ai/v1',                 color: '#ff7000', docsUrl: 'https://console.mistral.ai' },
   ollama:    { name: 'Ollama',      baseUrl: 'http://localhost:11434/v1',                  color: '#aaaaaa', docsUrl: 'https://ollama.ai' },
+  'lm-studio': { name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', color: '#8b7cf6', docsUrl: 'https://lmstudio.ai/docs/developer/openai-compat' },
+  'llama-cpp': { name: 'llama.cpp', baseUrl: 'http://127.0.0.1:8080/v1', color: '#dc9a52', docsUrl: 'https://github.com/ggml-org/llama.cpp/tree/master/tools/server' },
   cohere:    { name: 'Cohere',      baseUrl: 'https://api.cohere.ai/v1',                  color: '#39594d', docsUrl: 'https://dashboard.cohere.com' },
   together:  { name: 'Together AI', baseUrl: 'https://api.together.xyz/v1',               color: '#7c3aed', docsUrl: 'https://api.together.ai' },
   fireworks: { name: 'Fireworks',   baseUrl: 'https://api.fireworks.ai/inference/v1',     color: '#ef4444', docsUrl: 'https://fireworks.ai' },

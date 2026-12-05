@@ -127,6 +127,12 @@ export default function ModelPicker({ value, providerId, onChange, filterCaps, f
   }, [gatewayModelsRaw])
 
   useEffect(() => {
+    if (sharedModels || sharedProviders) return
+    const unsubscribe = window.syntee.on('providers:lmStudioChanged', () => loadData())
+    return () => { unsubscribe() }
+  }, [sharedModels, sharedProviders])
+
+  useEffect(() => {
     if (!open) return
     // Перезагружаем локальный список моделей, если данные устарели.
     if (!sharedModels && Date.now() - lastLoadedAtRef.current > 5000) loadData()

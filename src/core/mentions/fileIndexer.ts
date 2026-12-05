@@ -85,6 +85,7 @@ const _indexes = new Map<string, IndexEntry>()
  * Сигналы on-demand сверки инвентаря (по одному на живой индекс).
  * Сверка нужна там, где watcher-события могли потеряться.
  */
+const _refreshScans = new Map<string, () => Promise<void>>()
 const _rescanSignals = new Map<string, (reason: string) => void>()
 
 /**
@@ -591,6 +592,7 @@ async function runIndexing(
   }
   // Старый сигнал сверки указывает на замыкание прошлого индекса — снимаем.
   _rescanSignals.delete(workdir)
+  _refreshScans.delete(workdir)
 
   const entry: IndexEntry = {
     workdir,
@@ -726,13 +728,15 @@ async function runIndexing(
    * не-ENOENT. Пишет только в свой снимок и не сбрасывает записи, которые
    * инвентарь уже принял (`gitFiles` объединяется с текущим содержимым).
    */
-  const rescanNow = async (): Promise<void> => {
+  const rescanNow = async (freshGit = false): Promise<void> => {
     if (entry.cancelled) return
     if (rescanTimer) { clearTimeout(rescanTimer); rescanTimer = null }
     const before = new Map(entry.files.map(f => [f.path, f]))
-    const gitFiles = entry.gitFiles
+    const gitFiles = freshGit ? await listGitFiles(workdir) : entry.gitFiles
       ? new Set([...entry.gitFiles, ...entry.files.map(f => f.relPath)])
       : null
+    if (entry.cancelled) return
+    if (freshGit) entry.gitignore = parseGitignore(workdir)
     const collected: FileEntry[] = []
     const stats = await scanDir(
       workdir,
@@ -743,7 +747,7 @@ async function runIndexing(
       { maxFiles: entry.maxFiles, maxDepth: entry.maxDepth, isCancelled: () => entry.cancelled },
     )
     if (entry.cancelled) return
-    if (gitFiles) entry.gitFiles = gitFiles
+    entry.gitFiles = gitFiles
     collected.sort((a, b) => b.mtime - a.mtime)
     // Запись, не попавшая в переобход, могла не удалиться, а «не прочитаться»
     // (EPERM/EBUSY на Windows): файл на месте, stat по нему упал. Удалять
@@ -751,6 +755,7 @@ async function runIndexing(
     const after = new Set(collected.map(f => f.path))
     for (const [p, prev] of before) {
       if (after.has(p)) continue
+      if (freshGit && isIgnored(prev.relPath, prev.name, entry.gitignore, gitFiles)) continue
       // Удаление подтверждает только ENOENT/ENOTDIR; прочие коды и каталог
       // на месте файла — не повод терять запись молча.
       let gone = false
@@ -816,6 +821,10 @@ async function runIndexing(
     rescanTimer.unref?.()
   }
   _rescanSignals.set(workdir, requestRescan)
+  _refreshScans.set(workdir, () => {
+    entry.stale = true
+    return serial(() => rescanNow(true))
+  })
 
   const scheduleRescan = (fullPath: string): void => {
     pendingPaths.add(fullPath)
@@ -953,6 +962,7 @@ export async function stopIndexing(workdir: string): Promise<void> {
     await entry.watcher?.close()
   } catch { /* ignore */ }
   _rescanSignals.delete(workdir)
+  _refreshScans.delete(workdir)
   _indexes.delete(workdir)
   notifyInventory(workdir, null)
 }
@@ -994,6 +1004,13 @@ export function isInventoryAuthoritative(workdir: string): boolean {
  */
 export function requestInventoryRescan(workdir: string): void {
   _rescanSignals.get(workdir)?.('on demand')
+}
+
+/** Refresh an existing inventory from disk; a cold inventory already scans on startup. */
+export async function refreshFileInventory(workdir: string): Promise<void> {
+  const alreadyReady = _indexes.get(workdir)?.ready === true
+  await startIndexing(workdir)
+  if (alreadyReady) await _refreshScans.get(workdir)?.()
 }
 
 /**

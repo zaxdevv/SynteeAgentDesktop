@@ -4,6 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import type { Chat, Project, ProjectIcon, Message } from '../../../../../shared/types'
 import { PROJECT_ICONS, defaultProjectColor } from '../../../../../shared/projectAppearance'
 import AppIcon from '../../ui/AppIcon/AppIcon'
+import GlassCapsule from '../../ui/GlassCapsule/GlassCapsule'
 import PluginSidebarSlots from '../../ui/PluginSlot/PluginSidebarSlots'
 import IconButton from '../../ui/IconButton/IconButton'
 import ChatContextMenu, { type ContextMenuPos } from '../../ui/ChatContextMenu/ChatContextMenu'
@@ -850,6 +851,7 @@ function Sidebar({
       ) : (
         <motion.button
           className={`sidebar-chat-item ${isActive ? 'sidebar-chat-item--active' : ''} ${selectedIds.has(chat.id) ? 'sidebar-chat-item--selected' : ''} ${kbIndex >= 0 && visibleChatIds[kbIndex] === chat.id ? 'sidebar-chat-item--kb' : ''}`}
+          aria-current={isActive ? 'true' : undefined}
           data-chat-id={chat.id}
           title={tooltip}
           onMouseEnter={() => preloadChatOnHover(chat.id)}
@@ -872,6 +874,7 @@ function Sidebar({
           whileTap={{ scale: 0.99 }}
           transition={springHover}
         >
+          {isActive && <GlassCapsule layoutId="sidebar-active-chat" />}
           {chat.color && (
             <span className="sidebar-chat-color" style={{ background: chat.color }} />
           )}
@@ -1102,7 +1105,7 @@ function Sidebar({
       </div>
 
       {/* Список */}
-      <div className="sidebar-list" ref={listRef}>
+      <motion.div layoutScroll className="sidebar-list" ref={listRef}>
         {chatFilter === 'favorites' || chatFilter === 'archive' ? (
           flatSorted.length === 0 ? (
             <div className="sidebar-empty">
@@ -1180,7 +1183,7 @@ function Sidebar({
             )}
           </>
         )}
-      </div>
+      </motion.div>
 
       <ChatContextMenu
         chat={ctxMenu?.chat ?? null}

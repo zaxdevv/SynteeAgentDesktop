@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import type {
   Provider,
@@ -10,6 +10,7 @@ import type {
   CodexAuthState
 } from '../../../../../shared/types'
 import { BUILTIN_PROVIDERS_META } from '../../../../../shared/data/builtinModels'
+import { localInferenceUrl } from '../../../../../shared/localInference'
 import ModelPicker from '../../ui/ModelPicker/ModelPicker'
 import ReasoningSelector from '../../ui/ReasoningSelector/ReasoningSelector'
 import AppIcon from '../../ui/AppIcon/AppIcon'
@@ -35,7 +36,7 @@ import ProviderEditorDialog from './ProviderEditorDialog'
 import ProviderModelsDialog from './ProviderModelsDialog'
 import './AISettingsTab.css'
 
-type BaseModelRole = Exclude<ModelRole, `subagent:${string}`>
+type BaseModelRole = Exclude<ModelRole, `subagent:${string}` | `local-subagent:${string}`>
 
 const SUBAGENT_MODEL_META = [
   { id: 'researcher', label: 'Исследователь', desc: 'Изучение кода и файлов без изменений' },
@@ -75,6 +76,7 @@ const ROLE_META: Record<
   },
   stt: { label: 'Голос → Текст', desc: 'Распознавание речи', icon: 'mic', filterCaps: ['stt'] },
   subagent: { label: 'Суб-агенты', desc: 'Модель для дочерних агентов', icon: 'git-branch' },
+  'local-subagent': { label: 'Локальный субагент', desc: 'Модель на этом ПК для коротких текстовых задач', icon: 'git-branch' },
   tts: { label: 'Текст → Голос', desc: 'Озвучивание ответов', icon: 'volume', filterCaps: ['tts'] },
   embedding: {
     label: 'Embeddings',
@@ -94,6 +96,9 @@ export default function AISettingsTab() {
   const [allModels, setAllModels] = useState<ModelMeta[]>([])
   const [assignments, setAssignments] = useState<ModelAssignment[]>([])
   const [subagentModelsOpen, setSubagentModelsOpen] = useState(false)
+  const [loadingLocalModel, setLoadingLocalModel] = useState(false)
+  const [localModelStatus, setLocalModelStatus] = useState('')
+  const [lmStudioConnected, setLmStudioConnected] = useState(false)
   const [params, setParams] = useState<ModelParams>({
     systemPrompt: '',
     streaming: true,
@@ -196,6 +201,28 @@ export default function AISettingsTab() {
     return () => { off() }
   }, [])
 
+  useEffect(() => {
+    let active = true
+    const refresh = async () => {
+      try {
+        const [online, p, models, a] = await Promise.all([
+          window.syntee.providers.lmStudioStatus(),
+          window.syntee.providers.getAll() as Promise<Provider[]>,
+          window.syntee.models.getAll() as Promise<ModelMeta[]>,
+          window.syntee.models.getAssignments() as Promise<ModelAssignment[]>,
+        ])
+        if (!active) return
+        setLmStudioConnected(online)
+        setProviders(p)
+        setAllModels(models)
+        setAssignments(a)
+      } catch { /* The full settings load remains available. */ }
+    }
+    void refresh()
+    const off = window.syntee.on('providers:lmStudioChanged', () => { void refresh() })
+    return () => { active = false; off() }
+  }, [])
+
   const getProviderMeta = (id: string) => BUILTIN_PROVIDERS_META[id]
 
   const isCodexProvider = (id: string) =>
@@ -208,10 +235,11 @@ export default function AISettingsTab() {
     // или импортированный логин Codex CLI.
     if (isCodexProvider(id)) return Boolean(provider?.enabled) && !!codexAuth?.connected
     return !!provider && provider.enabled &&
-      !!(provider.apiKey || provider.anonymous || provider.isCustom || provider.type === 'ollama')
+      !!(provider.apiKey || provider.anonymous || provider.isCustom || localInferenceUrl(provider.baseUrl))
   }
   const statusLabel = (id: string, configured: boolean) => {
     if (id === GATEWAY_PROVIDER_ID) return configured ? 'Аккаунт подключён' : 'Требуется вход'
+    if (id === 'lm-studio') return lmStudioConnected ? 'Сервер подключён' : configured ? 'Сервер недоступен' : 'Ожидает локальный сервер'
     if (!isCodexProvider(id)) return configured ? 'Настроен' : 'Не настроен'
     if (!codexAuth?.connected) return 'Не настроен'
     const plan = codexAuth.plan ? ` · ${codexAuth.plan.charAt(0).toUpperCase()}${codexAuth.plan.slice(1)}` : ''
@@ -256,6 +284,23 @@ export default function AISettingsTab() {
       const next = [...prev.filter((x) => x.role !== role), a]
       return next
     })
+  }
+  const localProviders = useMemo(() => providers.filter(provider => provider.enabled && localInferenceUrl(provider.baseUrl)), [providers])
+  const localModels = useMemo(() => {
+    const ids = new Set(localProviders.map(provider => provider.id))
+    return allModels.filter(model => ids.has(model.providerId) && !model.capabilities.includes('embedding'))
+  }, [allModels, localProviders])
+  const loadLocalModel = async (role: ModelRole) => {
+    setLoadingLocalModel(true)
+    setLocalModelStatus('')
+    try {
+      const { model, contextLength } = await window.syntee.agent.loadLocalModel(role)
+      setLocalModelStatus(contextLength ? `${model} · окно ${contextLength.toLocaleString('ru-RU')} токенов` : `${model} загружена`)
+    } catch (error) {
+      setLocalModelStatus(error instanceof Error ? error.message : 'Не удалось загрузить модель.')
+    } finally {
+      setLoadingLocalModel(false)
+    }
   }
 
   const updateParams = async (patch: Partial<ModelParams>) => {
@@ -364,7 +409,7 @@ export default function AISettingsTab() {
                       />
                       <span className="provider-name">{meta.name}</span>
                       <span
-                        className={`provider-status ${configured ? 'provider-status--ok' : ''}`}
+                        className={`provider-status ${(id === 'lm-studio' ? lmStudioConnected : configured) ? 'provider-status--ok' : ''}`}
                       >
                         {statusLabel(id, configured)}
                       </span>
@@ -511,10 +556,37 @@ export default function AISettingsTab() {
                           : undefined
                       }
                       placeholder="Не выбрано"
-                      sharedModels={allModels}
-                      sharedProviders={providers}
+                      sharedModels={role === 'local-subagent' ? localModels : allModels}
+                      sharedProviders={role === 'local-subagent' ? localProviders : providers}
                     />
                   </div>
+                  {role === 'local-subagent' && (
+                    <details className="subagent-inline-settings local-role-settings">
+                      <summary className="subagent-inline-summary">Локальные модели по ролям</summary>
+                      <div className="subagent-models-body">
+                        <p className="ai-assignments-hint">Укажите модель для роли или оставьте общую. Загрузка LM Studio применяет параметры из раздела «Агент».</p>
+                        {[{ id: '', label: 'Общая модель' }, ...SUBAGENT_MODEL_META].map(meta => {
+                          const key = (meta.id ? `local-subagent:${meta.id}` : 'local-subagent') as ModelRole
+                          const selected = assignments.find(item => item.role === key)
+                          const canLoad = localProviders.some(provider => provider.id === selected?.providerId && provider.type === 'lm-studio')
+                          return (
+                            <div key={key} className="subagent-model-row">
+                              <div className="assignment-label">{meta.label}</div>
+                              <div className="assignment-picker">
+                                {meta.id && <ModelPicker sharedModels={localModels} sharedProviders={localProviders}
+                                  value={selected?.modelId || ''} providerId={selected?.providerId || ''}
+                                  placeholder="Общая модель" onChange={(modelId, pid) => setAssignment(key, modelId, pid)} />}
+                                {meta.id && selected?.modelId && <button className="provider-btn" onClick={() => setAssignment(key, '', '')}>Сбросить</button>}
+                                {canLoad && selected?.modelId && <button className="provider-btn" disabled={loadingLocalModel}
+                                  onClick={() => void loadLocalModel(key)}>{loadingLocalModel ? 'Загрузка…' : 'Загрузить в LM Studio'}</button>}
+                              </div>
+                            </div>
+                          )
+                        })}
+                        {localModelStatus && <p className="ai-assignments-hint" role="status">{localModelStatus}</p>}
+                      </div>
+                    </details>
+                  )}
                   {role === 'subagent' && (
                     <div className="subagent-inline-settings">
                       <button

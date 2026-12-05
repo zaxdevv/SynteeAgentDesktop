@@ -77,6 +77,7 @@ export interface AssistantsSettings {
   modelSize: 'auto' | AssistantModelSize
   /** Контекст локальной модели: 'auto' — по RAM и доступным ядрам. */
   ctxSize: AssistantCtxSize
+  idleTimeoutMinutes: 0 | 5 | 15 | 30
   /**
    * Устройство мини-агентов: 'auto' — CPU или уже проверенный в этой сессии
    * Vulkan-GPU; 'gpu' — попытка запуска Vulkan с откатом на CPU;
@@ -104,6 +105,7 @@ export const DEFAULT_ASSISTANTS_SETTINGS: AssistantsSettings = {
   economistEnabled: true,
   modelSize: 'auto',
   ctxSize: 'auto',
+  idleTimeoutMinutes: 5,
   device: 'auto',
   hintBudgetTokens: 300,
   hintCooldownRounds: 1,

@@ -1,4 +1,4 @@
-import { ipcMain } from 'electron'
+import { BrowserWindow, ipcMain } from 'electron'
 import type Store from 'electron-store'
 import type { Provider, ModelMeta, ModelAssignment, ModelParams } from '../../shared/types'
 import { BUILTIN_MODELS } from '../../shared/data/builtinModels'
@@ -9,6 +9,7 @@ import { fetchCodexModels } from '../services/codexAuth'
 import { getGatewayApiUrl } from '../services/gatewayClient'
 import { hasTokens } from '../services/tokenStore'
 import { fetchGatewayModels } from './gateway.ipc'
+import { createLmStudioCatalog, LM_STUDIO_ID } from '../services/lmStudioCatalog'
 
 // ── Кэш моделей Syntee-Gateway ─────────────────────────────────────────────
 // Переехал в core/tokens/gatewayModelsCache.ts: его теперь читает и core-код
@@ -191,16 +192,17 @@ async function fetchProviderModels(
 
   // Timestamp провайдера + кэш моделей — общий шаг для обоих источников.
   if (!error) {
-    const idx = list.findIndex(p => p.id === providerId)
+    const current = store.get('providers', []) as Provider[]
+    const idx = current.findIndex(p => p.id === providerId && p.baseUrl === provider.baseUrl)
     if (idx >= 0) {
-      list[idx].lastModelsFetch = Date.now()
-      store.set('providers', list)
+      current[idx] = { ...current[idx], lastModelsFetch: Date.now() }
+      store.set('providers', current)
     }
 
     // Сохраняем модели в cachedModels — убираем старые от этого провайдера, добавляем новые
     const cached = store.get('cachedModels', []) as ModelMeta[]
     const filtered = cached.filter(m => m.providerId !== providerId)
-    store.set('cachedModels', [...filtered, ...fetched])
+    if (idx >= 0) store.set('cachedModels', [...filtered, ...fetched])
   }
 
   // Добавляем ручные переопределения
@@ -293,6 +295,14 @@ function autoRefreshOpencodeModels(store: Store, force = false): void {
 }
 
 export function registerProviderIPC(store: Store): void {
+  const lmStudio = createLmStudioCatalog(store, () => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send('providers:lmStudioChanged')
+    }
+  })
+  ipcMain.handle('providers:lmStudioStatus', () => lmStudio.isConnected())
+  setTimeout(() => void lmStudio.refresh(), 1200).unref()
+  setInterval(() => void lmStudio.refresh(), 45_000).unref()
 
   // ── Auto-seed OpenCode Zen Free ────────────────────────────────────────────
   // Анонимный провайдер (без ключа) — готов «из коробки». Idempotent: если
@@ -375,9 +385,11 @@ export function registerProviderIPC(store: Store): void {
     if (idx >= 0) list[idx] = provider
     else list.push(provider)
     store.set('providers', list)
+    if (provider.id === LM_STUDIO_ID) lmStudio.configure(provider.enabled)
   })
 
   ipcMain.handle('providers:delete', (_e, id: string) => {
+    if (id === LM_STUDIO_ID) lmStudio.configure(false)
     const list = (store.get('providers', []) as Provider[]).filter(p => p.id !== id)
     store.set('providers', list)
     // Удаляем все модели этого провайдера: кастомные и закэшированные.
@@ -411,6 +423,7 @@ export function registerProviderIPC(store: Store): void {
   })
 
   ipcMain.handle('providers:fetchModels', async (_e, providerId: string) => {
+    if (providerId === LM_STUDIO_ID) return lmStudio.refresh()
     return fetchProviderModels(store, providerId)
   })
 
@@ -451,9 +464,17 @@ export function registerProviderIPC(store: Store): void {
     // Cached/custom модели. Дозаполняем статы из каталога models.dev «на лету»:
     // каталог мог расшириться после сохранения модели (новые capabilities,
     // цены, описания). Триггер — хоть один пробел в данных модели.
+    const modelKeys = new Set(all.map(model => JSON.stringify([model.providerId, model.id])))
     for (const m of [...cached, ...custom]) {
       if (m.providerId === GATEWAY_PROVIDER_ID) continue
-      if (all.find(x => x.id === m.id && x.providerId === m.providerId)) continue
+      const key = JSON.stringify([m.providerId, m.id])
+      if (modelKeys.has(key)) continue
+      if (m.providerId === LM_STUDIO_ID && !enabledIds.includes(LM_STUDIO_ID)) continue
+      modelKeys.add(key)
+      if (m.providerId === LM_STUDIO_ID) {
+        all.push(m)
+        continue
+      }
       const needsEnrich = m.capabilities.length === 0 || !m.description
         || m.inputPrice === undefined || m.contextWindow === 0
       if (needsEnrich) {

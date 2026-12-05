@@ -97,8 +97,9 @@ export interface AgentCallbacks {
    */
   onConfirm?: (toolName: string, args: Record<string, unknown>) => Promise<boolean | { approved: boolean; always?: AllowScope; match?: 'action' | 'tool' }>
   approvalMode?: import('../../shared/types').ApprovalMode
-  onSpawnAgent?: (opts: { id: string; task: string; model?: string; isolation?: 'auto' | 'worktree' | 'none'; role?: string; callId?: string }) => Promise<{ summary: string; error?: string }>
-  onGetAgentStatus?: (agentId: string) => Promise<{ status: string; currentStep?: string; stepsCount: number } | null>
+  onSpawnAgent?: (opts: { id: string; task: string; model?: string; isolation?: 'auto' | 'worktree' | 'none'; role?: string; callId?: string; background?: boolean; local?: boolean }) => Promise<{ summary: string; error?: string; started?: boolean }>
+  onGetAgentStatus?: (agentId: string, wait?: boolean) => Promise<{ status: string; currentStep?: string; stepsCount: number; summary?: string; error?: string } | null>
+  onCollectBackgroundAgents?: () => Promise<Array<{ id: string; summary: string; error?: string }>>
   /**
    * SPA-fallback для fetch_page: рендерит страницу через скрытый BrowserWindow
    * (встроенный Chromium) в main-процессе. Возвращает структурный markdown
@@ -357,6 +358,7 @@ export type NormalizedToolCall = {
 }
 
 export type AgentRuntimeOptions = {
+  localInference?: { budget: number; settings?: import('../../shared/localInference').LocalInferenceSettings }
   /** false keeps eager native MCP schemas for compatibility/debugging. */
   deferredMcpTools?: boolean
   autoMemoryInterval?: number

@@ -162,6 +162,7 @@ function bridgeHarness(overrides = {}) {
   const settings = {
     enabled: true, watcherEnabled: true, navigatorEnabled: true, archivistEnabled: true,
     janitorEnabled: true, modelSize: 'auto', ctxSize: 'auto', device: 'auto',
+    hintBudgetTokens: 300, navigatorInterval: 6,
     sources: { memory: true, skills: true },
   }
   let memory = overrides.memory ?? { enabled: true, global: true, project: true, chat: true, auto: true }
@@ -172,6 +173,7 @@ function bridgeHarness(overrides = {}) {
         async collect(trigger) { return overrides.collect?.(trigger) ?? { memory: overrides.memoryHints ?? [], skills: overrides.skillHints ?? [] } }
       },
       hashContext: text => text,
+      watcherQuery: text => text,
     },
     '../../shared/assistants': { DEFAULT_ASSISTANTS_SETTINGS: settings, ASSISTANTS_LOG_MAX_ENTRIES: 500, ASSISTANTS_LOG_RETENTION_MS: 24 * 3600 * 1000 },
     '../../core/logger': {
@@ -188,8 +190,8 @@ function bridgeHarness(overrides = {}) {
     '../../core/sidecar/sidecarClient': { resolveSemanticModelPaths: () => null },
     '../localModels/LocalModelManager': {
       localModels: {
-        setModelSize() {}, setCtxSetting() {}, setDevice() {}, shutdown() {},
-        ensureReady: async () => { counts.wake++; return true }, getState: () => 'idle',
+        setModelSize() {}, setCtxSetting() {}, setDevice() {}, setIdleTimeout() {}, shutdown() {},
+        ensureReady: async () => { counts.wake++; return overrides.startup ?? true }, getState: () => 'idle',
       },
     },
     './modelManager': { detectModelSize: () => '1.2B', isModelSize: value => ['1.2B', '1B', '0.8B'].includes(value) },
@@ -317,6 +319,33 @@ test('Archivist persists final-run facts after its worker exits', async () => {
   await tick()
   assert.equal(counts.saved, 1)
   bridge.detachAssistants('a')
+})
+
+test('Archivist waits for a cold startup and stops saving if chat memory is turned off', async () => {
+  const startup = deferred()
+  const facts = deferred()
+  let generations = 0
+  const { bridge, attach, counts } = bridgeHarness({
+    startup: startup.promise,
+    llm: { distillSession: async () => { generations++; return facts.promise } },
+  })
+  const event = { kind: 'archivist', transcript: 'durable project decisions '.repeat(30) }
+  attach('disabled', { memoryAllowed: false })
+  await bridge.onAssistantEvent('disabled', event)
+  assert.equal(counts.wake, 0)
+  const worker = attach('sleeping')
+  await bridge.onAssistantEvent('sleeping', event)
+  await tick()
+  assert.equal(generations, 0)
+  startup.resolve(true)
+  await tick()
+  assert.equal(generations, 1)
+  worker.emit('exit')
+  bridge.setActiveAssistantMemoryAllowed('sleeping', false)
+  facts.resolve([{ content: 'Use the project convention', kind: 'project' }])
+  await tick()
+  assert.equal(counts.saved, 0)
+  bridge.detachAssistants('disabled')
 })
 
 test('Archivist gates short transcripts and disabled memory in main before waking the model', async () => {
@@ -757,6 +786,38 @@ test('chat-specific memory opt-out persists across global assistant setting chan
   assert.ok(broadcasts.every(message => !message.settings.sources.memory))
   assert.equal(worker.messages.filter(message => message.type === 'hint').length, 0)
   bridge.detachAssistants('memory-disabled')
+})
+
+test('a subagent inherits memory opt-out and limits mini-agent hints independently of its parent', async () => {
+  const { bridge, attach, counts } = bridgeHarness({
+    collect: trigger => ({
+      memory: [{ id: trigger.error ?? trigger.text, source: 'memory', content: trigger.error ?? trigger.text, score: 1 }],
+      skills: [],
+    }),
+  })
+  const parent = attach('parent')
+  const child = attach('subagent:child', { parentChatId: 'parent', projectId: 'project', memoryAllowed: true })
+  assert.equal(child.messages[0].settings.hintBudgetTokens, 120)
+  assert.equal(child.messages[0].settings.navigatorInterval, 10)
+  assert.equal(child.messages[0].settings.archivistEnabled, false)
+  assert.equal(child.messages[0].settings.sources.skills, false)
+  assert.equal(parent.messages[0].settings.hintBudgetTokens, 300)
+  assert.equal(parent.messages[0].settings.archivistEnabled, true)
+
+  await bridge.onAgentEvent('subagent:child', { kind: 'task_start', text: 'First relevant result' })
+  for (const error of ['Relevant first error', 'Relevant second error']) {
+    await bridge.onAgentEvent('subagent:child', { kind: 'tool_error', toolName: 'read_file', error })
+  }
+  assert.equal(child.messages.filter(message => message.type === 'hint').length, 2)
+  assert.equal(parent.messages.filter(message => message.type === 'hint').length, 0)
+  assert.equal(counts.wake, 0)
+  bridge.setActiveAssistantMemoryAllowed('parent', false)
+  bridge.updateAssistantsSettings({ sources: { memory: true, skills: true } })
+  assert.equal(child.messages.at(-1).settings.sources.memory, false)
+  child.emit('exit')
+  await bridge.onAgentEvent('subagent:child', { kind: 'task_start', text: 'Finished run' })
+  assert.equal(child.messages.filter(message => message.type === 'hint').length, 2)
+  bridge.detachAssistants('parent')
 })
 
 test('steering drops an in-flight Watcher result and tags only the new hint with the new task revision', async () => {

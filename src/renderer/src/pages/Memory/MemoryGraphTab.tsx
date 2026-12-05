@@ -8,6 +8,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import AppIcon from '../../components/ui/AppIcon/AppIcon'
+import GlassCapsule from '../../components/ui/GlassCapsule/GlassCapsule'
 import {
   whileHoverSm, whileTapSm, whileHoverTiny, whileTapTiny,
   whileHoverListItem, whileTapListItem, springHover,
@@ -64,12 +65,15 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
   const [showIsolated, setShowIsolated] = useState(true)
   const [showEdgeFilters, setShowEdgeFilters] = useState(false)
   const [showAdvanced, setShowAdvanced] = useState(false)
+  const graphLoad = useRef(0)
   const canvasRef = useRef<GraphCanvasHandle>(null)
 
   // ─── Data loading ──────────────────────────────────────────────────────────
 
   const load = useCallback(async () => {
+    const loadId = ++graphLoad.current
     if (!selectedProjectId) {
+      setLoading(false)
       setGraph({ nodes: [], edges: [] })
       setStats(null)
       return
@@ -81,17 +85,24 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
         (window.syntee as any).graph.get(selectedProjectId, { limit: 400 }) as Promise<{ nodes: GraphNode[]; edges: GraphEdge[] }>,
         (window.syntee as any).graph.stats(selectedProjectId) as Promise<GraphStats>,
       ])
+      if (graphLoad.current !== loadId) return
       setGraph(graphData)
       setStats(statsData)
     } catch (e) {
-      setError((e as Error).message)
+      if (graphLoad.current === loadId) setError((e as Error).message)
     } finally {
-      setLoading(false)
+      if (graphLoad.current === loadId) setLoading(false)
     }
   }, [selectedProjectId])
 
   // eslint-disable-next-line react-hooks/set-state-in-effect
-  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    setSelectedNode(null)
+    setGraph(null)
+    setStats(null)
+    void load()
+    return () => { graphLoad.current++ }
+  }, [load])
 
   // ─── Filtered data ─────────────────────────────────────────────────────────
 
@@ -156,13 +167,17 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
   const handleRebuild = async () => {
     if (!selectedProjectId) return
     setLoading(true)
+    setError(null)
+    const requestId = ++graphLoad.current
     try {
       await (window.syntee as any).graph.rebuild(selectedProjectId)
+      if (graphLoad.current !== requestId) return
+      setSelectedNode(null)
       await load()
     } catch (e) {
-      setError((e as Error).message)
+      if (graphLoad.current === requestId) setError((e as Error).message)
     } finally {
-      setLoading(false)
+      if (graphLoad.current === requestId) setLoading(false)
     }
   }
 
@@ -339,8 +354,8 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
           <motion.button className="graph-action-btn" onClick={handlePruneIsolated} title="Удалить изолированные узлы" whileHover={whileHoverSm} whileTap={whileTapSm} transition={springHover}>
             <AppIcon name="trash" size="sm" /> Чистка
           </motion.button>
-          <motion.button className="graph-action-btn graph-action-btn--primary" onClick={handleRebuild} disabled={loading} title="Полная перестройка" whileHover={whileHoverSm} whileTap={whileTapSm} transition={springHover}>
-            <AppIcon name="refreshCw" size="sm" className={loading ? 'graph-action-btn-spinner' : ''} /> {loading ? '…' : 'Перестроить'}
+          <motion.button className="graph-action-btn graph-action-btn--primary" onClick={handleRebuild} disabled={loading} title="Обновить граф из записей и сводок" whileHover={whileHoverSm} whileTap={whileTapSm} transition={springHover}>
+            <AppIcon name="refreshCw" size="sm" className={loading ? 'graph-action-btn-spinner' : ''} /> {loading ? '…' : 'Обновить'}
           </motion.button>
         </div>
       </div>
@@ -353,17 +368,14 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
             <motion.button
               key={mode}
               className={`graph-view-btn ${viewMode === mode ? 'graph-view-btn--active' : ''}`}
+              aria-pressed={viewMode === mode}
               onClick={() => applyViewMode(mode)}
               whileHover={whileHoverListItem}
               whileTap={whileTapListItem}
               transition={springHover}
             >
               {viewMode === mode && (
-                <motion.span
-                  layoutId="graph-view-active"
-                  className="graph-view-btn-pill"
-                  transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                />
+                <GlassCapsule layoutId="graph-view-active" />
               )}
               <span className="graph-view-btn-label">
                 {mode === 'all' ? 'Все' : mode === 'memory' ? 'Память' : 'Файлы'}
@@ -609,7 +621,7 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
                 >
                   {NODE_TYPE_META[selectedNode.type]?.label ?? selectedNode.type}
                 </span>
-                <motion.button className="sidepanel-close" onClick={() => setSelectedNode(null)} whileHover={whileHoverTiny} whileTap={whileTapTiny} transition={springHover}>×</motion.button>
+                <motion.button className="sidepanel-close" aria-label="Закрыть карточку узла" onClick={() => setSelectedNode(null)} whileHover={whileHoverTiny} whileTap={whileTapTiny} transition={springHover}>×</motion.button>
               </div>
               <div className="sidepanel-body">
                 <div className="sidepanel-label">{selectedNode.label}</div>
@@ -618,11 +630,11 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
                   <div className="sidepanel-section-title">Метаданные</div>
                   <div className="sidepanel-meta">
                     <div className="sidepanel-meta-item">
-                      <span className="sidepanel-meta-key">Weight</span>
+                      <span className="sidepanel-meta-key">Вес</span>
                       <span className="sidepanel-meta-value">{selectedNode.weight.toFixed(1)}</span>
                     </div>
                     <div className="sidepanel-meta-item">
-                      <span className="sidepanel-meta-key">Pinned</span>
+                      <span className="sidepanel-meta-key">Закреплён</span>
                       <span className="sidepanel-meta-value">{selectedNode.pinned ? '★ да' : 'нет'}</span>
                     </div>
                     {selectedNode.sourceKind && (

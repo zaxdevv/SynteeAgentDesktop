@@ -2,8 +2,28 @@ import { ipcMain, BrowserWindow } from 'electron'
 import type Store from 'electron-store'
 import { agentManager } from '../managers/AgentManager'
 import { DEFAULT_AGENT_SETTINGS } from '../../shared/types'
+import type { AgentSettings, ModelAssignment, Provider } from '../../shared/types'
+import { loadLmStudioModel } from '../services/localSubagent'
 
 export function registerAgentIPC(store: Store, getWindow: () => BrowserWindow | null) {
+  let loadingLocalModel = false
+  ipcMain.handle('agent:loadLocalModel', async (_event, role: unknown) => {
+    if (typeof role !== 'string' || (role !== 'local-subagent' && !role.startsWith('local-subagent:'))) {
+      throw new Error('Выберите назначение локального субагента.')
+    }
+    if (loadingLocalModel || agentManager.getRunningCount() > 0) throw new Error('Дождитесь завершения активных субагентов или загрузки модели.')
+    const assignments = store.get('modelAssignments', []) as ModelAssignment[]
+    const assignment = assignments.find(item => item.role === role && item.modelId)
+    const provider = (store.get('providers', []) as Provider[]).find(item => item.id === assignment?.providerId)
+    if (!assignment || !provider) throw new Error('Сначала назначьте модель LM Studio в разделе «ИИ и модели».')
+    const settings = store.get('agentSettings', DEFAULT_AGENT_SETTINGS) as AgentSettings
+    loadingLocalModel = true
+    try {
+      return await loadLmStudioModel(assignment, provider, settings.localSubagentContextTokens, settings.localInference)
+    } finally {
+      loadingLocalModel = false
+    }
+  })
   // Инициализируем AgentManager
   agentManager.init(store)
   // Регистрируем getter окна для broadcast. Раньше тут был capture-паттерн

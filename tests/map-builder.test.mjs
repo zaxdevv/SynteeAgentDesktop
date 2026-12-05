@@ -217,6 +217,7 @@ function createIndexer(workdir, initial) {
   const mod = {
     state,
     startIndexing: async () => {},
+    refreshFileInventory: async () => { await initial.refresh?.(state) },
     getAllFiles: () => state.files.map(fileEntry),
     subscribeFileChanges: () => () => {},
     isPathIgnored: () => false,
@@ -397,7 +398,7 @@ function loadMapBuilder({ store, indexer, sidecar, semantic, projects }) {
     '../db': db,
     '../sidecar/sidecarClient': sidecar,
     '../mentions/fileIndexer': indexer,
-    '../../shared/projectMap': { DEFAULT_PROJECT_MAP_SPEED: DEFAULT_SPEED },
+    '../../shared/projectMap': { DEFAULT_PROJECT_MAP_SPEED: DEFAULT_SPEED, isCodeMapPhaseTerminal: phase => ['partial', 'ready', 'error'].includes(phase) },
     './mapStore': store,
     './mapResolver': resolverShim,
     './mapSemantic': semantic,
@@ -783,7 +784,14 @@ test('opening a watched map reuses it while explicit rebuild and inventory repla
   const projectId = 'p1'
   const store = createStore()
   const sidecar = createSidecar()
-  const indexer = createIndexer(workdir, { files: ['a.ts'], status: inventoryStatus({ files: 1, workdir }) })
+  const indexer = createIndexer(workdir, {
+    files: ['a.ts'],
+    status: inventoryStatus({ files: 1, workdir }),
+    refresh: async state => {
+      state.files = ['a.ts', 'added.ts']
+      state.status = inventoryStatus({ files: 2, workdir })
+    },
+  })
   const manager = bootManager(loadMapBuilder({
     store, indexer, sidecar, semantic: createSemantic(),
     projects: { [projectId]: { id: projectId, name: 'P1', workdir } },
@@ -807,8 +815,11 @@ test('opening a watched map reuses it while explicit rebuild and inventory repla
   assert.ok(await waitFor(() => [...store.nodes.values()].some(n => n.name === 'changed')), 'watcher changes are still applied')
   assert.equal(buildCount(), 1)
 
+  fs.writeFileSync(path.join(workdir, 'added.ts'), 'export function added() {}\n')
+  manager.rebuildProject(projectId)
   manager.rebuildProject(projectId)
   assert.ok(await ready(2), 'rebuild remains available')
+  assert.ok(store.files.has('added.ts'), 'manual rebuild picks up files missed by the old inventory')
 
   indexer.state.status = inventoryStatus({ files: 1, workdir, startedAt: 1 })
   manager.ensureProject(projectId)
@@ -835,7 +846,7 @@ test('preempt: фоновая сборка уступает активному �
   manager.activeProjectId = 'p1'
   manager.pendingChanges.set(activeDir, new Set(['a.ts']))
 
-  const build = manager.buildProject('p2', true)
+  const build = manager.buildProject('p2', false)
   // Даём фоновой сборке начать паузы между файлами.
   await sleep(60)
   await build

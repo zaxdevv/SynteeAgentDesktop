@@ -4,6 +4,9 @@
  * Сохранение происходит в main thread через сообщение 'done'.
  */
 import { parentPort, workerData } from 'worker_threads'
+import type { LocalInferenceSettings } from '../../shared/localInference'
+import type { ModelAssignment, Provider } from '../../shared/types'
+import { effectiveLocalBudget } from '../services/localSubagent'
 import { AIClient, setGatewayToken, setGatewayTokenRefresher, setCodexToken, setCodexTokenRefresher } from '../../core/ai/AIClient'
 import { Agent } from '../../core/agent/Agent'
 import type { ContextCountedInfo } from '../../core/agent/types'
@@ -89,32 +92,11 @@ const earlySteers: SteerEntry[] = []
 const earlyHints: Array<import('../../shared/assistants').HintCandidate> = []
 let earlyAssistantsSettings: import('../../shared/assistants').AssistantsSettings | null = null
 
-/**
- * Настройки мини-агентов для ЭТОГО воркера, известные с самого старта.
- *
- * Раньше единственным источником был postMessage 'assistants_settings' из
- * attachAssistants — а он молча выходит, когда глобальный тумблер выключен
- * (и вообще не вызывается для суб-агентов). Воркер стартовал с
- * DEFAULT_ASSISTANTS_SETTINGS (enabled: true), и первый раунд успевал
- * прогнать briefing/janitor/watcher, хотя мини-агенты выключены.
- * Теперь снапшот приходит в workerData и применяется ДО первого раунда.
- *
- * Суб-агент: детерминированный janitor (свёртка tool-результатов, без LLM)
- * остаётся, LLM-роли гасятся — у суб-агента нет UI и локальная модель ему
- * не положена (onAssistantEvent ему тоже не ставим, см. ниже).
- */
+/** The snapshot applies even when disabled assistants never attach to the worker. */
 function resolveWorkerAssistantsSettings(): import('../../shared/assistants').AssistantsSettings | null {
   const data = workerData as Record<string, unknown>
   const raw = data.assistantsSettings as import('../../shared/assistants').AssistantsSettings | undefined
-  if (!raw || typeof raw.enabled !== 'boolean') return null
-  if (!data.isSubAgent) return raw
-  return {
-    ...raw,
-    watcherEnabled: false,
-    navigatorEnabled: false,
-    archivistEnabled: false,
-    briefingEnabled: false,
-  }
+  return raw && typeof raw.enabled === 'boolean' ? raw : null
 }
 
 // set() мутирует локальную копию storeData — иначе API key round-robin
@@ -298,6 +280,8 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       toolOutputMode: string
       enableThinking: boolean
       autoMemoryInterval?: number
+      localSubagentContextTokens?: number
+      localInference?: LocalInferenceSettings
       readFileCache?: boolean
       maxRepeatedToolCalls?: number
       maxRepeatedErrors?: number
@@ -579,11 +563,13 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       try { installRustTokenCounter() } catch (e) { console.warn('[ai-worker] installRustTokenCounter FAILED:', e) }
       // Incognito-чаты (side chat) не пишут рабочую память — не ставим
       // callback, Agent сам короткозит через проверку !this.onUpdateWorkingMemory.
-      if (!incognito) {
+      if (!incognito && !isSubAgent) {
         agent.onUpdateWorkingMemory = (cid, content, mode) => {
           console.log('[ai-worker] update_working_memory:', cid, mode, content.length, 'chars')
           send({ type: 'update_working_memory', chatId: cid, content, mode })
         }
+      }
+      if (!incognito) {
         agent.onGetWorkingMemory = (cid) => {
           // Синхронно читаем из БД — getWorkingMemory импортирован в main thread
           // В воркере нет прямого доступа к БД — используем кэш из workerData
@@ -607,13 +593,9 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
         send({ type: 'file_snapshot', chatId, msgId, snapshot })
       }
       // Канал для LLM-зависимых мини-агентов (navigator/archivist) — main
-      // решает, запускать ли локальную модель. Суб-агенту он не ставится
-      // вовсе: у него нет своего UI-чата в main, а детерминированные роли
-      // (janitor-свёртка) работают и без LLM-событий.
-      if (!isSubAgent) {
-        agent.onAssistantEvent = (evt) => {
-          send({ type: 'assistant_event', chatId, ...evt })
-        }
+      // Main resolves advisory work for both main and child runs.
+      agent.onAssistantEvent = (evt) => {
+        send({ type: 'assistant_event', chatId, ...evt })
       }
 
       // Синхронизируем workdir/projectId/chatId/gateway/колбэки в ToolDispatcher —
@@ -622,6 +604,16 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       agent.syncToolDispatcher()
 
       console.log('[ai-worker] calling agent.run()... content=%d chars, history=%d msgs', content.length, history.length)
+      let delegationRequestId = 0
+      let hasBackgroundAgents = false
+      const localAssignment = isSubAgent && storeData.localSubagentRun === true
+        ? (storeData.modelAssignments as ModelAssignment[] | undefined)?.find(item => item.role === 'subagent')
+        : undefined
+      const localProvider = localAssignment && (storeData.providers as Provider[] | undefined)?.find(item => item.id === localAssignment.providerId)
+      const localInference = localAssignment && localProvider ? {
+        budget: await effectiveLocalBudget(localAssignment, localProvider, agentSettings.localSubagentContextTokens, runAbort.signal),
+        settings: agentSettings.localInference,
+      } : undefined
       await agent.run(
         content,
         {
@@ -939,7 +931,8 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             return new Promise((resolve) => {
               const replyId = `spawn-reply-${opts.id}`
               replyHandlers.set(replyId, (reply) => {
-                resolve({ summary: reply.summary as string, error: reply.error as string | undefined })
+                if (reply.started === true) hasBackgroundAgents = true
+                resolve({ summary: reply.summary as string, error: reply.error as string | undefined, started: reply.started === true })
               })
               send({ type: 'spawn_agent', chatId, msgId, replyId, ...opts })
             })
@@ -975,13 +968,24 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
           onLog: (msg) => {
             console.log(`[ai-worker:${chatId.slice(0, 8)}] ${msg}`)
           },
-          onGetAgentStatus: (agentId) => {
+          onGetAgentStatus: (agentId, wait) => {
             return new Promise((resolve) => {
-              const replyId = `get-status-${agentId}-${Date.now()}`
+              const replyId = `delegate-reply-${++delegationRequestId}`
               replyHandlers.set(replyId, (reply) => {
-                resolve(reply.status as { status: string; currentStep?: string; stepsCount: number } | null)
+                resolve(reply.status as { status: string; currentStep?: string; stepsCount: number; summary?: string; error?: string } | null)
               })
-              send({ type: 'get_agent_status', chatId, msgId, replyId, agent_id: agentId })
+              send({ type: 'get_agent_status', chatId, msgId, replyId, agent_id: agentId, wait })
+            })
+          },
+          onCollectBackgroundAgents: () => {
+            if (!hasBackgroundAgents) return Promise.resolve([])
+            hasBackgroundAgents = false
+            return new Promise((resolve) => {
+              const replyId = `delegate-reply-${++delegationRequestId}`
+              replyHandlers.set(replyId, (reply) => {
+                resolve(reply.results as Array<{ id: string; summary: string; error?: string }>)
+              })
+              send({ type: 'collect_background_agents', chatId, msgId, replyId })
             })
           },
           onManageChats: (payload) => {
@@ -1217,6 +1221,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
           fileCacheSnapshot: (workerData as Record<string, unknown>).fileCacheSnapshot as Record<string, import('../../core/context/fileCacheTypes').FileCacheEntry> | undefined,
           planningMode,
           subagentRole,
+          localInference,
           orchestration,
           imageParts: imageParts as Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string; detail?: string } }> | undefined,
         }

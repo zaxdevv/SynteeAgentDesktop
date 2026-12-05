@@ -56,6 +56,15 @@ test('Watcher scopes E5 memory to the current project and forwards disabled scop
   assert.equal(harness.calls[0].memoryChat, false)
 })
 
+test('Watcher keeps a file or feature named at the end of a long task and sends a bounded search', async () => {
+  const harness = watcherHarness()
+  const task = 'Please help. '.repeat(250) + 'Inspect the cookie configuration.'
+  const hints = await harness.make('A').onTrigger({ kind: 'task_start', text: task }, true)
+  assert.equal(hints[0].id, 'mem-project-A')
+  assert.ok(harness.calls[0].query.length <= 1200)
+  assert.match(harness.calls[0].query, /cookie configuration\.$/)
+})
+
 test('disabled memory never reaches the sidecar, and disabling during a search discards its result', async () => {
   const harness = watcherHarness({ enabled: false, global: true, project: true, chat: true })
   assert.equal((await harness.make('A').onTrigger({ kind: 'task_start', text: 'cookie configuration' })).length, 0)

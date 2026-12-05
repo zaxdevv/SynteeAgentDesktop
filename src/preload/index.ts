@@ -803,6 +803,7 @@ const synteeAPI = {
     children: (parentId: string) => ipcRenderer.invoke('agent:children', parentId),
     clearChat: (chatId: string) => ipcRenderer.invoke('agent:clearChat', chatId),
     getSettings: () => ipcRenderer.invoke('agent:getSettings'),
+    loadLocalModel: (role: string) => ipcRenderer.invoke('agent:loadLocalModel', role) as Promise<{ model: string; contextLength?: number }>,
     setSettings: (s: unknown) => ipcRenderer.invoke('agent:setSettings', s),
     // ── Разрешения (глобальные + per-project overrides) ──
     getPermissions: () => ipcRenderer.invoke('agent:getPermissions'),
@@ -877,6 +878,7 @@ const synteeAPI = {
   // Провайдеры и модели
   providers: {
     getAll: () => ipcRenderer.invoke('providers:getAll'),
+    lmStudioStatus: () => ipcRenderer.invoke('providers:lmStudioStatus') as Promise<boolean>,
     save: (provider: unknown) => ipcRenderer.invoke('providers:save', provider),
     delete: (id: string) => ipcRenderer.invoke('providers:delete', id),
     testKey: (providerId: string, provider?: unknown) => ipcRenderer.invoke('providers:testKey', providerId, provider),

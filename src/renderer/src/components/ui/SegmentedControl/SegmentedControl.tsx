@@ -1,5 +1,5 @@
 import { useId } from 'react'
-import { motion } from 'framer-motion'
+import GlassCapsule from '../GlassCapsule/GlassCapsule'
 import './SegmentedControl.css'
 
 export interface SegmentedOption {
@@ -36,11 +36,7 @@ export default function SegmentedControl({ value, onChange, options, layoutKey }
           onClick={() => onChange(o.value)}
         >
           {value === o.value && (
-            <motion.span
-              layoutId={`ui-segmented-${lid}`}
-              className="ui-segmented__pill"
-              transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-            />
+            <GlassCapsule layoutId={`ui-segmented-${lid}`} />
           )}
           <span className="ui-segmented__label">{o.label}</span>
         </button>

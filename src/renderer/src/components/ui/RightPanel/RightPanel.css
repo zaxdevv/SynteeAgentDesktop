@@ -388,3 +388,14 @@
 .rp-tab[draggable="true"]:active {
   cursor: grabbing;
 }
+
+.right-panel .right-panel__header {
+  background: var(--workspace-lens);
+  border-bottom-color: var(--workspace-edge);
+  box-shadow: inset 0 1px var(--workspace-rim);
+}
+.right-panel .rp-tab { border-radius: 999px; }
+.right-panel .rp-tab--active {
+  background: linear-gradient(155deg, var(--workspace-focus), var(--workspace-surface));
+  box-shadow: inset 0 1px var(--workspace-rim);
+}

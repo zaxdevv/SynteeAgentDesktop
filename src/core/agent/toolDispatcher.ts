@@ -487,6 +487,8 @@ export class ToolDispatcher {
           isolation: resolvedArgs.isolation as 'auto' | 'worktree' | 'none' | undefined,
           role: resolvedArgs.role as string | undefined,
           callId,
+          background: resolvedArgs.background === true,
+          local: resolvedArgs.local === true,
         })
         if (result.error) return {
           success: false, output: '',
@@ -494,7 +496,9 @@ export class ToolDispatcher {
         }
         return {
           success: true,
-          output: `[AGENT:${agentId}] Subagent finished: ${result.summary}`,
+          output: result.started
+            ? `[AGENT:${agentId}] Subagent started in the background. Continue independent work. Use get_agent_status with wait=true when you need its result.`
+            : `[AGENT:${agentId}] Subagent finished: ${result.summary}`,
         }
       }
       case 'get_agent_status': {
@@ -502,11 +506,11 @@ export class ToolDispatcher {
           return { success: false, output: '', error: 'get_agent_status is not supported' }
         }
         const agentId = resolvedArgs.agent_id as string
-        const status = await callbacks.onGetAgentStatus(agentId)
+        const status = await callbacks.onGetAgentStatus(agentId, resolvedArgs.wait === true)
         if (!status) return { success: false, output: '', error: `Agent ${agentId} not found` }
         return {
           success: true,
-          output: `Agent ${agentId}: status=${status.status}, steps=${status.stepsCount}${status.currentStep ? `, current=${status.currentStep}` : ''}`,
+          output: `Agent ${agentId}: status=${status.status}, steps=${status.stepsCount}${status.currentStep ? `, current=${status.currentStep}` : ''}${status.summary ? `\n${status.summary}` : ''}${status.error ? `\nError: ${status.error}` : ''}`,
         }
       }
       case 'update_working_memory': {

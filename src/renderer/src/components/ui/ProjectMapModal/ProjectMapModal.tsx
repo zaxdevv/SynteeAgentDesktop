@@ -54,6 +54,9 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
   const [search, setSearch] = useState('')
   const [kindFilter, setKindFilter] = useState<Set<CodeNodeKind>>(new Set())
   const [loading, setLoading] = useState(true)
+  const [rebuilding, setRebuilding] = useState(false)
+  const [progress, setProgress] = useState<number | null>(null)
+  const [rebuildError, setRebuildError] = useState<string | null>(null)
 
   // Esc закрывает
   useEffect(() => {
@@ -91,7 +94,21 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
       }
     }
     const unsub = api.onProgress(p => {
-      if (p.projectId === projectId && isCodeMapPhaseTerminal(p.phase)) void load()
+      if (p.projectId !== projectId || p.phase === 'semantic') return
+      if (p.incremental) {
+        if (isCodeMapPhaseTerminal(p.phase)) void load()
+        return
+      }
+      if (isCodeMapPhaseTerminal(p.phase)) {
+        setRebuilding(false)
+        setProgress(null)
+        if (p.error) setRebuildError(p.error)
+        void load()
+      } else {
+        setRebuilding(true)
+        setProgress(p.percent)
+        if (p.phase === 'scanning') setRebuildError(null)
+      }
     })
     setLoading(true)
     void load()
@@ -196,11 +213,20 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
     })
   }
 
-  const rebuild = () => {
-    void window.syntee.projectMap.rebuild(projectId)
+  const rebuild = async () => {
+    setRebuilding(true)
+    setProgress(null)
+    setRebuildError(null)
+    try {
+      await window.syntee.projectMap.rebuild(projectId)
+    } catch (error) {
+      setRebuilding(false)
+      setRebuildError((error as Error).message)
+    }
   }
 
-  const stateLabel = status?.state === 'ready' ? 'готова'
+  const stateLabel = rebuilding ? (progress === null ? 'в очереди' : `пересборка ${progress}%`)
+    : status?.state === 'ready' ? 'готова'
     : status?.state === 'partial' ? 'неполная'
     : status?.state === 'building' ? 'строится…'
     : status?.state === 'error' ? 'ошибка' : 'не построена'
@@ -234,7 +260,7 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
               </div>
             </div>
             <div className="pmap-header-actions">
-              <button className="pmap-btn pmap-btn--ghost" onClick={rebuild} title="Пересобрать карту">
+              <button className="pmap-btn pmap-btn--ghost" onClick={rebuild} disabled={rebuilding} title="Пересобрать карту">
                 <AppIcon name="refreshCw" size="xs" /> Пересобрать
               </button>
               <button className="pmap-close" onClick={onClose} title="Закрыть (Esc)">
@@ -243,6 +269,7 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
             </div>
           </div>
 
+          {rebuildError && <div className="pmap-rebuild-error" role="alert">{rebuildError}</div>}
           {/* Toolbar */}
           <div className="pmap-toolbar">
             {level === 'file' && (

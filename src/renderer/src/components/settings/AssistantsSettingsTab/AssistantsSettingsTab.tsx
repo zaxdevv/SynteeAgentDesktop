@@ -285,7 +285,10 @@ export default function AssistantsSettingsTab() {
       {!isReady && !setup && loaded && s.enabled && status && (
         <div className="assistants-ready assistants-ready--off">
           <span className="assistants-dot assistants-dot--stopped" />
-          <span>{status.idleUnloaded ? 'Модель выгружена до следующего запроса' : status.lastError || 'Локальная модель остановлена'}</span>
+          <span>{status.serverState === 'preparing' || status.serverState === 'starting' ? 'Локальная модель запускается…'
+            : status.serverState === 'error' ? status.lastError || 'Не удалось запустить локальную модель'
+            : status.idleUnloaded ? 'В режиме ожидания · запустится при необходимости'
+            : 'Локальная модель ещё не запущена'}</span>
           {recommendation && (
             <button type="button" className="settings-btn assistants-start-button" onClick={start} disabled={locked}>
               {status.modelDownloaded ? 'Запустить' : 'Скачать и запустить'}
@@ -320,6 +323,20 @@ export default function AssistantsSettingsTab() {
               { value: '32768', label: '32K токенов' },
             ]}
             disabled={modelLocked}
+          />
+        </Field>
+
+        <Field label="Хранить модель в памяти" description="Время после окончания работы. После выгрузки модель запустится при следующем обращении.">
+          <Select
+            value={String(s.idleTimeoutMinutes ?? 5)}
+            onChange={value => upd({ idleTimeoutMinutes: Number(value) as AssistantsSettings['idleTimeoutMinutes'] })}
+            options={[
+              { value: '5', label: '5 минут' },
+              { value: '15', label: '15 минут' },
+              { value: '30', label: '30 минут' },
+              { value: '0', label: 'До закрытия приложения' },
+            ]}
+            disabled={locked}
           />
         </Field>
 

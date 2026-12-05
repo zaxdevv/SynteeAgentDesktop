@@ -15,6 +15,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
+import { execFileSync } from 'node:child_process'
 import ts from 'typescript'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -95,6 +96,28 @@ function makeControlledIndexer() {
   })
   return { idx, controls }
 }
+
+test('manual inventory refresh finds new files and updated git ignores without watcher events', async () => {
+  const dir = makeWorkdir({ 'kept.ts': 'export const kept = true', 'obsolete.ts': '' })
+  const { idx, controls } = makeControlledIndexer()
+  try {
+    execFileSync('git', ['init', '--quiet', dir])
+    controls.forward = false
+    await idx.startIndexing(dir)
+    assert.ok(idx.getAllFiles(dir).some(file => file.relPath === 'obsolete.ts'))
+    fs.writeFileSync(path.join(dir, '.gitignore'), 'obsolete.ts\n')
+    fs.writeFileSync(path.join(dir, 'new.ts'), 'export const fresh = true')
+    await idx.refreshFileInventory(dir)
+    const files = idx.getAllFiles(dir).map(file => file.relPath)
+    assert.ok(files.includes('kept.ts'))
+    assert.ok(files.includes('new.ts'))
+    assert.ok(!files.includes('obsolete.ts'))
+    assert.equal(idx.getInventoryStatus(dir).authoritative, true)
+  } finally {
+    await idx.stopIndexing(dir)
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 // ─── Полный инвентарь ────────────────────────────────────────────────────────
 

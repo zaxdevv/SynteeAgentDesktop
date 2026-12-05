@@ -30,6 +30,7 @@ import { saveSubagent, loadAllSubagents, loadSubagentOverview, deleteSubagentsBy
 import type { SubagentOverviewItem } from '../../shared/types/subagentOverview'
 import { getChatBrowserMode } from '../../core/db/chats'
 import { getSubagentRole, buildSubagentSystemPrompt } from '../../shared/subagent-roles'
+import { resolveSubagentTimeoutMinutes } from '../../shared/subagentTimeout'
 import { buildSubagentMapGuidance } from '../../shared/codeNavigationGuidance'
 import { stripFinalMarkers } from '../../shared/finalAnswer'
 import { activeRuns, confirmCallbacks, questionCallbacks } from '../ipc/chatShared'
@@ -38,8 +39,12 @@ import { searchAllSources, saveMemoryItem, type SaveMemoryInput } from '../../co
 import { bumpMemoryHit } from '../../core/memory/store/utils'
 import { getMemorySettings, getGlobalMemoryEnabled } from '../../core/memory/globalMemorySettings'
 import { persistApprovalGrant } from '../services/approvalAllowlist'
-import { getAssistantsSettings } from '../assistants/bridge'
-import { getBriefingContinuityWithin, noteBriefingChanges } from '../assistants/gitBriefingCache'
+import { attachAssistants, detachAssistants, getAssistantsSettings, onAgentEvent, onAssistantEvent, onJanitorAction } from '../assistants/bridge'
+import { noteBriefingChanges } from '../assistants/gitBriefingCache'
+import { persistProviderRotation } from '../services/providerRotation'
+import { runLocalSubagent } from '../services/localSubagent'
+import { localInferenceUrl, type LocalInferenceSettings } from '../../shared/localInference'
+import type { ModelAssignment, Provider } from '../../shared/types'
 
 export type AgentStatus = 'pending' | 'running' | 'done' | 'error' | 'cancelled'
 
@@ -148,22 +153,9 @@ export interface AgentRecord {
 
 export interface SubagentContext {
   systemPrompt?: string
-  // История родителя, передаваемая суб-агенту как контекст. Должна включать
-  // reasoning_content и thinking_blocks — иначе строгие провайдеры thinking-mode
-  // (LiteLLM proxy для GLM/DeepSeek) роняют 400 "reasoning_content in thinking
-  // mode must be passed back to the API" на 2-м раунде суб-агента. См.
-  // chatContextHelpers.messageToContextMessages — именно оттуда приходят
-  // сообщения с этими полями (processedHistory.slice(-12) в chat.ipc.ts:1790).
-  history?: Array<{
-    role: string
-    content: string
-    tool_calls?: unknown[]
-    tool_call_id?: string
-    name?: string
-    thinking_blocks?: Array<{ thinking: string; signature: string }>
-    reasoning_content?: string
-  }>
-  workingMemory?: string
+  briefing?: string
+  memoryAllowed?: boolean
+  incognito?: boolean
   mode?: ChatMode
   workdir?: string
   projectId?: string
@@ -174,6 +166,8 @@ export interface SubagentContext {
 class AgentManager {
   private agents = new Map<string, AgentRecord>()
   private workers = new Map<string, Worker>()
+  private localJobs = new Map<string, AbortController>()
+  private localWorkers = new Set<string>()
   /** Throttle: последний broadcast thinking_token (мс). */
   private _lastThinkingBroadcast = 0
   /** Throttle: последний broadcast token (стриминг result). */
@@ -409,7 +403,7 @@ class AgentManager {
 
   getRunningCount(parentId?: string): number {
     return this.getAll().filter(a =>
-      a.status === 'running' &&
+      (a.status === 'pending' || a.status === 'running') &&
       (parentId == null || a.parentId === parentId)
     ).length
   }
@@ -506,6 +500,7 @@ class AgentManager {
     context?: SubagentContext
     isolation?: IsolationMode  // §изоляция — override режима worktree
     role?: string  // §roles — специализация суб-агента (researcher/editor/...)
+    local?: boolean
     onFileSnapshot?: (snapshots: Array<{ path: string; contentBefore: string | null }>) => void
   }): Promise<{ summary: string; error?: string }> {
     const maxParallel = this.getMaxParallel()
@@ -513,16 +508,35 @@ class AgentManager {
     if (running >= maxParallel) {
       return { summary: '', error: `Достигнут лимит параллельных агентов (${maxParallel}). Подождите завершения текущих.` }
     }
+    if (opts.local && this.localJobs.size + this.localWorkers.size >= 2) {
+      return { summary: '', error: 'Два локальных субагента уже работают. Дождитесь результата одного из них.' }
+    }
+    const assignments = opts.storeData.modelAssignments as ModelAssignment[] | undefined
+    const roleDef = getSubagentRole(opts.role)
+    const localAssignment = opts.local
+      ? assignments?.find(a => a.role === `local-subagent:${roleDef.id}` && a.modelId)
+        ?? assignments?.find(a => a.role === 'local-subagent' && a.modelId)
+      : undefined
+    const providers = (this.store?.get('providers') ?? opts.storeData.providers) as Provider[] | undefined
+    const localProvider = localAssignment && providers?.find(p => p.id === localAssignment.providerId && p.enabled)
+    if (opts.local && (!localAssignment || !localProvider)) {
+      return { summary: '', error: 'Выберите модель в ИИ и модели → Назначения → Локальный субагент.' }
+    }
+    if (localProvider && !localInferenceUrl(localProvider.baseUrl)) {
+      return { summary: '', error: 'Адрес локальной модели должен указывать на этот ПК.' }
+    }
+    const localSettings = (opts.storeData.agentSettings as { localInference?: LocalInferenceSettings } | undefined)?.localInference
+    const localWorkspace = !!localAssignment && localSettings?.workspaceReads === true
+      && !!opts.context?.workdir && ['researcher', 'reviewer'].includes(roleDef.id)
 
     // §roles — роль резолвится ДО модели: role-specific назначение
     // `subagent:<id>` приоритетнее opts.model / generic subagent / main.
-    const roleDef = getSubagentRole(opts.role)
-    const resolvedAssignment = resolveSubagentModelAssignment(
+    const resolvedAssignment = localAssignment ?? resolveSubagentModelAssignment(
       opts.storeData.modelAssignments as Array<{ role: string; modelId: string; providerId: string }> | undefined,
       roleDef.id,
       opts.model,
     )
-    const model = resolvedAssignment?.modelId || ''
+    const model = localAssignment?.modelId ?? resolvedAssignment?.modelId ?? ''
 
     // §roles — прокидываем резолвленное назначение в storeData суб-агента под
     // ключом 'subagent': именно его читают AIClient (getModel /
@@ -532,6 +546,7 @@ class AgentManager {
       (opts.storeData.modelAssignments as Array<{ role: string; modelId: string; providerId: string }> | undefined) ?? []
     const subStoreData: Record<string, unknown> = {
       ...opts.storeData,
+      ...(localWorkspace ? { providers, localSubagentRun: true } : {}),
       chatApprovalAllowlist: this.store?.get('chatApprovalAllowlist', {}) ?? opts.storeData.chatApprovalAllowlist,
       modelAssignments: [
         ...parentAssignments.filter(a => a.role !== 'subagent'),
@@ -549,7 +564,9 @@ class AgentManager {
     // пишущие (editor/implementer) → 'worktree' (защита от гонок).
     const isolationRequest: IsolationMode = opts.isolation ?? opts.context?.isolation ?? roleDef.defaultIsolation
     let isolationMode: 'worktree' | 'none' = 'none'
-    if (isolationRequest === 'worktree') {
+    if (opts.local) {
+      isolationMode = 'none'
+    } else if (isolationRequest === 'worktree') {
       isolationMode = 'worktree'
     } else if (isolationRequest === 'auto' && workdir) {
       isolationMode = this.getRunningCountByWorkdir(workdir) > 0 ? 'worktree' : 'none'
@@ -576,7 +593,47 @@ class AgentManager {
     this.persist(record)
     this.broadcast('agent:update', record)
 
+    if (localWorkspace) {
+      this.localWorkers.add(record.id)
+      try {
+        return await this._runWorker(record, subStoreData, opts.context, opts.onFileSnapshot)
+      } finally {
+        this.localWorkers.delete(record.id)
+      }
+    }
+    if (localAssignment && localProvider) return this.runLocal(record, localAssignment, localProvider, opts.storeData)
     return this._runWorker(record, subStoreData, opts.context, opts.onFileSnapshot)
+  }
+
+  private async runLocal(record: AgentRecord, assignment: ModelAssignment, provider: Provider, storeData: Record<string, unknown>) {
+    const controller = new AbortController()
+    this.localJobs.set(record.id, controller)
+    record.status = 'running'
+    this.broadcast('agent:update', record)
+    const settings = storeData.agentSettings as Record<string, unknown> | undefined
+    const configured = resolveSubagentTimeoutMinutes(settings?.subagentTimeoutMinutes)
+    const signal = configured > 0
+      ? AbortSignal.any([controller.signal, AbortSignal.timeout(configured * 60_000)])
+      : controller.signal
+    try {
+      record.result = await runLocalSubagent(assignment, provider, record.task, settings?.localSubagentContextTokens, signal,
+        settings?.localInference as LocalInferenceSettings | undefined, getSubagentRole(record.role).systemPromptInjection)
+      if (controller.signal.aborted) return { summary: '', error: 'Субагент отменён' }
+      record.summary = record.result
+      record.status = 'done'
+    } catch (error) {
+      if (controller.signal.aborted) return { summary: '', error: 'Субагент отменён' }
+      record.status = 'error'
+      record.error = error instanceof Error ? error.message : String(error)
+    } finally {
+      this.localJobs.delete(record.id)
+      if (!controller.signal.aborted) {
+        record.finishedAt = Date.now()
+        this.persistNow(record)
+        this.broadcast('agent:update', record)
+      }
+    }
+    return { summary: record.summary, error: record.error }
   }
 
   private async _runWorker(
@@ -642,16 +699,10 @@ class AgentManager {
     // обновление идёт round-trip'ом 'codex_token_refresh'.
     const codexToken = await getCodexAccessToken().catch(() => null)
     const codexAccountId = getCodexAccountId()
-    // Мини-агенты: глобальный снапшот настроек — воркер применяет его ДО
-    // первого раунда (иначе глобальный Off не действовал бы до сообщения
-    // 'assistants_settings', а для суб-агентов оно не приходит вовсе).
-    // Суб-агент сохраняет детерминированный janitor, LLM-роли гасит сам воркер.
     const assistantsSettingsSnapshot = getAssistantsSettings()
-    // Briefing continuity (git) — снапшот из main-кеша, воркер git не запускает.
-    // Within(...) — с бюджетом ожидания: старт суб-агента не блокируется на git.
-    const briefingContinuity = assistantsSettingsSnapshot.enabled && assistantsSettingsSnapshot.briefingEnabled
-      ? await getBriefingContinuityWithin(effectiveWorkdir)
-      : ''
+    const childChatId = `subagent:${record.id}`
+    const configured = (storeData.agentSettings as Record<string, unknown> | undefined)?.subagentTimeoutMinutes
+    const timeoutMinutes = resolveSubagentTimeoutMinutes(this.store?.get('agentSettings.subagentTimeoutMinutes', configured) ?? configured)
     if (record.status === 'cancelled') return { summary: '', error: 'Суб-агент отменен пользователем' }
 
     return new Promise((resolvePromise) => {
@@ -660,6 +711,7 @@ class AgentManager {
       const pendingRequests = new Map<string, 'confirm' | 'question'>()
       const resolve = (result: { summary: string; error?: string }) => {
         if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = undefined }
+        detachAssistants(childChatId)
         this.resolvers.delete(record.id)
         const hostWin = this.windowGetter?.()
         const targetWin = Array.isArray(hostWin) ? hostWin[0] : hostWin
@@ -713,10 +765,8 @@ class AgentManager {
             projectId: context?.projectId,
             // Тумблер «Управление браузером» чата — суб-агент наследует.
             browserMode,
-            // Мини-агенты: снапшот настроек (детерминированный janitor у
-            // суб-агента сохраняется, LLM-роли гасит воркер) + briefing git.
             assistantsSettings: assistantsSettingsSnapshot,
-            briefingContinuity,
+            workingMemory: context?.briefing ?? '',
           },
           env: process.env,
         })
@@ -737,14 +787,12 @@ class AgentManager {
       })
       record.status = 'running'
       this.workers.set(record.id, worker)
-      // A parent turn must not wait forever for a delegated job. This is an
-      // outer safety net; individual tools and the worker still have their
-      // own timeouts. Keep it long enough for genuine implementation tasks.
-      timeoutTimer = setTimeout(() => {
+      if (timeoutMinutes > 0) timeoutTimer = setTimeout(() => {
         if (record.status !== 'running') return
         record.status = 'error'
-        record.error = 'Суб-агент превысил общий лимит времени (60 минут)'
+        record.error = `Суб-агент превысил общий лимит времени (${timeoutMinutes} мин)`
         record.finishedAt = Date.now()
+        detachAssistants(childChatId)
         disposeBrowserWorkerBroker(worker)
         void worker.terminate().then(async () => {
           record.summary = buildSubagentSummary(record.result.trim(), undefined)
@@ -757,7 +805,7 @@ class AgentManager {
           this.broadcast('agent:update', record)
           resolve({ summary: record.summary, error: record.error })
         })
-      }, 60 * 60 * 1000)
+      }, timeoutMinutes * 60_000)
       this.persist(record)
       this.broadcast('agent:update', record)
 
@@ -772,6 +820,7 @@ class AgentManager {
       agentSettings.maxSteps = Number.isFinite(configuredMaxSteps) && configuredMaxSteps > 0
         ? Math.min(1024, Math.floor(configuredMaxSteps))
         : 256
+      agentSettings.autoMemoryInterval = 0
       // §roles — tool filtering: отдаём только тулы из role allowlist.
       // Пустой allowlist (implementer) = полный набор (обратная совместимость).
       // MCP tools (префикс mcp__) всегда проходят.
@@ -795,13 +844,11 @@ class AgentManager {
           })
         : fullSchemas
       ).filter(s => !NO_NESTED_TOOLS.has(s.function.name)
+        && (storeData.localSubagentRun !== true || ['read_file', 'read_files', 'find_files', 'search_code', 'list_directory', 'project_map'].includes(s.function.name))
         && (s.function.name !== 'project_map' || !!context?.projectId))
       // §roles — subagentRole для Agent.run() options (defense-in-depth в Agent.ts)
       const subagentRole = record.role
 
-      // §roles — fallback systemPrompt (когда context?.systemPrompt не передан,
-      // т.е. chat.ipc.ts не сформировал промпт). Same builder as the primary path.
-      const fallbackSystemPrompt = buildSubagentSystemPrompt({ role: roleDef, task: record.task })
       // §worktree — добавляем блок с реальной workdir суб-агента (worktree или
       // workdir проекта) к промпту из контекста или fallback.
       const mapGuidance = buildSubagentMapGuidance({
@@ -809,19 +856,27 @@ class AgentManager {
         hasMapTool: effectiveToolSchemas.some(s => s.function.name === 'project_map'),
         isolatedWorktree: !!record.worktreeInfo,
       })
-      const effectiveSystemPrompt = (context?.systemPrompt ?? fallbackSystemPrompt) + workdirNotice + mapGuidance
+      const effectiveSystemPrompt = (context?.systemPrompt ?? buildSubagentSystemPrompt(roleDef)) + workdirNotice + mapGuidance
+
+      attachAssistants(childChatId, worker, {
+        parentChatId: record.chatId,
+        projectWorkdir: effectiveWorkdir,
+        projectId: context?.projectId,
+        incognito: context?.incognito,
+        memoryAllowed: context?.memoryAllowed === true,
+        canLoadSkills: effectiveToolSchemas.some(s => s.function.name === 'get_skill'),
+      })
 
       worker.postMessage({
-        chatId: `subagent:${record.id}`,
+        chatId: childChatId,
         msgId: record.id,
         content: record.task,
-        history: context?.history ?? [],
+        history: [],
         systemPrompt: effectiveSystemPrompt,
         enableTools: true,
-        incognito: false,
+        incognito: context?.incognito === true,
         agentSettings,
         storeData,
-        workingMemory: context?.workingMemory ?? '',
         toolSchemas: effectiveToolSchemas,
         subagentRole,
         // §roles — резолвленная модель/провайдер суб-агента: используется
@@ -830,6 +885,7 @@ class AgentManager {
         providerId: (storeData.modelAssignments as Array<{ role: string; providerId: string }> | undefined)
           ?.find(a => a.role === 'subagent')?.providerId || undefined,
       })
+      void onAgentEvent(childChatId, { kind: 'task_start', text: record.task })
 
       worker.on('message', (msg: Record<string, unknown>) => {
         // Usage already incurred belongs to the parent chat, even if cancelled.
@@ -839,6 +895,9 @@ class AgentManager {
         }
         if (record.status !== 'running') return
         switch (msg.type) {
+          case 'assistant_event':
+            void onAssistantEvent(childChatId, msg)
+            break
           // Worker поймал 401 от gateway и просит свежий JWT (сам рефрешить
           // не может — electron-store в worker недоступен). Отвечаем токеном
           // (или null, если refresh-токен тоже мёртв).
@@ -877,7 +936,17 @@ class AgentManager {
             break
           }
           case 'step': {
-            const step = msg.step as AgentStep & { imageUrl?: string }
+            const step = msg.step as Omit<AgentStep, 'type'> & {
+              type: AgentStep['type'] | 'janitor'
+              janitorKind?: string
+              janitorTokensSaved?: number
+            }
+            if (step.type === 'janitor' && !context?.incognito) {
+              onJanitorAction(childChatId, step.janitorKind ?? '', step.content, step.janitorTokensSaved ?? 0)
+            }
+            if (step.type === 'tool_result' && step.success === false && step.toolName && typeof step.content === 'string') {
+              void onAgentEvent(childChatId, { kind: 'tool_error', toolName: step.toolName, error: step.content })
+            }
             if (step.type === 'tool_call' || step.type === 'tool_result') {
               const ts: AgentStep = {
                 id: `${Date.now()}-${Math.random()}`,
@@ -944,7 +1013,7 @@ class AgentManager {
             if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = undefined }
             // Персистим round-robin индекс ключей провайдера, обновлённый суб-агентом
             if (msg.updatedProviders && this.store) {
-              this.store.set('providers', msg.updatedProviders)
+              persistProviderRotation(this.store, msg.updatedProviders)
             }
             // Мержим обновлённый кэш файлов в кэш родительского чата
             if (msg.fileCacheUpdates) {
@@ -953,6 +1022,7 @@ class AgentManager {
             // Cancelled/timed-out workers are filtered at the message boundary.
             record.status = 'done'
             record.finishedAt = Date.now()
+            if (typeof msg.fullText === 'string') record.result = msg.fullText
             record.summary = buildSubagentSummary(record.result.trim(), msg.agentSummary)
             // §изоляция — предупредить, что суб-агент работал в общей папке
             // проекта (worktree не создался), а не в изолированной копии.
@@ -1001,7 +1071,7 @@ resolve({ summary: record.summary })
               if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = undefined }
               // Персистим round-robin если суб-агент успел его обновить перед ошибкой
              if (msg.updatedProviders && this.store) {
-               this.store.set('providers', msg.updatedProviders)
+               persistProviderRotation(this.store, msg.updatedProviders)
              }
              if (msg.fileCacheUpdates) {
                mergeFileCache(record.chatId, msg.fileCacheUpdates as Record<string, unknown> as never)
@@ -1351,6 +1421,7 @@ resolve({ summary: '', error: e.message })
   }
 
   cancel(id: string) {
+    this.localJobs.get(id)?.abort()
     const worker = this.workers.get(id)
     const record = this.agents.get(id)
     if (worker) {
@@ -1393,10 +1464,10 @@ resolve({ summary: '', error: e.message })
    * родительского рана их не останавливает — они догорали в фоне после
    * «Стоп» и попадали в список завершённых как успешно выполненные.
    */
-  cancelRunningInChat(chatId: string): number {
+  cancelRunningInChat(chatId: string, parentId?: string): number {
     let cancelled = 0
     for (const [id, record] of [...this.agents]) {
-      if (record.chatId !== chatId) continue
+      if (record.chatId !== chatId || (parentId !== undefined && record.parentId !== parentId)) continue
       if (record.status !== 'running' && record.status !== 'pending') continue
       this.cancel(id)
       cancelled++

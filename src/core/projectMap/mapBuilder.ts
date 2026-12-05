@@ -21,10 +21,10 @@ import { sidecarSymbols, type SidecarSymbolsResult } from '../sidecar/sidecarCli
 import {
   startIndexing, getAllFiles, subscribeFileChanges, isPathIgnored,
   getInventoryStatus, whenInventoryReady, onInventoryComplete,
-  type FileInventoryStatus,
+  refreshFileInventory, type FileInventoryStatus,
 } from '../mentions/fileIndexer'
 import type { CodeMapFile, CodeMapNode, CodeMapProgress, CodeMapState, CodeMapEdge, ProjectMapSpeedSettings, ProjectMapAutoInfo } from '../../shared/projectMap'
-import { DEFAULT_PROJECT_MAP_SPEED } from '../../shared/projectMap'
+import { DEFAULT_PROJECT_MAP_SPEED, isCodeMapPhaseTerminal } from '../../shared/projectMap'
 import * as store from './mapStore'
 import {
   ProjectIndex, definitionsToNodes, markExported, containsEdges, resolveFileImports,
@@ -280,7 +280,7 @@ class ProjectMapManager {
   private emit(p: CodeMapProgress): void {
     // Busy-фазы шлём не чаще ~8/сек: иначе на каждый файл летит IPC + рендер
     // renderer'а (сотни/сек) и UI подвисает. ready/error всегда проходят.
-    const busy = p.phase !== 'ready' && p.phase !== 'error'
+    const busy = p.phase !== 'scanning' && !isCodeMapPhaseTerminal(p.phase)
     if (busy) {
       const now = Date.now()
       const last = this.lastEmit.get(p.projectId) ?? 0
@@ -363,9 +363,12 @@ class ProjectMapManager {
    *  удаляем — sync сохраняет векторы неизменённых текстов (hash-гейт), а
    *  осиротевшие документы снимает pruneProjectDocs после успешного прохода. */
   rebuildProject(projectId: string): void {
+    if (!this.enabled || !this.running || this.stopRequested) throw new Error('Включите карту проекта в настройках.')
+    if (!getProjectById(projectId)) throw new Error('Проект не найден.')
+    if (this.forceRebuild.has(projectId) || this.explicitBuild === projectId) return
     this.forceRebuild.add(projectId)
     const current = this.building
-    if (current) {
+    if (current && !this.explicitBuild) {
       this.cancelBuild.add(current)
       if (current !== projectId) this.enqueue(current)
     }
@@ -460,8 +463,8 @@ class ProjectMapManager {
       if (this.queue.length === 0) break
       // Проект, по которому уже идёт инкрементал, полной сборкой не трогаем:
       // два писателя в один граф недопустимы. Ждём, пока он освободится.
-      let pick = -1
-      if (activeId && !this.incrementalBusy.has(activeId)) {
+      let pick = this.queue.findIndex(id => this.forceRebuild.has(id) && !this.incrementalBusy.has(id))
+      if (pick < 0 && activeId && !this.incrementalBusy.has(activeId)) {
         const ai = this.queue.indexOf(activeId)
         if (ai >= 0) pick = ai
       }
@@ -473,6 +476,7 @@ class ProjectMapManager {
       const projectId = this.queue.splice(pick, 1)[0]
       this.building = projectId
       const force = this.forceRebuild.delete(projectId)
+      this.explicitBuild = force ? projectId : null
       // Прошлый прогон этого проекта могли отменить ради пересборки — новый
       // старт снимает отмену (иначе свежая сборка тут же прервёт сама себя).
       this.cancelBuild.delete(projectId)
@@ -493,6 +497,7 @@ class ProjectMapManager {
         console.warn(`[projectMap] build failed for ${projectId}:`, msg)
       } finally {
         this.building = null
+        this.explicitBuild = null
       }
       // Правки, накопившиеся ПОКА шла сборка, не должны ждать следующего
       // события watcher'а: ставим сброс сразу после освобождения проекта.
@@ -504,6 +509,7 @@ class ProjectMapManager {
     }
   }
 
+  private explicitBuild: string | null = null
   private forceRebuild = new Set<string>()
   /** Сборки, прерванные явной пересборкой: buildProject проверяет в циклах. */
   private cancelBuild = new Set<string>()
@@ -938,14 +944,11 @@ class ProjectMapManager {
   private async buildProject(projectId: string, force: boolean): Promise<void> {
     this.watchedBuilds.delete(projectId)
     const project = getProjectById(projectId)
-    if (!project) return
+    if (!project) throw new Error('Проект не найден.')
+    const explicit = force
     const workdir = project.workdir
     const projectName = project.name
-    if (!existsSync(workdir)) {
-      // Проект переехал/удалён — это не «ошибка карты», а отсутствующая папка.
-      store.setStatus(projectId, { state: 'error', error: 'Папка проекта не найдена: ' + workdir })
-      return
-    }
+    if (!existsSync(workdir)) throw new Error('Папка проекта не найдена: ' + workdir)
 
     // Смена правил построения карты → одноразовая полная пересборка. Старый
     // граф НЕ чистим: карта и поиск по ней остаются рабочими, пока новый
@@ -965,9 +968,13 @@ class ProjectMapManager {
     // startIndexing теперь резолвится только после полного первичного скана:
     // ждать его в очереди менеджера нельзя (встанут все проекты и активный
     // чат) — fire-and-catch, а готовность читаем из статуса инвентаря.
-    void startIndexing(workdir).catch(e => {
-      log('[mapBuilder] %s: startIndexing failed: %s', projectName, errorText(e))
-    })
+    if (explicit) {
+      await refreshFileInventory(workdir)
+    } else {
+      void startIndexing(workdir).catch(e => {
+        log('[mapBuilder] %s: startIndexing failed: %s', projectName, errorText(e))
+      })
+    }
 
     // Тёплый индекс = текущий граф из store. Он же основа резолвинга при force:
     // файлы, которые ещё не перепарсились, продолжают участвовать в связях.
@@ -1001,7 +1008,7 @@ class ProjectMapManager {
 
     const existing = new Map(store.listFiles(projectId).map(f => [f.path, f]))
 
-    const isActive = projectId === this.activeProjectId
+    const isActive = explicit || projectId === this.activeProjectId
     const toResolve: RawFile[] = []
     const toResolveDocs: RawFile[] = []
     const excludedPaths: string[] = []

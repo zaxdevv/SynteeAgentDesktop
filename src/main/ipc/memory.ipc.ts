@@ -193,7 +193,7 @@ export function registerMemoryIPC(_store: Store): void {
     return getGraphStats(projectId)
   })
 
-  // Полная перестройка графа проекта
+  // Обновить граф из записей и сводок, сохранив существующие связи.
   ipcMain.handle('graph:rebuild', (_, projectId: string) => {
     return buildProjectGraph(projectId)
   })
