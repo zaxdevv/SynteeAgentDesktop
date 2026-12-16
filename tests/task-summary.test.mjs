@@ -6,6 +6,7 @@ import { URL } from 'node:url'
 import { createRequire } from 'node:module'
 import ts from 'typescript'
 import * as summaryHelpers from '../src/shared/types/taskSummary.ts'
+import { normalizeGoal } from '../src/shared/types/goal.ts'
 
 const require = createRequire(import.meta.url)
 import { ensureTaskSummaryStateRow, isExplicitTaskContinuation, classifyDiagnosticOutcome, isVerificationCommand } from '../src/shared/types/taskSummary.ts'
@@ -20,6 +21,7 @@ test('persisted task API survives updates, retains pins and recovers interrupted
   new Function('require', 'module', 'exports', js)(name => {
     if (name === './handle') return { getDB: () => db }
     if (name.endsWith('/taskSummary')) return summaryHelpers
+    if (name.endsWith('/types/goal')) return { normalizeGoal }
     return require(name)
   }, module, module.exports)
   const api = module.exports
@@ -83,21 +85,22 @@ test('delegated request persistence maps task source/read explicitly and avoids 
 })
 
 test('participant hydration is identity-based, bounded, and uses authoritative status', () => {
-  const ipc = readFileSync(new URL('../src/main/ipc/chat.ipc.ts', import.meta.url), 'utf8')
+  const ipc = readFileSync(new URL('../src/main/ipc/taskSummary.ipc.ts', import.meta.url), 'utf8')
   assert.match(ipc, /messageIds\.has\(agent\.parentId\)/)
   assert.match(ipc, /messageIds\.has\(sourceMessageId\)/)
   assert.match(ipc, /requestState\(request\.chatId, request\.requestId\)/)
   assert.match(ipc, /slice\(0, 6000\)/)
   assert.match(ipc, /participants\.slice\(-50\)/)
-  assert.ok(ipc.includes('broadcastTaskSummary = emitTaskSummary'))
+  assert.ok(ipc.includes('setBroadcastTaskSummary(emitTaskSummary)'))
   assert.ok(!ipc.includes("if (!task || task.status === 'running') return"))
 })
 
 test('incognito task summary and delegated persistence are guarded', () => {
   const service = readFileSync(new URL('../src/main/services/delegatedChats.ts', import.meta.url), 'utf8')
-  const ipc = readFileSync(new URL('../src/main/ipc/chat.ipc.ts', import.meta.url), 'utf8')
+  const ipc = readFileSync(new URL('../src/main/ipc/taskSummary.ipc.ts', import.meta.url), 'utf8')
+  const send = readFileSync(new URL('../src/main/ipc/chatSendEngine.ts', import.meta.url), 'utf8')
   assert.match(service, /context\.incognito \|\| !source \|\| source\.isIncognito/)
-  assert.match(ipc, /if \(!params\.incognito && !params\.sideChatParentId\)/)
+  assert.match(send, /if \(!params\.incognito && !params\.sideChatParentId\)/)
   assert.match(ipc, /child\.isIncognito/)
 })
 

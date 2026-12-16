@@ -6,6 +6,7 @@
  */
 import { ipcMain, BrowserWindow } from 'electron'
 import * as Store from 'electron-store'
+import { goGenerationHeaders } from '../../core/ai/opencodeGo'
 
 export function registerDebugIPC(store: Store): void {
   // Открыть DevTools для текущего окна
@@ -78,6 +79,7 @@ async function doStreamTest(
         'Authorization':  `Bearer ${apiKey}`,
         'Content-Length': Buffer.byteLength(body),
         'Accept':         'text/event-stream',
+        ...goGenerationHeaders(baseUrl),
       },
     }, (res) => {
       const seen: unknown[] = []

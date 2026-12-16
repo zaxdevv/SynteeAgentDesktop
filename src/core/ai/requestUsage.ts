@@ -29,6 +29,11 @@ export function setAIUsageSink(listener: ((event: AIRequestUsage) => void) | nul
 export function setDefaultAIUsageContext(context: AIUsageContext): void { defaultContext = context }
 export function withAIUsageContext<T>(context: AIUsageContext, run: () => T): T { return contexts.run(context, run) }
 
+/** Resolve at dispatch time: workers may construct their client before receiving a chat. */
+export function currentChatId(context?: AIUsageContext): string | undefined {
+  return context?.chatId || contexts.getStore()?.chatId || defaultContext.chatId
+}
+
 type Usage = Record<string, unknown>
 function tokens(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined

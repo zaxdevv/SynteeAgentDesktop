@@ -135,7 +135,7 @@ export const BUILTIN_PROVIDERS_META: Record<string, { name: string; baseUrl: str
   // ── OpenCode Zen — публичный OpenAI-совместимый шлюз (https://opencode.ai/zen) ──
   'opencode-free': { name: 'OpenCode Zen Free', baseUrl: 'https://opencode.ai/zen/v1',    color: '#10b981', docsUrl: 'https://opencode.ai' },
   opencode:        { name: 'OpenCode Zen',      baseUrl: 'https://opencode.ai/zen/v1',    color: '#6366f1', docsUrl: 'https://opencode.ai' },
-  'opencode-go':   { name: 'OpenCode Go',       baseUrl: 'https://opencode.ai/zen/go/v1', color: '#f59e0b', docsUrl: 'https://opencode.ai' },
+  'opencode-go':   { name: 'OpenCode Go',       baseUrl: 'https://opencode.ai/inference/go/v1', color: '#f59e0b', docsUrl: 'https://opencode.ai/docs/console/go/' },
   // ── OpenRouter — OpenAI-совместимый агрегатор моделей ──
   openrouter:  { name: 'OpenRouter',   baseUrl: 'https://openrouter.ai/api/v1',          color: '#8b5cf6', docsUrl: 'https://openrouter.ai/keys' },
   // ── Syntee-Gateway — собственный шлюз с JWT-авторизацией (модели тянем из /v1/models) ──

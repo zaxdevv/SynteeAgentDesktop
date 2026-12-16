@@ -105,6 +105,7 @@ function resolveWorkerAssistantsSettings(): import('../../shared/assistants').As
 // шаге, даже если пользователь настроил несколько ключей для балансировки.
 // Изменение не переживает воркер (не пишется в electron-store в main), но
 // хотя бы работает корректно внутри одного запуска агента.
+const initialProviders = storeData.providers
 const fakeStore = {
   get: (key: string, def?: unknown) => (storeData[key] !== undefined ? storeData[key] : def),
   set: (key: string, val: unknown) => { storeData[key] = val },
@@ -434,7 +435,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       // Round-robin индекс мутировался в этой копии storeData (см. fakeStore.set)
       // — прокидываем обновлённых providers обратно в main, чтобы ротация
       // ключей продолжалась со следующего сообщения, а не сбрасывалась.
-      updatedProviders: storeData.providers,
+      updatedProviders: storeData.providers !== initialProviders ? storeData.providers : undefined,
       // Персистентный кэш файлов — обновлённые записи для main-процесса
       fileCacheUpdates,
       // Структурированный результат агента (файлы, diff-и, команды) — для суб-агентов
@@ -807,7 +808,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
               fullText, thinkingText: thinkingText || undefined, thinkingMs,
               collectedSteps, collectedIters: collectedIters.length > 0 ? collectedIters : undefined,
               ...usagePayload(),
-              updatedProviders: storeData.providers,
+              updatedProviders: storeData.providers !== initialProviders ? storeData.providers : undefined,
               fileCacheUpdates: agent?.getFileCacheUpdates(),
               fileSnapshots: agent?.getFileSnapshots(),
             })
@@ -1313,7 +1314,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       fullText, thinkingText: thinkingText || undefined, thinkingMs,
       collectedSteps, collectedIters: collectedIters.length > 0 ? collectedIters : undefined,
       ...usagePayload(),
-      updatedProviders: storeData.providers,
+      updatedProviders: storeData.providers !== initialProviders ? storeData.providers : undefined,
       fileCacheUpdates: agent?.getFileCacheUpdates(),
     })
   }

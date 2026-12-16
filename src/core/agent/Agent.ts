@@ -2596,9 +2596,10 @@ export class Agent {
         // visual-input format; preserve the provider error instead of losing pixels.
         if (status >= 400 && status < 500 && status !== 429) {
           console.log('[Agent] 4xx branch: status=%s', status)
-          // 401/403/404 — конфиг/авторизация, нет смысла продолжать
-          if (status === 401 || status === 403 || status === 404) {
-            log('[Agent] STOP: auth error %s', status)
+          // A proxy stripping the session header cannot be fixed by retrying the same turn.
+          if (status === 401 || status === 403 || status === 404 ||
+              (status === 400 && /x-opencode-session/i.test(error?.message ?? ''))) {
+            log('[Agent] STOP: provider configuration error %s', status)
             callbacks.onError(err instanceof Error ? err : new Error(`API error ${status}: ${error?.message}`))
             return
           }

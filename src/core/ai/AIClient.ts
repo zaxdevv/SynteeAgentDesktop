@@ -9,7 +9,8 @@ import { buildReasoningParams, responsesReasoningParam } from '../../shared/reas
 import { getGatewayModelsCache } from '../tokens/gatewayModelsCache'
 import { getCatalogModel } from '../tokens/modelCatalog'
 import { getNextApiKey } from '../../shared/roundRobin'
-import { getIdentityHeaders, getOpencodeZenHeaders, isOpencodeProvider } from '../../shared/constants'
+import { getIdentityHeaders, isOpencodeGo, isOpencodeProvider, opencodeProviderHeaders } from '../../shared/constants'
+import { goSessionHeaders } from './opencodeGo'
 import type { Provider, ModelParams, ReasoningOptionSpec, ModelMeta } from '../../shared/types'
 import { isAnthropicProvider } from './anthropicConverters'
 import { log, sleep, backoffDelay, OVERALL_TIMEOUT_MS, DEFAULT_TEMPERATURE, DEFAULT_MAX_TOKENS, extractReasoningText } from './shared'
@@ -19,7 +20,7 @@ import { repairToolCallHistory } from './toolCallHistory'
 import { calibrationKey, computeContextSnapshot, getModelPriceInfo } from '../tokens/usageTracker'
 import type { ContextCountedInfo } from '../agent/types'
 import { resolveMediaTransport, requestMediaAnalysis, type AuxiliaryMediaInput, type MediaKind } from './mediaSupport'
-import { observeAIRequest, cacheReadTokensOf, cacheWriteTokensOf, type AIUsageContext } from './requestUsage'
+import { currentChatId, observeAIRequest, cacheReadTokensOf, cacheWriteTokensOf, type AIUsageContext } from './requestUsage'
 import type { RealUsage } from '../tokens/usageTracker'
 import { randomUUID } from 'node:crypto'
 import { KeyFailover } from './keyFailover'
@@ -197,19 +198,23 @@ function mergeChatUsage(previous: ChatUsage | null, packet: {
 }
 
 export class AIClient {
-  private client: OpenAI
+  private defaultClient?: OpenAI
+  private standaloneSession?: string
   private keyFailover = new KeyFailover()
   private maxRetries = 6
 
-  constructor(private store: Store, private usageContext: AIUsageContext = {}) {
-    this.client = this.createClient()
+  constructor(private store: Store, private usageContext: AIUsageContext = {}) {}
+
+  private get client(): OpenAI {
+    return this.defaultClient ??= this.createClient()
   }
 
   /** Wrap only SDK request creation; existing streaming/UI callbacks stay intact. */
-  private observeClient<T>(client: T, providerId: string, source: string, anthropic = false): T {
+  private observeClient<T>(client: T, providerId: string, source: string, anthropic = false, providerType?: string): T {
     // SDK create overloads return APIPromise/Stream; our call sites await them.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const sdk = client as any
+    const go = isOpencodeGo(sdk.baseURL, providerId, providerType)
     // OpenRouter reports USD-denominated credit usage in usage.cost. Compatible
     // custom APIs can use the same field with different billing semantics.
     let reportsUsdCost = false
@@ -224,6 +229,13 @@ export class AIClient {
       const original = resource.create.bind(resource)
       resource.create = (...args: unknown[]) => {
         const params = args[0] as { model?: string } | undefined
+        // All generation APIs pass through here, including fallback and tool rounds.
+        // Never mutate SDK defaults: concurrent chats can share the same client.
+        if (go && api !== 'embedding') {
+          const options = args[1] as { headers?: Record<string, string> } | undefined
+          const chatId = currentChatId(this.usageContext) ?? (this.standaloneSession ??= randomUUID())
+          args[1] = { ...options, headers: { ...options?.headers, ...goSessionHeaders(chatId) } }
+        }
         return observeAIRequest(() => original(...args) as PromiseLike<unknown>, {
           providerId, modelId: params?.model ?? '', source, reportsUsdCost,
           pricing: getModelPriceInfo(providerId, params?.model ?? '', this.store.get('customModels', []) as ModelMeta[]),
@@ -245,7 +257,7 @@ export class AIClient {
   }
 
   reload(): void {
-    this.client = this.createClient()
+    this.defaultClient = undefined
   }
 
   /** Prefer the actual chat/run model when its native media API is confirmed; auxiliary assignment is fallback. */
@@ -282,7 +294,7 @@ export class AIClient {
     const { assignment, transport, providers, primary } = this.mediaAssignment(input.kind, input.modelRole)
     const { key, updatedProviders } = getNextApiKey(providers, assignment.providerId)
     if (!key) throw new Error(`${primary ? 'Primary' : `Assigned ${input.kind}`} provider has no API key. Configure its credentials in Settings → AI & Models → Providers.`)
-    this.store.set('providers', updatedProviders)
+    if (updatedProviders !== providers) this.store.set('providers', updatedProviders)
     return requestMediaAnalysis(transport, assignment.modelId, key, input)
   }
 
@@ -292,17 +304,8 @@ export class AIClient {
     return getIdentityHeaders(params?.anonymousUserAgent ?? false)
   }
 
-  /**
-   * Заголовки для конкретного провайдера. Для OpenCode Zen добавляются
-   * opencode-cli-совместимые заголовки (x-opencode-*) — без них бэкенд Zen
-   * считает запрос анонимным и режет жёсткими rate-лимитами (429).
-   */
-  private providerHeaders(provider?: Provider): Record<string, string> {
-    const base = this.identityHeaders()
-    if (provider && isOpencodeProvider(provider.id, provider.type)) {
-      return { ...base, ...getOpencodeZenHeaders() }
-    }
-    return base
+  private providerHeaders(provider: Provider): Record<string, string> {
+    return { ...this.identityHeaders(), ...opencodeProviderHeaders(provider) }
   }
 
   /**
@@ -373,7 +376,7 @@ export class AIClient {
     if (!key && !localInferenceUrl(provider.baseUrl)) return null
 
     // Сохраняем обновлённый индекс в store
-    this.store.set('providers', updatedProviders)
+    if (updatedProviders !== providers) this.store.set('providers', updatedProviders)
 
     return { provider, apiKey: key || 'local' }
   }
@@ -395,7 +398,7 @@ export class AIClient {
     }
     const { key, updatedProviders } = getNextApiKey(providers || [], providerId)
     if (!key && !localInferenceUrl(provider.baseUrl)) return null
-    this.store.set('providers', updatedProviders)
+    if (updatedProviders !== providers) this.store.set('providers', updatedProviders)
     return { provider, apiKey: key || 'local' }
   }
 
@@ -495,7 +498,7 @@ export class AIClient {
       baseURL: info.provider.baseUrl,
       defaultHeaders: this.providerHeaders(info.provider),
       fetch: this.keyFailover.forProvider(info.provider, info.apiKey),
-    }), info.provider.id, type)
+    }), info.provider.id, type, false, info.provider.type)
   }
 
   /**
@@ -587,6 +590,7 @@ export class AIClient {
    * фоллбэк к Responses API). 400/404/500/501 или характерные тексты ошибок.
    */
   private isCompletionsUnsupported(error: { status?: number; message?: string }): boolean {
+    if (error.status === 400 && /x-opencode-session/i.test(error.message ?? '')) return false
     if ([400, 404, 500, 501].includes(error?.status ?? 0)) return true
     const msg = (error?.message ?? '').toLowerCase()
     return msg.includes('not supported') || msg.includes('internal server error')
@@ -770,7 +774,25 @@ export class AIClient {
         let thinkingStartMs = 0
         let thinkingDoneSent = false
         let inThinkTag = false
-        let thinkBuffer = ''
+        // Keep only a potential tag prefix across SSE chunks. Never replay previous reasoning.
+        let pendingTag = ''
+        const finishThinking = () => {
+          if (thinkingStartMs && !thinkingDoneSent) {
+            thinkingDoneSent = true
+            callbacks.onThinkingDone?.(Date.now() - thinkingStartMs)
+          }
+        }
+        const emitText = (text: string, thinking: boolean) => {
+          if (!text) return
+          if (thinking) {
+            if (!thinkingStartMs) thinkingStartMs = Date.now()
+            callbacks.onThinkingToken?.(text)
+          } else {
+            finishThinking()
+            fullText += text
+            callbacks.onToken(text)
+          }
+        }
         // Провайдеры (gateway'и, DeepSeek через прокси) кладут `usage` в КАЖДЫЙ
         // чанк, а не только в финальный. Раньше onUsage вызывался на каждом
         // таком чанке, а воркер суммировал вызовы (accPromptTokens) → один и тот
@@ -788,93 +810,42 @@ export class AIClient {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const delta = (chunk.choices?.[0]?.delta ?? {}) as Record<string, any>
 
-          // --- Формат 1: delta.reasoning_content ---
-          if (delta.reasoning_content != null) {
-            const tok = extractReasoningText(delta.reasoning_content)
-            if (tok) {
-              if (!thinkingStartMs) thinkingStartMs = Date.now()
-              callbacks.onThinkingToken?.(tok)
+          const reasoning = delta.reasoning_content ?? delta.thinking
+          if (reasoning != null) emitText(extractReasoningText(reasoning), true)
+          if (!delta.content) continue
+
+          let text: string = pendingTag + delta.content
+          pendingTag = ''
+          while (text) {
+            const tag = inThinkTag ? '</think>' : '<think>'
+            const index = text.indexOf(tag)
+            if (index >= 0) {
+              emitText(text.slice(0, index), inThinkTag)
+              if (inThinkTag) finishThinking()
+              inThinkTag = !inThinkTag
+              text = text.slice(index + tag.length)
+              continue
             }
-            continue
-          }
-
-          // --- Формат 2: delta.thinking (Anthropic extended thinking) ---
-          if (delta.thinking != null) {
-            const tok = extractReasoningText(delta.thinking)
-            if (tok) {
-              if (!thinkingStartMs) thinkingStartMs = Date.now()
-              callbacks.onThinkingToken?.(tok)
+            const last = text.lastIndexOf('<')
+            if (last >= 0 && text.length - last < tag.length && tag.startsWith(text.slice(last))) {
+              pendingTag = text.slice(last)
+              text = text.slice(0, last)
             }
-            continue
-          }
-
-          // Если был reasoning и теперь его нет — шлём done
-          if (thinkingStartMs && !thinkingDoneSent) {
-            thinkingDoneSent = true
-            callbacks.onThinkingDone?.(Date.now() - thinkingStartMs)
-          }
-
-          // --- Формат 3: <think>...</think> теги внутри delta.content ---
-          const rawContent: string = delta.content ?? ''
-          if (!rawContent) continue
-
-          if (inThinkTag || rawContent.includes('<think>')) {
-            thinkBuffer += rawContent
-            let searchFrom = 0
-
-            while (true) {
-              if (!inThinkTag) {
-                const openIdx = thinkBuffer.indexOf('<think>', searchFrom)
-                if (openIdx === -1) {
-                  const plain = thinkBuffer.slice(searchFrom)
-                  if (plain) { fullText += plain; callbacks.onToken(plain) }
-                  thinkBuffer = ''
-                  break
-                }
-                const before = thinkBuffer.slice(searchFrom, openIdx)
-                if (before) { fullText += before; callbacks.onToken(before) }
-                inThinkTag = true
-                searchFrom = openIdx + '<think>'.length
-                if (!thinkingStartMs) thinkingStartMs = Date.now()
-              }
-
-              const closeIdx = thinkBuffer.indexOf('</think>', searchFrom)
-              if (closeIdx === -1) {
-                // тег ещё не закрыт — накапливаем и шлём partial
-                const partial = thinkBuffer.slice(searchFrom)
-                if (partial) callbacks.onThinkingToken?.(partial)
-                thinkBuffer = '<think>' + thinkBuffer.slice(searchFrom)
-                break
-              }
-
-              const thinkContent = thinkBuffer.slice(searchFrom, closeIdx)
-              if (thinkContent) callbacks.onThinkingToken?.(thinkContent)
-              if (!thinkingDoneSent) {
-                thinkingDoneSent = true
-                callbacks.onThinkingDone?.(Date.now() - (thinkingStartMs || Date.now()))
-              }
-              inThinkTag = false
-              searchFrom = closeIdx + '</think>'.length
-            }
-          } else {
-            // Обычный контент
-            fullText += rawContent
-            callbacks.onToken(rawContent)
+            emitText(text, inThinkTag)
+            break
           }
         }
-
-        if (thinkingStartMs && !thinkingDoneSent) {
-          callbacks.onThinkingDone?.(Date.now() - thinkingStartMs)
-        }
+        emitText(pendingTag, inThinkTag)
+        finishThinking()
 
         // Фоллбэк: стрим дал 0 токенов
-        if (!fullText) {
+        if (!fullText && !signal?.aborted) {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const res = await (client.chat.completions.create as any)({
             model, messages: allMessages, stream: false,
-          temperature: temperatureOverride ?? DEFAULT_TEMPERATURE,
+            temperature: temperatureOverride ?? DEFAULT_TEMPERATURE,
             max_tokens: DEFAULT_MAX_TOKENS,
-          })
+          }, { signal })
           fullText = res.choices[0]?.message?.content || ''
           if (fullText) callbacks.onToken(fullText)
           const u = res.usage as { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined
@@ -1148,7 +1119,10 @@ export class AIClient {
     const voice = (this.store.get('voiceId') as string) || 'alloy'
     const response = await fetch(`${endpoint}/audio/speech`, {
       method: 'POST',
-      headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      headers: {
+        'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json',
+        ...(isOpencodeGo(endpoint) ? goSessionHeaders(currentChatId(this.usageContext)) : {}),
+      },
       body: JSON.stringify({ model: 'tts-1', input: text, voice }),
     })
     const buffer = await response.arrayBuffer()
@@ -1479,7 +1453,7 @@ export class AIClient {
         apiKey: anthropicApiKey,
         baseURL: providerInfo.provider.baseUrl,
         defaultHeaders: this.identityHeaders(),
-      }), providerInfo.provider.id, resolvedRole, true)
+      }), providerInfo.provider.id, resolvedRole, true, providerInfo.provider.type)
       return chatWithToolsAnthropic(
         anthropicClient, messages, tools, signal, model, temperature, maxTokens, reasoningExtra,
         { onToken, onRateLimit, onRetry, onUsage, onThinkingToken, onThinkingDone, onToolCallStarted }
@@ -1528,7 +1502,7 @@ export class AIClient {
             : this.providerHeaders(providerInfo.provider),
           fetch: local ? (url, init) => fetch(url as string | URL, { ...init, redirect: 'error' } as RequestInit)
             : isGateway || isCodex ? undefined : this.keyFailover.forProvider(providerInfo.provider, providerInfo.apiKey),
-        }), providerInfo.provider.id, resolvedRole)
+        }), providerInfo.provider.id, resolvedRole, false, providerInfo.provider.type)
       : this.client
     reportContextEstimate()
 
@@ -1590,7 +1564,7 @@ export class AIClient {
         let thinkingStartMs = 0
         let thinkingDoneSent = false
         const toolCallMap: Record<number, { id: string; name: string; arguments: string }> = {}
-        const tokenBuffer: string[] = []
+        let streamedText = false
         let hasToolCalls = false
 
         for await (const chunk of stream) {
@@ -1603,14 +1577,14 @@ export class AIClient {
             }
             usageOfRequest = mergeChatUsage(usageOfRequest, usage)
           }
-          const delta = chunk.choices[0]?.delta
+          const delta = chunk.choices?.[0]?.delta
           if (!delta) continue
 
-          // Текстовые токены — буферизуем, стримим только если нет tool_calls
+          // Keep the text once, without retaining every individual chunk.
           if (delta.content) {
             content += delta.content
             if (!hasToolCalls) {
-              tokenBuffer.push(delta.content)
+              streamedText = true
               onToken?.(delta.content)
             }
           }
@@ -1679,7 +1653,7 @@ export class AIClient {
           content,
           tool_calls,
           reasoning: reasoning ? extractReasoningText(reasoning) : undefined,
-          hadStreamedTokens: tokenBuffer.length > 0 && !tool_calls,
+          hadStreamedTokens: streamedText && !tool_calls,
         }
       } catch (err: unknown) {
         const error = err as { status?: number; statusCode?: number; code?: string; name?: string; message?: string }

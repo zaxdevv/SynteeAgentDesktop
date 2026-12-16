@@ -4,7 +4,7 @@ import type { Provider, ModelMeta, ModelAssignment, ModelParams } from '../../sh
 import { BUILTIN_MODELS } from '../../shared/data/builtinModels'
 import { getCatalogModel, inferSpeed, getCatalogStatus, type CatalogModelInfo } from '../../core/tokens/modelCatalog'
 import { getGatewayModelsCache, GATEWAY_PROVIDER_ID } from '../../core/tokens/gatewayModelsCache'
-import { getOpencodeZenHeaders, isOpencodeProvider } from '../../shared/constants'
+import { opencodeProviderHeaders, isOpencodeProvider } from '../../shared/constants'
 import { fetchCodexModels } from '../services/codexAuth'
 import { getGatewayApiUrl } from '../services/gatewayClient'
 import { hasTokens } from '../services/tokenStore'
@@ -144,8 +144,7 @@ async function fetchProviderModels(
           // Если apiKey пуст — fallback на 'public' (как делает opencode CLI).
           'Authorization': `Bearer ${provider.apiKey || 'public'}`,
           'Content-Type': 'application/json',
-          // Zen-провайдерам — cli-заголовки (иначе Cloudflare 403 / анонимные rate-лимиты)
-          ...(isOpencodeProvider(provider.id, provider.type) ? getOpencodeZenHeaders() : {}),
+          ...opencodeProviderHeaders(provider),
         },
       })
       if (!res.ok) {
@@ -412,8 +411,7 @@ export function registerProviderIPC(store: Store): void {
         headers: {
           'Authorization': `Bearer ${provider.apiKey}`,
           'x-api-key': provider.apiKey,
-          // Zen-провайдерам — cli-заголовки (иначе анонимные rate-лимиты)
-          ...(isOpencodeProvider(provider.id, provider.type) ? getOpencodeZenHeaders() : {}),
+          ...opencodeProviderHeaders(provider),
         },
       })
       return res.ok ? { ok: true } : { ok: false, error: `HTTP ${res.status}` }

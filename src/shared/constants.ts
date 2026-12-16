@@ -51,6 +51,23 @@ export function isOpencodeProvider(providerId?: string, providerType?: string): 
   return [providerId, providerType].some((v) => !!v && OPENCODE_PROVIDER_IDS.includes(v))
 }
 
+/** Custom OpenAI-compatible connections have a generated ID. Match only Go roots. */
+export function isOpencodeGo(baseUrl?: string, id?: string, type?: string): boolean {
+  if (id === 'opencode-go' || type === 'opencode-go') return true
+  if (!baseUrl || !/opencode\.ai/i.test(baseUrl)) return false
+  try {
+    const url = new URL(baseUrl)
+    return url.origin === 'https://opencode.ai'
+      && /^\/(?:inference|zen)\/go(?:\/|$)/.test(url.pathname)
+  } catch { return false }
+}
+
+/** Go uses Syntee's own identity. Only Zen needs its legacy client headers. */
+export function opencodeProviderHeaders(provider: { id: string; type?: string; baseUrl: string }): Record<string, string> {
+  if (isOpencodeGo(provider.baseUrl, provider.id, provider.type)) return { 'User-Agent': CLIENT_USER_AGENT }
+  return isOpencodeProvider(provider.id, provider.type) ? getOpencodeZenHeaders() : {}
+}
+
 /** nanoid-подобный id (21 символ, a-z0-9) — как у реального opencode CLI. */
 function randomZenId(): string {
   let id = ''

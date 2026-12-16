@@ -269,6 +269,29 @@ test('existing usage databases retain totals and treat legacy prices as estimate
   } finally { db.close() }
 })
 
+const constants = load('src/shared/constants.ts')
+function loadClient(FakeSDK, overrides = {}) {
+  return load('src/core/ai/AIClient.ts', {
+    openai: FakeSDK, '@anthropic-ai/sdk': FakeSDK,
+    worker_threads: { isMainThread: false, workerData: { codexToken: 'expired-fixture', codexAccountId: 'fixture-account' } },
+    '../../shared/reasoningModels': { buildReasoningParams: () => ({}), responsesReasoningParam: () => ({}) },
+    '../tokens/gatewayModelsCache': { getGatewayModelsCache: () => [] },
+    '../tokens/modelCatalog': { getCatalogModel: () => null },
+    '../../shared/roundRobin': { getNextApiKey: providers => ({ key: 'fixture', updatedProviders: providers }) },
+    './keyFailover': { KeyFailover: class { forProvider() { return undefined } } },
+    '../../shared/localInference': { localInferenceUrl: () => undefined },
+    '../../shared/constants': constants,
+    './opencodeGo': load('src/core/ai/opencodeGo.ts', { '../../shared/constants': constants, './requestUsage': observer }),
+    './anthropicConverters': { isAnthropicProvider: () => false },
+    './shared': { log: () => {}, sleep: async () => {}, backoffDelay: () => 0, OVERALL_TIMEOUT_MS: 1000, DEFAULT_TEMPERATURE: 0.3, DEFAULT_MAX_TOKENS: 1024, extractReasoningText: value => value },
+    './anthropicNative': {},
+    './toolImageMessages': { routeToolImagesToUser: messages => messages, summarizeImagePayload: () => ({ images: 0 }) },
+    './toolCallHistory': { repairToolCallHistory: messages => messages },
+    '../tokens/usageTracker': usage, './mediaSupport': {}, './requestUsage': observer,
+    ...overrides,
+  })
+}
+
 test('AIClient SDK boundary counts complete, plugin tools, empty-stream fallback and embedding usage without paid calls', async () => {
   const queued = []
   const calls = []
@@ -287,23 +310,7 @@ test('AIClient SDK boundary counts complete, plugin tools, empty-stream fallback
       this.embeddings = resource()
     }
   }
-  const { AIClient, setCodexTokenRefresher } = load('src/core/ai/AIClient.ts', {
-    openai: FakeSDK, '@anthropic-ai/sdk': FakeSDK,
-    worker_threads: { isMainThread: false, workerData: { codexToken: 'expired-fixture', codexAccountId: 'fixture-account' } },
-    '../../shared/reasoningModels': { buildReasoningParams: () => ({}), responsesReasoningParam: () => ({}) },
-    '../tokens/gatewayModelsCache': { getGatewayModelsCache: () => [] },
-    '../tokens/modelCatalog': { getCatalogModel: () => null },
-    '../../shared/roundRobin': { getNextApiKey: providers => ({ key: 'fixture', updatedProviders: providers }) },
-    './keyFailover': { KeyFailover: class { forProvider() { return undefined } } },
-    '../../shared/localInference': { localInferenceUrl: () => undefined },
-    '../../shared/constants': { getIdentityHeaders: () => ({}), getOpencodeZenHeaders: () => ({}), isOpencodeProvider: () => false },
-    './anthropicConverters': { isAnthropicProvider: () => false },
-    './shared': { log: () => {}, sleep: async () => {}, backoffDelay: () => 0, OVERALL_TIMEOUT_MS: 1000, DEFAULT_TEMPERATURE: 0.3, DEFAULT_MAX_TOKENS: 1024, extractReasoningText: value => value },
-    './anthropicNative': {},
-    './toolImageMessages': { routeToolImagesToUser: messages => messages, summarizeImagePayload: () => ({ images: 0 }) },
-    './toolCallHistory': { repairToolCallHistory: messages => messages },
-    '../tokens/usageTracker': usage, './mediaSupport': {}, './requestUsage': observer,
-  })
+  const { AIClient, setCodexTokenRefresher } = loadClient(FakeSDK)
   const values = {
     providers: [{ id: 'fixture', enabled: true, baseUrl: 'http://fixture.invalid' }],
     modelAssignments: [{ role: 'main', providerId: 'fixture', modelId: 'fixture-model' }],
@@ -383,4 +390,92 @@ test('AIClient SDK boundary counts complete, plugin tools, empty-stream fallback
       assert.equal(events.at(-1).reportedCostCents, expected)
     }
   } finally { observer.setAIUsageSink(null) }
+})
+
+test('OpenCode Go uses one opaque session per chat across real SDK retries, streaming, tools and fallback', async () => {
+  const { OpenAI } = require('openai')
+  const { Response, Headers } = globalThis
+  const requests = []
+  const events = deltas => new Response(deltas.map(delta =>
+    'data: ' + JSON.stringify({ choices: [{ index: 0, delta }] }) + '\n\n').join('') + 'data: [DONE]\n\n',
+  { headers: { 'content-type': 'text/event-stream' } })
+  let emptyStream = false
+  let rejectSession = false
+  const send = async (url, init) => {
+    const headers = new Headers(init.headers)
+    const body = JSON.parse(init.body)
+    requests.push({ url: String(url), body, session: headers.get('x-opencode-session'), ua: headers.get('user-agent') })
+    if (rejectSession) return Response.json({ error: { message: 'Request is missing x-opencode-session' } }, { status: 400 })
+    if (requests.length === 1) return Response.json({ error: { message: 'retry' } }, { status: 503, headers: { 'retry-after-ms': '1' } })
+    if (String(url).endsWith('/responses')) return Response.json({ output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }] })
+    if (body.stream) return events(emptyStream ? [] : [
+      { content: '<th' }, { content: 'ink>one' }, { content: 'two</th' }, { content: 'ink>' },
+      { reasoning_content: 'three', content: 'ok' },
+    ])
+    return Response.json({ choices: [{ message: { content: 'ok' } }] })
+  }
+  class TestSDK extends OpenAI {
+    constructor(options) { super({ ...options, fetch: send }) }
+  }
+  const { AIClient } = loadClient(TestSDK, { '../../shared/roundRobin': load('src/shared/roundRobin.ts') })
+  const provider = { id: 'custom-123', type: 'custom', enabled: true, apiKey: 'fixture', baseUrl: 'https://opencode.ai/inference/go/openai/v1' }
+  const assignment = { role: 'main', providerId: provider.id, modelId: 'deepseek-v4.1-flash' }
+  const data = { providers: [provider], modelAssignments: [assignment], modelParams: { anonymousUserAgent: true } }
+  const store = { get: (key, fallback) => data[key] ?? fallback, set: () => assert.fail('single key should never require a store write') }
+  const messages = [{ role: 'user', content: 'test' }]
+  const client = new AIClient(store)
+  const chatId = 'private-chat-A'
+  observer.setDefaultAIUsageContext({ chatId })
+  try {
+    assert.equal(await client.complete(messages, 'main'), 'ok')
+    assert.equal(requests.length, 2)
+    const session = requests[0].session
+    assert.match(session, /^[a-f0-9]{32}$/)
+    assert.equal(requests[0].body.model, assignment.modelId)
+    assert.equal(requests[0].ua, constants.CLIENT_USER_AGENT)
+    let thinking = '', answer = ''
+    const callbacks = { onToken: text => { answer += text }, onThinkingToken: text => { thinking += text }, onDone() {}, onError(e) { throw e } }
+    await client.streamChat(messages, callbacks)
+    assert.equal(thinking, 'onetwothree')
+    assert.equal(answer, 'ok')
+    assert.equal(requests.length, 3)
+    emptyStream = true
+    await client.streamChat(messages, callbacks)
+    assert.deepEqual(requests.slice(-2).map(r => r.body.stream), [true, false])
+    emptyStream = false
+    const agent = new AIClient(store, { chatId })
+    assert.equal((await agent.chatWithTools(messages, [])).content, '<think>onetwo</think>ok')
+    assert.equal(await agent.completeWithTools(messages, [], async () => 'ok'), 'ok')
+    provider.id = assignment.providerId = 'opencode-go'
+    provider.baseUrl = 'https://opencode.ai/zen/go/v1'
+    await agent.complete(messages, 'main', undefined, { model: 'muse-spark-test' })
+    assert.match(requests.at(-1).url, /\/responses$/)
+    assert.ok(requests.every(r => r.session === session))
+    const before = requests.length
+    rejectSession = true
+    await assert.rejects(agent.complete(messages, 'main'), /x-opencode-session/)
+    assert.equal(requests.length, before + 1)
+    rejectSession = false
+    observer.setDefaultAIUsageContext({})
+    data.modelAssignments = []
+    data.apiEndpoint = 'https://opencode.ai/inference/go/v1'
+    data.apiKey = 'fixture'
+    await Promise.all([chatId, 'private-chat-B', chatId].map(id =>
+      observer.withAIUsageContext({ chatId: id }, () => client.complete([{ role: 'user', content: id }], 'main'))))
+    const concurrent = requests.slice(-3)
+    assert.ok(concurrent.every(r => r.session && (r.session === session) === (r.body.messages[0].content === chatId)))
+    data.apiEndpoint = 'https://opencode.ai.example.com/inference/go/v1'
+    client.reload()
+    await client.complete(messages, 'main')
+    assert.equal(requests.at(-1).session, null)
+  } finally { observer.setDefaultAIUsageContext({}) }
+})
+
+test('Go routing recognizes explicit IDs and only the official custom endpoints', () => {
+  assert.ok(constants.isOpencodeGo('https://proxy.invalid/v1', 'custom-1', 'opencode-go'))
+  assert.ok(constants.isOpencodeGo('https://opencode.ai/inference/go/openai/v1/'))
+  assert.ok(constants.isOpencodeGo('https://opencode.ai/zen/go/v1'))
+  for (const base of ['https://opencode.ai/zen/v1', 'https://opencode.ai/inference/gone', 'https://example.com/?q=opencode.ai/inference/go', 'http://opencode.ai/inference/go']) {
+    assert.equal(constants.isOpencodeGo(base), false)
+  }
 })

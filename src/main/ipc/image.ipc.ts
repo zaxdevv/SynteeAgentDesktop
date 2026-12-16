@@ -3,6 +3,7 @@ import OpenAI from 'openai'
 import type Store from 'electron-store'
 import type { Provider, ModelParams } from '../../shared/types'
 import { getIdentityHeaders } from '../../shared/constants'
+import { goGenerationHeaders } from '../../core/ai/opencodeGo'
 import { getGatewayAuthToken, forceRefreshGatewayToken } from '../services/gatewayClient'
 
 export interface ImageGenParams {
@@ -61,9 +62,10 @@ export function registerImageIPC(store: Store, _mainWindow: { getWindow: () => B
       ? undefined
       : rawQuality) as Parameters<typeof OpenAI.prototype.images.generate>[0]['quality']
 
+    const goHeaders = goGenerationHeaders(baseURL, provider.id, provider.type)
     const doRequest = async (token: string) => {
       const modelParams = store.get('modelParams') as ModelParams | undefined
-      const client = new OpenAI({ apiKey: token, baseURL, defaultHeaders: modelParams?.anonymousUserAgent ? {} : getIdentityHeaders(modelParams?.anonymousUserAgent ?? false) })
+      const client = new OpenAI({ apiKey: token, baseURL, defaultHeaders: { ...getIdentityHeaders(modelParams?.anonymousUserAgent ?? false), ...goHeaders } })
       const size = (params.size || '1024x1024') as Parameters<typeof client.images.generate>[0]['size']
 
       return client.images.generate({

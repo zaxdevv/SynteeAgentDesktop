@@ -25,27 +25,26 @@ export function mergeProviderRotation(current: Provider[], updated: Provider[]):
 
 /**
  * Round-robin: возвращает следующий ключ провайдера и обновляет индекс.
- * Мутирует список на месте — вызывающий код сохраняет в store.
+ * Сохранять в store нужно только изменившийся список.
  * Если apiKeys пустой — возвращает apiKey (основной ключ).
  */
 export function getNextApiKey(providers: Provider[], providerId: string): {
   key: string
   updatedProviders: Provider[]
 } {
-  const list = providers.map(p => ({ ...p }))
-  const idx = list.findIndex(p => p.id === providerId)
-  if (idx < 0) return { key: '', updatedProviders: list }
+  const idx = providers.findIndex(p => p.id === providerId)
+  if (idx < 0) return { key: '', updatedProviders: providers }
 
-  const p = list[idx]
+  const p = providers[idx]
   const keys = providerApiKeys(p)
 
   // Нет доп. ключей — возвращаем основной
-  if (keys.length === 0) return { key: '', updatedProviders: list }
-  if (keys.length === 1) return { key: keys[0], updatedProviders: list }
+  if (keys.length < 2) return { key: keys[0] ?? '', updatedProviders: providers }
 
   // Round-robin
   const index = p.rrIndex ?? 0
   const current = Number.isSafeInteger(index) && index >= 0 ? index % keys.length : 0
+  const list = providers.slice()
   list[idx] = { ...p, rrIndex: (current + 1) % keys.length }
   return { key: keys[current], updatedProviders: list }
 }

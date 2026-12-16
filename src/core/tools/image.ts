@@ -10,6 +10,7 @@ import {
   MAX_IMAGE_FILE_BYTES, formatBytes, imageRejectionReason, inspectImage, type RasterMime,
 } from '../../shared/imageFormat'
 import { AIClient } from '../ai/AIClient'
+import { goGenerationHeaders } from '../ai/opencodeGo'
 import { agentModelSupportsVision } from '../ai/visionSupport'
 import { resolveToolPath, type ToolResult } from './_shared'
 
@@ -97,7 +98,7 @@ export async function generateImage(
     const client = new OpenAI({
       apiKey,
       baseURL,
-      defaultHeaders: getIdentityHeaders(modelParams?.anonymousUserAgent ?? false),
+      defaultHeaders: { ...getIdentityHeaders(modelParams?.anonymousUserAgent ?? false), ...goGenerationHeaders(baseURL, provider.id, provider.type) },
     })
     const model = args.model || imageModelId
     const size = (args.size || store.get('imageDefaultSize', '1024x1024') as string) as Parameters<typeof client.images.generate>[0]['size']
