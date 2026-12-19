@@ -49,7 +49,7 @@ export interface ToolStep {
   /** 'steer' — реплика пользователя, внедрённая в контекст агента ПОСРЕДИ
    *  рана (long-press на кнопке Send). Не тул: живёт в ленте итерации как
    *  отдельная карточка и персистится вместе с assistant-сообщением. */
-  type: 'tool_call' | 'tool_result' | 'steer'
+  type: 'tool_call' | 'tool_result' | 'steer' | 'hint' | 'janitor'
   toolName?: string
   toolArgs?: Record<string, unknown>
   content: string
@@ -61,6 +61,13 @@ export interface ToolStep {
   callId?: string    // ID tool_call для связи call→result (реконструкция истории)
   /** Имя MCP-сервера для MCP-тулов (mcp__server__tool). undefined для встроенных. */
   serverName?: string
+  pending?: boolean
+  hintSource?: import('../assistants').HintSource
+  hintId?: string
+  janitorKind?: string
+  janitorTokensSaved?: number
+  janitorArchiveId?: string
+  janitorActions?: Array<{ kind: string; description: string; tokensSaved: number; archiveId?: string }>
   /** Клиентский id внедрённой реплики (тип 'steer'). Совпадает с steerId,
    *  который renderer отправил в chat:steer — по нему оптимистичная
    *  pending-карточка заменяется на подтверждённую. */
@@ -85,10 +92,11 @@ export interface ToolStep {
   codeMode?: {
     code: string
     trace?: Array<{
+      id?: string
       name: string
       args: unknown
       result: string
-      status: 'success' | 'failure'
+      status: 'success' | 'failure' | 'running'
       /** unified diff вложенной правки: у edit_file/write_file это и есть
        *  вывод, без него карточка вложенного вызова оставалась пустой. */
       diff?: string

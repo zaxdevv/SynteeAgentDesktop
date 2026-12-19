@@ -31,8 +31,13 @@ const EMPTY_FORM: VarForm = { key: '', value: '', description: '', group: '', li
  * в UI они не возвращаются (только маска SE•••).
  */
 export function ProtectedVarsModal({ open, onClose, onChanged }: ProtectedVarsModalProps) {
+  return open ? <ProtectedVarsContent onClose={onClose} onChanged={onChanged} /> : null
+}
+
+function ProtectedVarsContent({ onClose, onChanged }: Omit<ProtectedVarsModalProps, 'open'>) {
+  const open = true
   const [vars, setVars] = useState<ProtectedVarMeta[]>([])
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [form, setForm] = useState<VarForm | null>(null)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -46,12 +51,13 @@ export function ProtectedVarsModal({ open, onClose, onChanged }: ProtectedVarsMo
   }, [])
 
   useEffect(() => {
-    if (open) {
-      setError('')
-      setForm(null)
-      reload()
-    }
-  }, [open, reload])
+    let active = true
+    window.syntee.protectedVars.list()
+      .then(list => { if (active) setVars(list) })
+      .catch(() => { if (active) setVars([]) })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [])
 
   // Esc — закрыть
   useEffect(() => {

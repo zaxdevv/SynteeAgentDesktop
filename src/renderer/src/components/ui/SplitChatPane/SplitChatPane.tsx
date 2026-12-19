@@ -50,7 +50,7 @@ interface VirtualMessageItemProps {
   onCopy: (content: string) => void
   onReply: (message: Message) => void
   onRewind: (userMessageId: string) => void
-  liveThinking?: { text: string; isLive: boolean; ms?: number }
+  liveThinking?: { text?: string; isLive: boolean; ms?: number; storeChatId?: string }
   isStreaming: boolean
   isWaiting: boolean
   rateLimitSec?: number
@@ -201,12 +201,15 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
   useEffect(() => { planningModeRef.current = planningMode }, [planningMode])
   useEffect(() => { imageModeRef.current = imageMode }, [imageMode])
   useEffect(() => { askModeRef.current = askMode }, [askMode])
-  useEffect(() => window.syntee.chat.onImageModeChanged(info => {
-    if (info.chatId === chatId) {
-      setImageMode(info.enabled)
-      imageModeRef.current = info.enabled
-    }
-  }), [chatId])
+  useEffect(() => {
+    const unsubscribe = window.syntee.chat.onImageModeChanged(info => {
+      if (info.chatId === chatId) {
+        setImageMode(info.enabled)
+        imageModeRef.current = info.enabled
+      }
+    })
+    return () => { unsubscribe() }
+  }, [chatId])
 
   const [replyTo, setReplyTo] = useState<Message[]>([])
   const [mainModelId, setMainModelId] = useState('claude-sonnet-4-6')

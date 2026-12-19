@@ -7,9 +7,13 @@ import { getMemorySettings } from '../../core/memory/globalMemorySettings'
 import { sidecarSemanticSearch, resolveSemanticModelPaths } from '../../core/sidecar/sidecarClient'
 import { localModels, type SetupProgress } from '../localModels/LocalModelManager'
 import { detectModelSize, isModelSize } from './modelManager'
+import { decisionClient } from './decisionClient'
+import { normalizeDecisionSettings } from '../../shared/decision'
+import type { Provider } from '../../shared/types'
 import type { Worker } from 'worker_threads'
 
 interface ActiveAssistant {
+  currentTask: string
   watcher: Watcher
   chatId: string
   worker: Worker | null
@@ -165,6 +169,7 @@ function persistWeights(): void {
 let globalSettings: AssistantsSettings = { ...DEFAULT_ASSISTANTS_SETTINGS }
 let dbPathResolver: (() => string) | null = null
 let persistFn: ((s: AssistantsSettings) => void) | null = null
+let decisionProviderResolver: ((id: string) => Provider | undefined) | undefined
 
 // Мини-статистика агентов (сработал/пропустил/сэкономил) — персистится в store.
 const agentStats: AgentStatsMap = {}
@@ -186,9 +191,12 @@ function bumpSaved(role: string, tokens: number): void {
 }
 export function getAgentStats(): AgentStatsMap { return agentStats }
 
-export function initAssistants(opts: { load: () => Partial<AssistantsSettings> | undefined; persist: (s: AssistantsSettings) => void; dbPath: () => string; loadStats?: () => AgentStatsMap | undefined; persistStats?: (s: AgentStatsMap) => void; loadWeights?: () => AssistantsWeights | undefined; persistWeights?: (w: AssistantsWeights) => void; loadLog?: () => unknown; persistLog?: (entries: AssistantLogEntry[]) => void; chatAlive?: (chatId: string) => boolean | undefined }): void {
+export function initAssistants(opts: { load: () => Partial<AssistantsSettings> | undefined; persist: (s: AssistantsSettings) => void; dbPath: () => string; loadStats?: () => AgentStatsMap | undefined; persistStats?: (s: AgentStatsMap) => void; loadWeights?: () => AssistantsWeights | undefined; persistWeights?: (w: AssistantsWeights) => void; loadLog?: () => unknown; persistLog?: (entries: AssistantLogEntry[]) => void; chatAlive?: (chatId: string) => boolean | undefined; getDecisionProvider?: (id: string) => Provider | undefined }): void {
   const saved = opts.load()
   if (saved) globalSettings = { ...DEFAULT_ASSISTANTS_SETTINGS, ...saved }
+  globalSettings.decision = normalizeDecisionSettings(saved?.decision)
+  decisionProviderResolver = opts.getDecisionProvider
+  decisionClient.configure(globalSettings.decision, decisionProviderResolver)
   persistFn = opts.persist
   dbPathResolver = opts.dbPath
   chatAliveResolver = opts.chatAlive ?? null
@@ -227,6 +235,8 @@ export function updateAssistantsSettings(patch: Partial<AssistantsSettings>): As
   const previous = globalSettings
   const wasEnabled = globalSettings.enabled
   globalSettings = { ...globalSettings, ...patch }
+  globalSettings.decision = normalizeDecisionSettings(globalSettings.decision)
+  decisionClient.configure(globalSettings.decision, decisionProviderResolver)
   // Retire pending advisory work even if a role/source is re-enabled before it finishes.
   const advisorySettingsChanged = previous.watcherEnabled !== globalSettings.watcherEnabled
     || previous.navigatorEnabled !== globalSettings.navigatorEnabled
@@ -332,7 +342,7 @@ export function attachAssistants(chatId: string, worker: Worker, opts: {
   const watcher = new Watcher(settings, dbPath, { ...opts, chatId })
   active.get(chatId)?.controller.abort()
   const a: ActiveAssistant = {
-    watcher, chatId, worker, settings,
+    watcher, chatId, worker, settings, currentTask: '',
     projectId: opts.projectId, incognito: opts.incognito, memoryAllowed: opts.memoryAllowed,
     parentChatId: opts.parentChatId, canLoadSkills: opts.canLoadSkills,
     recentTriggers: new Set(), controller: new AbortController(),
@@ -387,6 +397,7 @@ async function onAgentEventScoped(chatId: string, trigger: WatcherTrigger): Prom
     if (a.parentChatId !== undefined && (injectedHints.get(chatId)?.length ?? 0) >= 2) return
     const revision = a.taskRevision
     const text = trigger.kind === 'tool_error' ? trigger.error : trigger.text
+    if (trigger.kind !== 'tool_error') a.currentTask = text.slice(0, 2400)
     const triggerKey = trigger.kind + ':' + hashContext(watcherQuery(text))
     if (a.recentTriggers.has(triggerKey)) return
     a.recentTriggers.add(triggerKey)
@@ -400,9 +411,21 @@ async function onAgentEventScoped(chatId: string, trigger: WatcherTrigger): Prom
       a.recentTriggers.delete(triggerKey)
       return
     }
-    const memory = local.memory.find(hint => injectHint(a, hint, 'watcher'))
+    // collect() already enforced project/chat boundaries and lexical evidence.
+    // Classify only those scoped candidates, then recheck the run after await.
+    const candidates = [...local.memory, ...local.skills]
+    const gated = !a.incognito && a.settings.decision?.enabled
+      ? await decisionClient.filter(a.currentTask || text, candidates, { chatId, projectId: a.projectId, revision }, signal)
+      : candidates
+    if (signal.aborted || !isCurrent(a) || !a.settings.watcherEnabled || a.taskRevision !== revision) return
+    const allowed = new Set(gated)
+    if (gated.length < candidates.length) {
+      appendLog({ ts: Date.now(), role: 'watcher', kind: 'decision_filter',
+        detail: 'Проверка релевантности отклонила подсказки — ' + (candidates.length - gated.length) })
+    }
+    const memory = local.memory.filter(hint => allowed.has(hint)).find(hint => injectHint(a, hint, 'watcher'))
     const selected = memory ?? (a.settings.sources.skills
-      ? local.skills.sort((one, other) => other.score - one.score
+      ? local.skills.filter(hint => allowed.has(hint)).sort((one, other) => other.score - one.score
         || (capabilityWeights.get(other.id) ?? 1) - (capabilityWeights.get(one.id) ?? 1))
         .find(hint => injectHint(a, hint, 'watcher', signal))
       : undefined)

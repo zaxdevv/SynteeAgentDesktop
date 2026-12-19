@@ -1018,7 +1018,6 @@ export default function SessionChangesPanel({ chatId }: SessionChangesPanelProps
                       automaticLayout: true,
                       scrollBeyondLastLine: false,
                       wordWrap: 'on',
-                      tabSize: 2,
                       renderSideBySide: true,
                       padding: { top: 8, bottom: 8 },
                       scrollbar: {

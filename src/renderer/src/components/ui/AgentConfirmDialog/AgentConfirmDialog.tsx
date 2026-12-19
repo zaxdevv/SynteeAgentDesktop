@@ -25,8 +25,11 @@ export default function AgentConfirmDialog() {
   const [allowScope, setAllowScope] = useState<'session' | 'project' | 'global'>('session')
 
   useEffect(() => {
-    const handler = (data: ConfirmRequest) => {
-      setQueue(q => [...q, data])
+    const handler = (data: Parameters<Parameters<typeof window.syntee.agent.onConfirm>[0]>[0]) => {
+      const args = data.args && typeof data.args === 'object' && !Array.isArray(data.args)
+        ? Object.fromEntries(Object.entries(data.args))
+        : {}
+      setQueue(q => [...q, { ...data, args }])
       playConfirmSound()
     }
     const wrapper = window.syntee.agent.onConfirm(handler)

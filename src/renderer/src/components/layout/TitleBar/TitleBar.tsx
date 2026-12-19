@@ -52,13 +52,20 @@ export default function TitleBar({ onSettingsClick, onAgentClick, onMemoryClick,
   // Селектор возвращает число → ре-рендер только при изменении счётчика.
   // Стор глобально инициализирован в App.tsx (страница Dots может быть закрыта).
   const runningDots = useDotsStore(s => s.dots.reduce((n, d) => n + (d.state?.status === 'running' ? 1 : 0), 0))
-  // Индикатор дневного лимита — кольцевой прогресс вокруг аватара.
-  const dailyLimitTotal = planUsage?.plan?.daily_token_limit ?? 0
-  const dailyLimitPct = planUsage && dailyLimitTotal > 0
-    ? Math.min(100, (planUsage.usage.today_tokens / dailyLimitTotal) * 100)
-    : null
-  const limitCritical = dailyLimitPct !== null && dailyLimitPct >= 90
-  const limitWarning = dailyLimitPct !== null && dailyLimitPct >= 70 && dailyLimitPct < 90
+  const usageWindows = planUsage
+    ? [
+      { label: '5 часов', ...planUsage.usage.five_hour },
+      { label: 'неделю', ...planUsage.usage.weekly },
+      { label: 'месяц', ...planUsage.usage.monthly },
+    ].filter(window => Number.isFinite(window.limit) && window.limit > 0 && Number.isFinite(window.used))
+    : []
+  const closestLimit = usageWindows.reduce<{ label: string; pct: number } | null>((current, window) => {
+    const pct = Math.max(0, Math.min(100, window.used / window.limit * 100))
+    return !current || pct > current.pct ? { label: window.label, pct } : current
+  }, null)
+  const limitPct = closestLimit?.pct ?? null
+  const limitCritical = limitPct !== null && limitPct >= 90
+  const limitWarning = limitPct !== null && limitPct >= 70 && limitPct < 90
 
   return (
     <div className="titlebar drag-region">
@@ -132,8 +139,8 @@ export default function TitleBar({ onSettingsClick, onAgentClick, onMemoryClick,
             className={`titlebar-avatar-btn ${limitCritical ? 'titlebar-avatar-btn--critical' : limitWarning ? 'titlebar-avatar-btn--warning' : ''}`}
             onClick={onProfileClick}
             title={
-              dailyLimitPct !== null
-                ? `${user.display_name || user.email} · дневной лимит: ${Math.round(dailyLimitPct)}%`
+limitPct !== null
+                ? `${user.display_name || user.email} · лимит за ${closestLimit?.label} — ${Math.round(limitPct)}%`
                 : user.display_name || user.email
             }
             aria-label="Профиль"
@@ -147,11 +154,11 @@ export default function TitleBar({ onSettingsClick, onAgentClick, onMemoryClick,
               size={26}
               alt={user.display_name || user.email}
             />
-            {dailyLimitPct !== null && (
+{limitPct !== null && (
               <span
                 className={`titlebar-limit-ring ${limitCritical ? 'titlebar-limit-ring--critical' : limitWarning ? 'titlebar-limit-ring--warning' : ''}`}
                 style={{
-                  background: `conic-gradient(currentColor ${dailyLimitPct * 3.6}deg, transparent 0deg)`,
+                  background: `conic-gradient(currentColor ${limitPct * 3.6}deg, transparent 0deg)`,
                 }}
               />
             )}

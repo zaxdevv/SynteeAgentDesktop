@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useChartPreviewStore } from '../../../store/chartPreview.store'
+import { useChartPreviewStore, type ChartPreviewPayload } from '../../../store/chartPreview.store'
 import { parseChart, AxisChart, PieChart } from '../MessageBubble/ChartBlock'
 import { svgCache, getMermaid } from '../MessageBubble/MermaidBlock'
 import { downloadSvgAsPng } from '../../../utils/downloadSvg'
@@ -46,7 +46,10 @@ let previewIdCounter = 0
 
 export default function ChartPreviewPanel() {
   const preview = useChartPreviewStore(s => s.preview)
+  return <ChartPreview key={preview ? preview.kind + ':' + preview.code : 'empty'} preview={preview} />
+}
 
+function ChartPreview({ preview }: { preview: ChartPreviewPayload | null }) {
   // ── Единое состояние вида: zoom + pan ──
   // Один set() на жест. Раньше setPan вызывался ВНУТРИ апдейтера setZoom —
   // нечистый апдейтер (StrictMode двойной вызов → pan уезжал вдвое).
@@ -63,7 +66,7 @@ export default function ChartPreviewPanel() {
   const wheelRaf = useRef(0)
 
   // ── Mermaid SVG (асинхронный рендер) / chart-спека ──
-  const [mermaidSvg, setMermaidSvg] = useState('')
+  const [mermaidSvg, setMermaidSvg] = useState(() => preview?.kind === 'mermaid' ? svgCache.get(preview.code) ?? '' : '')
   const [mermaidError, setMermaidError] = useState<string | null>(null)
 
   // Парсинг спеки — useMemo: без него jsonrepair гонялся на КАЖДОМ рендере
@@ -91,9 +94,6 @@ export default function ChartPreviewPanel() {
   // первого взаимодействия рецентрируем.
   useEffect(() => {
     interacted.current = false
-    setView({ z: 1, x: 0, y: 0 })
-    setMermaidSvg('')
-    setMermaidError(null)
     const raf = requestAnimationFrame(() => requestAnimationFrame(centerView))
     return () => cancelAnimationFrame(raf)
   }, [preview, centerView])
@@ -213,7 +213,7 @@ export default function ChartPreviewPanel() {
   // результат — растеризуем в 2× от базового размера (retina-чёткость).
   const handleDownload = useCallback(() => {
     const svg = contentRef.current?.querySelector('svg')
-    if (svg instanceof SVGSVGElement) {
+    if (preview && svg instanceof SVGSVGElement) {
       void downloadSvgAsPng(svg, preview.title).catch(() => {})
     }
   }, [preview])
@@ -222,10 +222,7 @@ export default function ChartPreviewPanel() {
   useEffect(() => {
     if (!preview || preview.kind !== 'mermaid') return
     const code = preview.code
-    if (svgCache.has(code)) {
-      setMermaidSvg(svgCache.get(code)!)
-      return
-    }
+    if (svgCache.has(code)) return
     let cancelled = false
     ;(async () => {
       try {

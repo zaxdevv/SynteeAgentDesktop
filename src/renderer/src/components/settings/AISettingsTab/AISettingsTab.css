@@ -917,6 +917,12 @@
   background: var(--workspace-surface);
   border-color: var(--workspace-edge);
 }
+.provider-dialog :is(.provider-form-label, .provider-dialog-hint, .provider-catalog-preview, .provider-model-name small, .provider-key-add) {
+  color: color-mix(in srgb, var(--text-primary) 40%, var(--text-muted));
+}
+.provider-dialog .provider-form-input::placeholder {
+  color: color-mix(in srgb, var(--text-primary) 22%, var(--text-muted));
+}
 .provider-dialog .provider-btn,
 .provider-dialog .provider-key-add,
 .provider-dialog .provider-key-remove,
@@ -950,6 +956,65 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+.provider-catalog {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.provider-catalog-route {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 6px;
+}
+.provider-catalog select {
+  cursor: pointer;
+  color-scheme: inherit;
+}
+.provider-catalog select option {
+  color: var(--text-primary);
+  background: var(--bg-secondary);
+}
+.provider-catalog-route select {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.provider-catalog-preview,
+.provider-edit-id {
+  color: var(--text-muted);
+  font: 11px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.provider-catalog details {
+  border-radius: 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.provider-catalog summary {
+  cursor: pointer;
+  padding: 5px 0;
+  width: fit-content;
+}
+.provider-catalog summary:hover { color: var(--text-primary); }
+.provider-catalog-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(204px, 100%), 1fr));
+  gap: 10px;
+  margin: 6px 0 10px;
+}
+.provider-catalog .provider-form-label {
+  display: grid;
+  gap: 5px;
+}
+.provider-catalog textarea {
+  resize: vertical;
+  font-family: var(--font-mono);
+}
+.provider-dialog :is(summary, select, textarea):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .provider-dialog-hint,
 .provider-dialog-empty {
@@ -1020,6 +1085,43 @@
 }
 .provider-model-add input {
   flex: 1;
+  min-width: 0;
+}
+.provider-model-edit {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.provider-model-edit:hover, .provider-model-edit:focus-visible {
+  background: var(--workspace-focus);
+  color: var(--text-primary);
+}
+.provider-dialog .provider-model-remove:focus-visible { opacity: 1; }
+.provider-dialog .provider-models-virtual {
+  border-radius: 14px;
+  border-color: var(--workspace-edge);
+  background: var(--workspace-surface);
+}
+.provider-dialog .provider-model-row {
+  border: none;
+  border-radius: 0;
+  border-bottom: 1px solid var(--workspace-edge);
+  background: transparent;
+}
+.provider-dialog .provider-model-row:last-child { border-bottom-color: transparent; }
+.provider-dialog .provider-model-name { font-family: inherit; }
+.provider-dialog .provider-model-name small { font-size: 11px; }
+.provider-dialog .provider-model-row:hover { background: var(--workspace-focus); }
+@media (max-width: 540px) {
+  .provider-model-add { flex-wrap: wrap; }
+  .provider-model-add input { flex-basis: 130px; }
 }
 .provider-card--add {
   cursor: pointer;

@@ -472,8 +472,8 @@ module.exports.activate = function (syntee) {
         '</head>',
         '<body>',
         panelBodyHtml(spec),
-        '  <script src="js/bridge.js"><\/script>',
-        '  <script src="js/panel.js"><\/script>',
+        '  <script src="js/bridge.js"></script>',
+        '  <script src="js/panel.js"></script>',
         '</body>',
         '</html>',
       ].join('\n')
@@ -784,7 +784,7 @@ module.exports.activate = function (syntee) {
       '  <script>',
       buildBridgeJs(),
       panelLogicJs(),
-      '  <\/script>',
+      '  </script>',
       '</body>',
       '</html>',
     ].join('\n')

@@ -98,6 +98,6 @@ export function registerMarketplaceIPC(store: Store): void {
     if (params.scope === 'global') {
       return finalizeMcpUrlInstruction(instruction, join(homedir(), '.syntee', 'mcp.json'))
     }
-    return finalizeMcpUrlInstruction(instruction, join(params.workdir, '.mcp.json'))
+    return finalizeMcpUrlInstruction(instruction, join(params.scope.workdir, '.mcp.json'))
   })
 }

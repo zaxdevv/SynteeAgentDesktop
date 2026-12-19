@@ -12,7 +12,8 @@ import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import { containsMathMarkers } from '@shared/mathNormalize'
 import ThinkingBlock from '../ThinkingBlock/ThinkingBlock'
-import type { ToolOutputMode, SteerAttachmentMeta, Attachment } from '../../../../../shared/types'
+import type { ToolOutputMode, ToolStep, Attachment } from '../../../../../shared/types'
+export type { ToolStep } from '../../../../../shared/types'
 import { getSubagentRole } from '../../../../../shared/subagent-roles'
 import { useChatRemeasure } from '../MessageBubble/remeasure'
 import { removePendingSteer } from '../../../hooks/chatRunRuntime'
@@ -25,49 +26,7 @@ import { BRIEFING_MARKER } from '../../../../../shared/assistants'
 import { isFinalAnswerToolName } from '../../../../../shared/finalAnswer'
 import './ToolChain.css'
 
-export interface ToolStep {
-  id: string
-  /** 'steer' — реплика пользователя, внедрённая в контекст активного рана
-   *  (long-press на кнопке отправки). Рендерится отдельной карточкой ленты. */
-  type: 'tool_call' | 'tool_result' | 'steer' | 'hint' | 'janitor'
-  toolName?: string
-  toolArgs?: Record<string, unknown>
-  content: string
-  success?: boolean
-  timestamp: number
-  imageUrl?: string
-  diff?: string  // unified diff для edit_file
-  callId?: string  // id tool_call из API — для матчинга call↔result при параллельных тулах
-  /** Имя MCP-сервера для MCP-тулов (mcp__server__tool). */
-  serverName?: string
-  // true — модель только начала вызывать этот тул, аргументы ещё не собраны
-  // (см. tool_call_pending в Agent.ts). Карточка показывает "готовится" без
-  // аргументов, заменяется на обычный tool_call in-place когда придёт полный.
-  pending?: boolean
-  // Native analyze_image lifecycle (основная модель получает пиксели напрямую).
-  // 'pending' — пиксели уже отданы модели, визуальный ответ ещё идёт; позже
-  // приходит tool_result_update с 'responded' (+findings) или 'failed'.
-  // Персистентный 'pending' (Стоп/ошибка) = незавершённый анализ.
-  visualAnalysis?: {
-    status: 'pending' | 'responded' | 'failed'
-    findings?: string
-  }
-  codeMode?: {
-    code: string
-    trace?: Array<{ id?: string; name: string; args: unknown; result: string; status: 'success' | 'failure' | 'running'; diff?: string }>
-  }
-  /** §steer: id реплики (ключ оптимистичной карточки) и признак применения. */
-  steerId?: string
-  steerApplied?: boolean
-  /** §steer — вложения реплики (чипы/миниатюры в карточке). */
-  attachments?: SteerAttachmentMeta[]
-  hintSource?: import('../../../../../shared/assistants').HintSource
-  hintId?: string
-  janitorKind?: string
-  janitorTokensSaved?: number
-  janitorArchiveId?: string
-  janitorActions?: Array<{ kind: string; description: string; tokensSaved: number; archiveId?: string }>
-}
+
 
 // Группируем шаги: каждая итерация = один вызов тула + его результат
 interface Iteration {
@@ -398,18 +357,11 @@ const AssistantCard = memo(function AssistantCard({ step, isRunning, animateEntr
 }) {
   const [open, setOpen] = useState(false)
   const detailsId = useId()
-  const [working, setWorking] = useState(false)
+  const working = isRunning && !step.content
   const isHint = step.type === 'hint'
   const meta = ASSISTANT_SOURCE_META[step.hintSource ?? 'memory'] ?? ASSISTANT_SOURCE_META.memory
   const color = isHint ? meta.color : '#4ade80'
   const icon = isHint ? meta.icon : 'filter'
-
-  useEffect(() => {
-    if (!isRunning) return
-    setWorking(true)
-    const t = setTimeout(() => setWorking(false), 700)
-    return () => clearTimeout(t)
-  }, [isRunning, step.id])
 
   const title = isHint ? meta.label : 'Janitor · оптимизация контекста'
   const briefing = step.hintSource === 'briefing'
@@ -672,10 +624,12 @@ function CodeModeDetails({ details, mode }: {
 // Та же логика что stripAnsi в core/tools/_shared.ts.
 function stripAnsiRenderer(text: string): string {
   if (!text) return text
+  const escape = String.fromCharCode(27)
+  const bell = String.fromCharCode(7)
   return text
-    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
-    .replace(/\x1b[^[\]]/g, '')
+    .replace(new RegExp(escape + '\\[[0-9;?]*[a-zA-Z]', 'g'), '')
+    .replace(new RegExp(escape + '\\][^' + bell + escape + ']*(?:' + bell + '|' + escape + '\\\\)', 'g'), '')
+    .replace(new RegExp(escape + '[^[\\]]', 'g'), '')
     .replace(/[\b]/g, '')
 }
 
@@ -688,7 +642,8 @@ const LiveCommandOutput = memo(function LiveCommandOutput({ sessionId, command }
   sessionId?: string
   command: string
 }) {
-  const [output, setOutput] = useState('')
+  const [sample, setSample] = useState({ sessionId, text: '' })
+  const output = sample.sessionId === sessionId ? sample.text : ''
   const bufRef = useRef('')
   const rafRef = useRef<number | null>(null)
   const pendingRef = useRef(false)
@@ -697,7 +652,6 @@ const LiveCommandOutput = memo(function LiveCommandOutput({ sessionId, command }
   useEffect(() => {
     if (!sessionId) return
     bufRef.current = ''
-    setOutput('')
     const off = window.syntee.on('pty:data', (sid: unknown, data: unknown) => {
       if (sid !== sessionId) return
       const chunk = typeof data === 'string' ? data : ''
@@ -714,7 +668,7 @@ const LiveCommandOutput = memo(function LiveCommandOutput({ sessionId, command }
         pendingRef.current = true
         rafRef.current = requestAnimationFrame(() => {
           pendingRef.current = false
-          setOutput(bufRef.current)
+          setSample({ sessionId, text: bufRef.current })
         })
       }
     })
@@ -1268,10 +1222,10 @@ const LiveHeader = memo(function LiveHeader({
   currentArg: string
   startTime: number
 }) {
-  const [liveElapsed, setLiveElapsed] = useState(0)
+  const [now, setNow] = useState(() => Date.now())
+  const liveElapsed = Math.max(0, now - startTime)
   useEffect(() => {
-    setLiveElapsed(Date.now() - startTime)
-    const id = setInterval(() => setLiveElapsed(Date.now() - startTime), 1000)
+    const id = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(id)
   }, [startTime])
 
@@ -1516,7 +1470,7 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
   // Наборы плагинов совпадают с MessageBubble: маршрут по наличию математики
   // (KaTeX дорог — включаем только если реально есть формулы).
   const textHasMath = useMemo(
-    () => sections?.some(s => (s.textBefore ?? '').length > 0 && containsMathMarkers(s.textBefore as string)) ?? false,
+    () => sections?.some(s => !!s.text && containsMathMarkers(s.text)) ?? false,
     [sections],
   )
   const textRemarkPlugins = useMemo(() => (textHasMath ? [remarkGfm, remarkMath] : [remarkGfm]), [textHasMath])
@@ -1627,7 +1581,8 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
     : ''
 
   // Время старта для тикающего таймера (стабильное — timestamp первого шага).
-  const runStartTime = allSteps.length > 0 && allSteps[0]?.timestamp ? allSteps[0].timestamp : Date.now()
+  const [mountedAt] = useState(() => Date.now())
+  const runStartTime = allSteps[0]?.timestamp || mountedAt
 
   // «Живой» режим: идут тулы ИЛИ прогон ещё стримит ответ (агент пишет текст).
   // До конца прогона окно живёт по правилам живого режима — см. prevActiveRef.

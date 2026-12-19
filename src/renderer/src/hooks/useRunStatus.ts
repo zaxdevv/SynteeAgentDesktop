@@ -122,9 +122,10 @@ export function useRunStatus() {
     // RATE_LIMIT — ожидание перед retry
     const offRateLimit = window.syntee.on(IPC_EVENTS.RATE_LIMIT, (data: { waitSec: number; chatId?: string }) => {
       if (!data.chatId) return
-      const buf = getBuf(data.chatId)
+      const chatId = data.chatId
+      const buf = getBuf(chatId)
       buf.rateLimitSec = data.waitSec
-      liveSet(data.chatId, { rateLimitSec: data.waitSec })
+      liveSet(chatId, { rateLimitSec: data.waitSec })
       let remaining = data.waitSec
       if (buf.rateLimitCountdown) clearInterval(buf.rateLimitCountdown)
       buf.rateLimitCountdown = setInterval(() => {
@@ -132,10 +133,10 @@ export function useRunStatus() {
         if (remaining <= 0) {
           clearInterval(buf.rateLimitCountdown!)
           buf.rateLimitSec = 0
-          liveSet(data.chatId, { rateLimitSec: 0 })
+          liveSet(chatId, { rateLimitSec: 0 })
         } else {
           buf.rateLimitSec = remaining
-          liveSet(data.chatId, { rateLimitSec: remaining })
+          liveSet(chatId, { rateLimitSec: remaining })
         }
       }, 1000)
     })

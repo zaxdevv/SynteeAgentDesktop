@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useSettingsStore } from '../../../store/settings.store'
-import { DEFAULT_CONTEXT_SETTINGS, type ContextSettings } from '../../../../../core/context/contextManager'
+import { DEFAULT_CONTEXT_SETTINGS, type ContextSettings } from '../../../../../shared/contextSettings'
 import Toggle from '../../ui/Toggle/Toggle'
 import ResetButton from '../../ui/ResetButton/ResetButton'
 import { SectionTitle, Group, Field } from '../SettingsPrimitives'

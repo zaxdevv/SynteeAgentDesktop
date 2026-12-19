@@ -5,6 +5,8 @@ const MANIFEST = /^(?:readme(?:\.[^.]+)?|package\.json|pyproject\.toml|requireme
 const HINT = 'Use list_directory/find_files for the current tree or project_map for code relationships.'
 
 function isSafeName(name: string): boolean {
+  // Control bytes and path separators cannot be embedded in the prompt's file list.
+  // eslint-disable-next-line no-control-regex
   return Boolean(name) && name.length <= MAX_NAME_LENGTH && !/^[.]|[\x00-\x1f\x7f/\\]/.test(name)
 }
 

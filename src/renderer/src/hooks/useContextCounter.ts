@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { IPC_EVENTS } from '@shared/constants'
 import {
   contextPct, contextPercent, contextStatus, estimateDraftTokens,
@@ -65,111 +65,79 @@ type CostFields = Pick<ContextUsagePayload,
   | 'sessionReportedRequests' | 'lastRequestCostCents' | 'lastRequestCostReported'
   | 'sessionIncludesAuxiliary' | 'accountingStartedAt'>
 
+const COST_KEYS = [
+  'sessionCostCents', 'sessionRequests', 'sessionReportedRequests', 'sessionUnpricedRequests',
+  'lastRequestCostCents', 'lastRequestCostReported', 'sessionIncludesAuxiliary', 'accountingStartedAt',
+] as const
+
+interface CounterSnapshot {
+  chatId: string
+  requestKey: string
+  push: ContextUsagePayload | null
+  cost: Partial<CostFields>
+  pricing: ContextUsagePayload['pricing']
+}
+
+function mergeCosts(previous: Partial<CostFields>, update: Partial<ContextUsagePayload>): Partial<CostFields> {
+  const fields = Object.fromEntries(COST_KEYS.filter(key => update[key] !== undefined).map(key => [key, update[key]]))
+  return { ...previous, ...fields }
+}
+
 export function useContextCounter({
-  chatId,
-  currentInput,
-  modelId,
-  providerId,
-  enabled = true,
-  isRunning = false,
+  chatId, currentInput, modelId, providerId, enabled = true, isRunning = false,
 }: UseContextCounterOptions) {
-  const [info, setInfo] = useState<ContextInfo | null>(null)
-  const lastPushRef = useRef<ContextUsagePayload | null>(null)
-  const inputTokensRef = useRef(0)
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const pricingRef = useRef<ContextUsagePayload['pricing']>(null)
-  // Costs have a separate stream: auxiliary requests must never replace
-  // the main model's context usage, and later estimates must retain totals.
-  const lastCostRef = useRef<Partial<CostFields> | null>(null)
-  const isRunningRef = useRef(isRunning)
-  useEffect(() => {
-    isRunningRef.current = isRunning
-    const base = lastPushRef.current
-    if (base) setInfo(buildContextInfo(base, inputTokensRef.current, modelId, isRunning, pricingRef.current))
-  }, [isRunning, modelId])
+  const requestKey = JSON.stringify([chatId, modelId, providerId ?? ''])
+  const [snapshot, setSnapshot] = useState<CounterSnapshot | null>(null)
+  const [draft, setDraft] = useState<{ requestKey: string; tokens: number } | null>(null)
 
-  // Подписка на push-события context:usage из main (заменяет polling context:calculate)
+  // Store measured data separately from its live presentation. Changing chats,
+  // providers, running state or drafts never needs a synchronous reset effect.
   useEffect(() => {
-    if (!enabled) return
-    const handler = (data: ContextUsagePayload) => {
-      // Строгая привязка к чату. Раньше chatId в payload отсутствовал вовсе,
-      // из-за чего фильтр не срабатывал никогда: сайд-чаты, дочерние чаты и
-      // сабагенты писали свои цифры в кольцо открытого чата («странно между
-      // сообщениями»). Теперь все эмиттеры обязаны его передавать.
-      if (!data.chatId || data.chatId !== chatId) return
-      const merged: ContextUsagePayload = { ...data, ...lastCostRef.current }
-      lastPushRef.current = merged
-      if (data.pricing !== undefined) pricingRef.current = data.pricing
-      // Последнее измерение побеждает — и real, и estimate. Каждый раунд
-      // реально меняет prompt (tool-результаты, новый ответ), поэтому «real
-      // навсегда до компакции» показывал цифру прошлого запроса. Честность
-      // оценки обеспечивают калибровка (usageTracker) и единая формула.
-      setInfo(buildContextInfo(merged, inputTokensRef.current, modelId, isRunningRef.current, pricingRef.current))
-    }
-    const off = window.syntee.on(IPC_EVENTS.CONTEXT_USAGE, handler as (...args: unknown[]) => void)
-    return () => { off() }
-  }, [enabled, modelId, chatId])
+    if (!enabled || !chatId) return
+    const offUsage = window.syntee.on(IPC_EVENTS.CONTEXT_USAGE, (data: ContextUsagePayload) => {
+      if (data?.chatId !== chatId) return
+      // A late estimate for a previously selected route must not replace the
+      // new route's window/prices. While running, the active request is truth.
+      if (!isRunning && ((data.modelId && data.modelId !== modelId)
+        || (providerId && data.providerId && data.providerId !== providerId))) return
+      setSnapshot(previous => ({
+        chatId, requestKey, push: data,
+        cost: mergeCosts(previous?.chatId === chatId ? previous.cost : {}, data),
+        pricing: data.pricing !== undefined ? data.pricing
+          : previous?.requestKey === requestKey ? previous.pricing : null,
+      }))
+    })
+    const offCost = window.syntee.on('context:cost', (event: Partial<ContextUsagePayload>) => {
+      if (event?.chatId !== chatId) return
+      setSnapshot(previous => ({
+        chatId,
+        requestKey: previous?.chatId === chatId ? previous.requestKey : requestKey,
+        push: previous?.chatId === chatId ? previous.push : null,
+        pricing: previous?.chatId === chatId ? previous.pricing : null,
+        cost: mergeCosts(previous?.chatId === chatId ? previous.cost : {}, event),
+      }))
+    })
+    return () => { offUsage(); offCost() }
+  }, [enabled, chatId, requestKey, modelId, providerId, isRunning])
 
   useEffect(() => {
     if (!enabled || !chatId) return
-    const handler = (value: unknown) => {
-      const event = value as Partial<ContextUsagePayload>
-      if (event.chatId !== chatId) return
-      const cost: Partial<CostFields> = {
-        sessionCostCents: event.sessionCostCents,
-        sessionRequests: event.sessionRequests,
-        sessionReportedRequests: event.sessionReportedRequests,
-        sessionUnpricedRequests: event.sessionUnpricedRequests,
-        lastRequestCostCents: event.lastRequestCostCents,
-        lastRequestCostReported: event.lastRequestCostReported,
-        sessionIncludesAuxiliary: event.sessionIncludesAuxiliary,
-        accountingStartedAt: event.accountingStartedAt,
-      }
-      lastCostRef.current = cost
-      const base = lastPushRef.current
-      if (!base) return
-      lastPushRef.current = { ...base, ...cost }
-      setInfo(buildContextInfo(lastPushRef.current, inputTokensRef.current, modelId, isRunningRef.current, pricingRef.current))
-    }
-    const off = window.syntee.on('context:cost', handler)
-    return () => { off() }
-  }, [chatId, enabled, modelId])
-
-  // Сброс при смене чата + запросить свежий расчёт контекста из main.
-  // Без этого info висит пустым (или показывает данные предыдущего чата),
-  // пока пользователь не отправит первое сообщение — main эмитит CONTEXT_USAGE
-  // только в chat:send.
-  useEffect(() => {
-    if (!enabled || !chatId) return
-    setInfo(null)
-    lastPushRef.current = null
-    pricingRef.current = null
-    lastCostRef.current = null
-    inputTokensRef.current = 0
-  }, [chatId, enabled])
-
-  useEffect(() => {
-    if (!enabled || !chatId) return
-    window.syntee.context.calculate(chatId).catch(() => { /* тихо — не критично */ })
+    void window.syntee.context.calculate(chatId).catch(() => { /* An active request supplies another measurement. */ })
   }, [chatId, enabled, modelId, providerId])
 
-  // Live-обновление при печати — эвристика в renderer (без IPC и tiktoken).
+  // Draft estimation stays cheap and debounced. Tag the result with its route
+  // so a pending timeout cannot leak the previous chat's draft into this one.
   useEffect(() => {
-    if (!enabled) return
-    if (debounceRef.current) clearTimeout(debounceRef.current)
-    debounceRef.current = setTimeout(() => {
-      inputTokensRef.current = estimateDraftTokens(currentInput)
-      const base = lastPushRef.current
-      if (base) {
-        setInfo(buildContextInfo(base, inputTokensRef.current, modelId, isRunningRef.current, pricingRef.current))
-      }
-    }, 500)
-    return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current)
-    }
-  }, [chatId, currentInput, enabled, modelId])
+    if (!enabled || !chatId) return
+    const timeout = setTimeout(() => setDraft({ requestKey, tokens: estimateDraftTokens(currentInput) }), 500)
+    return () => clearTimeout(timeout)
+  }, [chatId, requestKey, currentInput, enabled])
 
-  return info
+  return useMemo(() => {
+    if (!enabled || snapshot?.requestKey !== requestKey || !snapshot.push) return null
+    return buildContextInfo({ ...snapshot.push, ...snapshot.cost },
+      draft?.requestKey === requestKey ? draft.tokens : 0, modelId, isRunning, snapshot.pricing)
+  }, [enabled, snapshot, requestKey, draft, modelId, isRunning])
 }
 
 function buildContextInfo(

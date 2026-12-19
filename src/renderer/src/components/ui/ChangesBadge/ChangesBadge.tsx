@@ -51,7 +51,7 @@ function CounterAnim({ from, to, prefix }: { from: number; to: number; prefix: s
   const rafRef = useRef<number | null>(null)
 
   useEffect(() => {
-    if (from === to) { setDisplay(to); return }
+    if (from === to) return
     const diff = Math.abs(to - from)
     const duration = Math.min(1500, Math.max(200, diff * 60))
     const start = performance.now()
@@ -69,35 +69,28 @@ function CounterAnim({ from, to, prefix }: { from: number; to: number; prefix: s
     return () => { if (rafRef.current) cancelAnimationFrame(rafRef.current) }
   }, [from, to])
 
-  return <>{prefix}{display}</>
+  return <>{prefix}{from === to ? to : display}</>
 }
 
 /** Slot-machine + counter: старая цифра уезжает вниз и исчезает,
  *  новая приезжает сверху — и внутри неё значение плавно растёт
  *  от старого к новому с ускорением. */
 function RollingNumber({ value, prefix, className }: { value: number; prefix: string; className: string }) {
-  const [round, setRound] = useState(0)
-  const fromRef = useRef(value)
-
-  useEffect(() => {
-    if (fromRef.current !== value) {
-      setRound(r => r + 1)
-    }
-  }, [value])
+  const [sample, setSample] = useState({ previous: value, current: value })
+  if (sample.current !== value) setSample({ previous: sample.current, current: value })
 
   return (
     <span className="changes-badge-roll">
       <AnimatePresence mode="popLayout" initial={false}>
         <motion.span
-          key={round}
+          key={value}
           className={className}
           initial={{ y: -18, opacity: 0 }}
           animate={{ y: 0, opacity: 1 }}
           exit={{ y: 18, opacity: 0 }}
           transition={{ type: 'spring', stiffness: 600, damping: 22 }}
-          onAnimationComplete={() => { fromRef.current = value }}
         >
-          <CounterAnim from={fromRef.current} to={value} prefix={prefix} />
+          <CounterAnim from={sample.previous} to={value} prefix={prefix} />
         </motion.span>
       </AnimatePresence>
     </span>

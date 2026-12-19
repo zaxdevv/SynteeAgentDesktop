@@ -402,7 +402,7 @@ const BLOCKED_CHECKS: Array<{ test: (cmd: string) => boolean; reason: string }> 
   },
   // PowerShell invoke-expression с URL
   {
-    test: cmd => /(?:invoke-expression|iex)\s*[\(&].*(?:http|www\.|net\.webclient)/.test(cmd),
+    test: cmd => /(?:invoke-expression|iex)\s*[(&].*(?:http|www\.|net\.webclient)/.test(cmd),
     reason: 'PowerShell IEX с загрузкой из интернета — потенциальный RCE',
   },
   // Запись в MBR/GPT

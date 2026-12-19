@@ -45,7 +45,6 @@ export async function processAttachmentsAndStream(store: Store,
     // (относительные import() ниже rollup компилирует в require — они безопасны)
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { readFile: fsReadFile, stat: fsStat, readdir: fsReaddir, mkdir: fsMkdir, writeFile: fsWriteFile } = require('fs/promises')
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { readFileSync, statSync, existsSync } = require('fs')
     const { isTextMime, isImageMime } = await import('../../shared/mentions')
 
@@ -223,14 +222,13 @@ export async function processAttachmentsAndStream(store: Store,
               !e.name.startsWith('.') && e.name !== 'node_modules' && e.name !== 'dist' && e.name !== 'out')
             total = visible.length
             const shown = visible.slice(0, 100)
-            const { statSync, join: pathJoin } = require('path') as typeof import('path') & { statSync: (p: string) => { size: number } }
-            const lines = shown.map((e: { name: string; isDirectory: () => boolean }) => {
+            const lines = await Promise.all(shown.map(async (e: { name: string; isDirectory: () => boolean }) => {
               if (e.isDirectory()) return `- ${e.name}/`
               try {
-                const sz = statSync(pathJoin(dirPath, e.name)).size
+                const sz = (await fsStat(path.join(dirPath, e.name))).size
                 return `- ${e.name} (${(sz / 1024).toFixed(1)} KB)`
               } catch { return `- ${e.name}` }
-            })
+            }))
             listing = lines.length > 0
               ? `\n${lines.join('\n')}${total > 100 ? `\n…и ещё ${total - 100} записей` : ''}`
               : '\n(пусто)'

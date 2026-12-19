@@ -25,7 +25,7 @@ import BrowserExtensionsPopover from './BrowserExtensions'
 import BrowserImportDialog from './BrowserImportDialog'
 import BrowserCreateProfileDialog from './BrowserCreateProfileDialog'
 import BrowserDeleteProfileDialog from './BrowserDeleteProfileDialog'
-import type { WebviewElement } from './webview.d'
+import type { WebviewTag as WebviewElement } from 'electron'
 import './BrowserPanel.css'
 
 /** Хост webview-элемента. Монтируется пока таб жив; при idle-discard

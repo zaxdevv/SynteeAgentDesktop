@@ -94,6 +94,11 @@ export default function ModelSelector({ modelId, providerId, onChange }: ModelSe
     }
   }
 
+  useEffect(() => {
+    const off = window.syntee.on('providers:catalogChanged', () => void loadData())
+    return () => { off() }
+  }, [])
+
   // Map по providerId для быстрого доступа к provider.type при рендере пунктов.
   const providerMap = useRef<Map<string, Provider>>(new Map())
   providerMap.current = new Map(providers.map(p => [p.id, p]))

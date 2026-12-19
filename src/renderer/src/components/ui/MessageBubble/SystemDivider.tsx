@@ -42,13 +42,12 @@ export function SystemDivider({ message, isRewind, isCompact, isCompacting, time
 
   // Проверяем — доступна ли отмена отката (есть redo-точка в БД).
   useEffect(() => {
-    if (!isRewind || !message.chatId) { setCanRedo(false); return }
+    if (!isRewind || !message.chatId) return
     let cancelled = false
     const key = `${message.chatId}:${message.id}`
     const check = async () => {
       const cached = redoStatusCache.get(key)
-      if (cached !== undefined) { if (!cancelled) setCanRedo(cached); return }
-      const result = await window.syntee.chat.canRedo(message.chatId, message.id) as boolean
+      const result = await (cached ?? window.syntee.chat.canRedo(message.chatId, message.id)) as boolean
       redoStatusCache.set(key, result)
       if (!cancelled) setCanRedo(result)
     }

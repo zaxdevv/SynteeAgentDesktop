@@ -57,14 +57,14 @@ export default function TrayMenuPage() {
     return () => { unsub?.() }
   }, [])
 
-  const runPluginAction = useCallback((item: PluginTrayItem) => {
-    window.syntee.trayMenu.pluginAction?.(item.pluginId, item.label, item.command)
-    close()
-  }, [])
-
   const close = useCallback(() => {
     window.syntee.trayMenu.hide()
   }, [])
+
+  const runPluginAction = useCallback((item: PluginTrayItem) => {
+    window.syntee.trayMenu.pluginAction?.(item.pluginId, item.label, item.command)
+    close()
+  }, [close])
 
   const runAction = useCallback((action: ActionId) => {
     window.syntee.trayMenu.action(action)

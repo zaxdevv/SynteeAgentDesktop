@@ -181,6 +181,8 @@ function bridgeHarness(overrides = {}) {
       withLogPrivacy: (incognito, run) => privacy.run(incognito, run),
     },
     './llmClient': overrides.llm ?? {},
+    '../../shared/decision': load('src/shared/decision.ts', {}),
+    './decisionClient': { decisionClient: overrides.decision ?? { configure() {}, filter: async (_task, hints) => hints } },
     './llmServer': { getServerState: () => overrides.ready === false ? 'idle' : 'ready' },
     '../../core/memory/MemoryStore': {
       saveMemoryItem: async () => { counts.saved++ },

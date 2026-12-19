@@ -27,6 +27,7 @@ import { buildSubagentBriefing } from '../../core/context/subagentBriefing'
 import { persistProviderRotation } from '../services/providerRotation'
 import { AIClient } from '../../core/ai/AIClient'
 import { initialMcpSchemas } from '../../core/agent/deferredMcpTools'
+import { readWorkerToolProgress } from './workerProgress'
 import { filterSchemasForPhase } from '../../core/agent/orchestration'
 import { getToolSettings, isToolDisabled } from '../../shared/toolSettings'
 import { getAccessToken } from '../services/tokenStore'
@@ -54,8 +55,9 @@ import {
   getModelContextWindow,
 } from '../../core/context/contextManager'
 import {
-  calibrationKey, computeRequestContextSnapshot, exportCalibration, recordEstimateCalibration, setCalibrationModel,
+  calibrationKey, computeRequestContextSnapshot, estimateStreamTokens, exportCalibration, recordEstimateCalibration, setCalibrationModel,
 } from '../../core/tokens/usageTracker'
+import { StreamSpeed } from '../../core/tokens/streamSpeed'
 import { withAIUsageContext, type AIRequestUsage } from '../../core/ai/requestUsage'
 import { acceptAIUsage, getChatCost } from '../services/usageLedger'
 import { getGatewayModelsCache } from '../../core/tokens/gatewayModelsCache'
@@ -421,7 +423,8 @@ async function runChatSendScoped(
         processedHistory = result.messages
         contextCompressed = true
         if (result.summaryContent && !params.incognito) {
-          storedSummary = result.summaryContent
+          const summaryContent = result.summaryContent
+          storedSummary = summaryContent
 
           // Фаза 3: compaction-триггер памяти — sync summary → memory_items
           // (episodic) + LLM-extract фактов из последнего turn'а.
@@ -436,7 +439,7 @@ async function runChatSendScoped(
               }
               await onCompactionTrigger(store, {
                 chatId: params.chatId,
-                summary: result.summaryContent,
+                summary: summaryContent,
                 projectId: compactionProjectId,
                 lastUserMessage: params.content,
                 lastAssistantMessage: undefined, // assistant ещё не готов на этом этапе
@@ -597,12 +600,15 @@ async function runChatSendScoped(
     // событиями (step/done/thinking_done), чтобы порядок текста и шагов
     // в рендерере сохранялся. ──
     const UI_FLUSH_MS = 50
+    const meter = new StreamSpeed(estimateStreamTokens)
     const flushUiTokens = () => {
       if (run.uiFlushTimer) { clearTimeout(run.uiFlushTimer); run.uiFlushTimer = null }
+      const speed = meter.update(run.uiThinkingBuf + run.uiTokenBuf, performance.now())
+      const hasText = !!run.uiTokenBuf
       if (run.uiTokenBuf) {
         const text = run.uiTokenBuf
         win?.webContents.send(IPC_EVENTS.CHAT_STREAM_TOKEN, {
-          chatId: run.chatId, msgId: run.msgId, token: text,
+          chatId: run.chatId, msgId: run.msgId, token: text, speed,
         })
         run.uiTokenBuf = ''
         // Plugins: message:delta (троттлинг 250мс внутри менеджера,
@@ -613,7 +619,7 @@ async function runChatSendScoped(
       }
       if (run.uiThinkingBuf) {
         win?.webContents.send(IPC_EVENTS.CHAT_STREAM_TOKEN, {
-          chatId: run.chatId, msgId: run.msgId, thinkingToken: run.uiThinkingBuf,
+          chatId: run.chatId, msgId: run.msgId, thinkingToken: run.uiThinkingBuf, speed: hasText ? undefined : speed,
         })
         run.uiThinkingBuf = ''
       }
@@ -1347,7 +1353,13 @@ async function runChatSendScoped(
           // Сливаем текст ДО шага — в renderer текст итерации должен
           // зафиксироваться раньше, чем придёт tool_call.
           flushUiTokens()
+          if (!msg.step || typeof msg.step !== 'object' || Array.isArray(msg.step)) break
           const rawStep = msg.step as Record<string, unknown>
+          if (typeof rawStep.type !== 'string') break
+          if (rawStep.type === 'tool_call' || rawStep.type === 'tool_call_pending') {
+            meter.reset()
+            run.lastOutputAt = 0
+          }
           if (summaryTaskId && rawStep.type === 'tool_result' && ['get_diagnostics', 'run_command'].includes(String(rawStep.toolName)) && msg.msgId === assistantMsgId && typeof rawStep.content === 'string') {
             const state = getTaskSummaryState(params.chatId); const task = state.tasks.find(t => t.id === summaryTaskId)
             if (task) {
@@ -1534,7 +1546,7 @@ async function runChatSendScoped(
           win?.webContents.send('agent:step', { ...(msg.step as object), msgId: msg.msgId, chatId: msg.chatId })
           refreshDelegationSummary?.(params.chatId, assistantMsgId)
           // Форвард в ActivityManager (overlay-информер активности)
-          getActivityManager()?.onStep({ ...(msg.step as object), msgId: msg.msgId, chatId: msg.chatId })
+          getActivityManager()?.onStep({ ...rawStep, type: rawStep.type, msgId: assistantMsgId, chatId: params.chatId })
           break
         }
 
@@ -1571,7 +1583,7 @@ async function runChatSendScoped(
               { id: 'deny', label: 'Отклонить' },
             ],
             reqId,
-            chatId: msg.chatId,
+            chatId: params.chatId,
           })
           break
         }
@@ -1609,7 +1621,7 @@ async function runChatSendScoped(
               priority: 'warning',
               actions: [{ id: 'open', label: 'Открыть' }],
               reqId,
-              chatId: msg.chatId,
+              chatId: params.chatId,
             })
           }
           break
@@ -1657,41 +1669,29 @@ async function runChatSendScoped(
           break
         }
 
-        case 'tool_progress':
+        case 'tool_progress': {
           // Progress для долгих тулов — live-индикация этапов.
           // Не персистим в БД (ephemeral), только в live state renderer'а.
           // Накапливаем в ActiveRun.bufferedLiveState чтобы при переключении
           // чата и возврате hydrateFromMain мог восстановить прогресс.
-          {
-            const tpRun = activeRuns.get(msg.chatId as string)
-            if (tpRun) {
-              tpRun.bufferedLiveState.toolProgress = {
-                ...tpRun.bufferedLiveState.toolProgress,
-                [msg.toolName as string]: {
-                  stage: msg.stage as string,
-                  detail: msg.detail as string | undefined,
-                  sessionId: msg.sessionId as string | undefined,
-                  filesProcessed: msg.filesProcessed as number | undefined,
-                  filesTotal: msg.filesTotal as number | undefined,
-                  filesFound: msg.filesFound as Array<{ path: string; score: number; why: string }> | undefined,
-                  ts: Date.now(),
-                },
-              }
-            }
+          if (activeRuns.get(params.chatId) !== run || (msg.chatId && msg.chatId !== params.chatId)
+            || (msg.msgId && msg.msgId !== assistantMsgId)) break
+          const progress = readWorkerToolProgress(msg)
+          if (!progress) break
+          const { toolName, ...state } = progress
+          run.bufferedLiveState.toolProgress = {
+            ...run.bufferedLiveState.toolProgress,
+            [toolName]: { ...state, ts: Date.now() },
           }
           win?.webContents.send('agent:tool_progress', {
-            msgId: msg.msgId, chatId: msg.chatId,
-            toolName: msg.toolName, stage: msg.stage, detail: msg.detail,
-            filesProcessed: msg.filesProcessed, filesTotal: msg.filesTotal,
-            filesFound: msg.filesFound,
+            ...progress, msgId: assistantMsgId, chatId: params.chatId,
           })
           // Форвард в ActivityManager (overlay-информер активности)
           getActivityManager()?.onToolProgress({
-            msgId: msg.msgId, chatId: msg.chatId,
-            toolName: msg.toolName, stage: msg.stage, detail: msg.detail,
-            filesProcessed: msg.filesProcessed, filesTotal: msg.filesTotal,
+            ...progress, msgId: assistantMsgId, chatId: params.chatId,
           })
           break
+        }
 
         case 'code_trace':
           // Живой трейс вложенных тулов execute_code (status:'running' →

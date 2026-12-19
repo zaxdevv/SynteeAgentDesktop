@@ -129,7 +129,8 @@ export default function ModelPicker({ value, providerId, onChange, filterCaps, f
   useEffect(() => {
     if (sharedModels || sharedProviders) return
     const unsubscribe = window.syntee.on('providers:lmStudioChanged', () => loadData())
-    return () => { unsubscribe() }
+    const off = window.syntee.on('providers:catalogChanged', () => loadData())
+    return () => { unsubscribe(); off() }
   }, [sharedModels, sharedProviders])
 
   useEffect(() => {

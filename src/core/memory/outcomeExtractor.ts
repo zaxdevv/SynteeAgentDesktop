@@ -109,7 +109,7 @@ export async function extractOutcomesFromLogs(
 
   // Парсим JSON
   const parsed = extractJsonFromLlmResponse(raw)
-  if (!parsed || !Array.isArray(parsed.outcomes)) {
+  if (!parsed || !('outcomes' in parsed) || !Array.isArray(parsed.outcomes)) {
     return { outcomes: [], error: 'invalid JSON response' }
   }
 

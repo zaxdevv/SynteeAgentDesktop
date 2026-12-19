@@ -28,8 +28,8 @@ import SkillsInstalledList from './SkillsInstalledList'
 import ScopeSelector, { scopeLabel } from './ScopeSelector'
 export { scopeLabel } from './ScopeSelector'
 import { useExtensionsStore } from '../../../store/extensions.store'
-import { CURATED_MCP_SERVERS, getCuratedCommand, type CuratedMcpServer, type CuratedMcpCategory } from '../../../../../core/marketplace/curatedMcp'
-import { CURATED_SKILL_REPOS, type CuratedSkillRepo } from '../../../../../core/marketplace/curatedSkills'
+import { CURATED_MCP_SERVERS, getCuratedCommand, type CuratedMcpServer, type CuratedMcpCategory } from '../../../../../shared/data/curatedMcp'
+import { CURATED_SKILL_REPOS, type CuratedSkillRepo } from '../../../../../shared/data/curatedSkills'
 import type {
   ExtensionScope, McpServerRuntime, McpLogEntry,
   MarketplaceMcpServer, MarketplaceSkill, McpPackageOption, McpRemoteOption,
@@ -42,18 +42,18 @@ type Tab = 'mcp' | 'skills' | 'plugins'
 
 /** Хук: живой таймер пока loading=true. Возвращает elapsedMs (обновляется каждую секунду). */
 function useSearchTimer(loading: boolean): number {
-  const [elapsed, setElapsed] = useState(0)
+  const [clock, setClock] = useState({ loading, elapsed: 0 })
+  if (clock.loading !== loading) setClock({ loading, elapsed: 0 })
   const startRef = useRef<number>(0)
   useEffect(() => {
-    if (!loading) { setElapsed(0); return }
+    if (!loading) return
     startRef.current = Date.now()
-    setElapsed(0)
     const id = setInterval(() => {
-      setElapsed(Math.floor((Date.now() - startRef.current) / 1000))
+      setClock({ loading: true, elapsed: Math.floor((Date.now() - startRef.current) / 1000) })
     }, 1000)
     return () => clearInterval(id)
   }, [loading])
-  return elapsed
+  return loading ? clock.elapsed : 0
 }
 
 /** Компонент: спиннер + текст + таймер + кнопка отмены. */
@@ -625,19 +625,19 @@ function McpServerCard({ server, projects, projectId }: { server: McpServerRunti
   const [envText, setEnvText] = useState('')
   const [savingEnv, setSavingEnv] = useState(false)
   const reloadMcp = useExtensionsStore(s => s.loadMcpServers)
-  const [, forceTick] = useState(0)
+  const [now, setNow] = useState(() => Date.now())
 
   // Живой таймер при подключении — обновляется каждую секунду, показывая
   // сколько секунд уже идёт попытка подключения. Помогает понять что процесс
   // не завис (npx скачивает пакет), а реально работает.
   useEffect(() => {
     if (server.status !== 'connecting' || !server.connectStartedAt) return
-    const timer = setInterval(() => forceTick(n => n + 1), 1000)
+    const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
   }, [server.status, server.connectStartedAt])
 
   const connectElapsed = server.connectStartedAt
-    ? Math.floor((Date.now() - server.connectStartedAt) / 1000)
+    ? Math.max(0, Math.floor((now - server.connectStartedAt) / 1000))
     : 0
 
   const toggleEnabled = async () => {
@@ -1097,25 +1097,7 @@ function parseKeyValue(text: string): Record<string, string> {
 
 // ── MCP каталог (маркетплейс) ────────────────────────────────────────────────
 
-/** Конвертирует кураторный MCP-сервер в формат для прямой установки. */
-function curatedToInstallParams(server: CuratedMcpServer): {
-  name: string
-  transport: 'stdio'
-  command: string
-  args: string[]
-  envVars: { name: string; description: string; isRequired: boolean; isSecret: boolean }[]
-} {
-  const isWin = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)
-  const cmd = getCuratedCommand(server, isWin)
-  if (!cmd) throw new Error('Сервер не поддерживает stdio на этой платформе')
-  return {
-    name: server.name,
-    transport: 'stdio' as const,
-    command: cmd.command,
-    args: cmd.args,
-    envVars: server.envVars,
-  }
-}
+
 
 function CuratedMcpGrid({ onInstall }: { onInstall: (server: CuratedMcpServer) => void }): JSX.Element {
   const installedServers = useExtensionsStore(s => s.mcpServers)
@@ -1405,14 +1387,7 @@ function McpCatalog({
     search(query)
   }
 
-  // Сбрасываем remote-результаты при изменении запроса
-  useEffect(() => {
-    if (remoteTriggered) {
-      setRemoteTriggered(false)
-      cancelSearch()
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query])
+
 
   return (
     <div className="ext-catalog">
@@ -1424,7 +1399,7 @@ function McpCatalog({
         <input
           className="ext-catalog-search"
           value={query}
-          onChange={e => setQuery(e.target.value)}
+onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSearch() }}
           placeholder="Поиск MCP-серверов…"
           autoFocus
         />
@@ -1805,14 +1780,7 @@ function SkillsCatalog({
     search(query)
   }
 
-  // Сбрасываем remote-результаты при изменении запроса
-  useEffect(() => {
-    if (remoteTriggered) {
-      setRemoteTriggered(false)
-      cancelSearch()
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query])
+
 
   return (
     <div className="ext-catalog">
@@ -1824,7 +1792,7 @@ function SkillsCatalog({
         <input
           className="ext-catalog-search"
           value={query}
-          onChange={e => setQuery(e.target.value)}
+onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSearch() }}
           placeholder="Поиск скиллов…"
           autoFocus
         />

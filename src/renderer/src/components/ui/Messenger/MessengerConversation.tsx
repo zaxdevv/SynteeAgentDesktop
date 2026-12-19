@@ -527,17 +527,17 @@ const GlobalMessageBubble = memo(function GlobalMessageBubble({
 
 function GlobalAttachmentView({ msg }: { msg: GlobalMessageResponse }) {
   const [url, setUrl] = useState<string | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [loadedFor, setLoadedFor] = useState<string | null>(null)
+  const loading = loadedFor !== msg.id
   useEffect(() => {
     let revoked = false
     let blobUrl: string | null = null
-    setLoading(true)
     window.syntee.messenger.global.fetchAttachment(msg.id).then((buf: ArrayBuffer) => {
       if (revoked) return
       const blob = new Blob([buf], { type: msg.attachment_mime || 'application/octet-stream' })
       blobUrl = URL.createObjectURL(blob)
       setUrl(blobUrl)
-    }).catch(() => { /* ignore */ }).finally(() => setLoading(false))
+    }).catch(() => { /* ignore */ }).finally(() => { if (!revoked) setLoadedFor(msg.id) })
     return () => { revoked = true; if (blobUrl) URL.revokeObjectURL(blobUrl) }
   }, [msg.id, msg.attachment_mime])
 
@@ -715,17 +715,17 @@ const MessageBubble = memo(function MessageBubble({
 
 function AttachmentView({ msg }: { msg: MessageResponse }) {
   const [url, setUrl] = useState<string | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [loadedFor, setLoadedFor] = useState<string | null>(null)
+  const loading = loadedFor !== msg.id
   useEffect(() => {
     let revoked = false
     let blobUrl: string | null = null
-    setLoading(true)
     window.syntee.messenger.attachments.fetch(msg.conversation_id, msg.id).then((buf: ArrayBuffer) => {
       if (revoked) return
       const blob = new Blob([buf], { type: msg.attachment_mime || 'application/octet-stream' })
       blobUrl = URL.createObjectURL(blob)
       setUrl(blobUrl)
-    }).catch(() => { /* ignore */ }).finally(() => setLoading(false))
+    }).catch(() => { /* ignore */ }).finally(() => { if (!revoked) setLoadedFor(msg.id) })
     return () => { revoked = true; if (blobUrl) URL.revokeObjectURL(blobUrl) }
   }, [msg.id, msg.conversation_id, msg.attachment_mime])
 

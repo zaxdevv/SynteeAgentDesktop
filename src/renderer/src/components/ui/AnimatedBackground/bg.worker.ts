@@ -855,8 +855,8 @@ let netLineProg: WebGLProgram | null = null
 let netPointBuf: WebGLBuffer | null = null
 let netLineBuf: WebGLBuffer | null = null
 // Float32Array buffers for upload (pre-allocated)
-let netPointData: Float32Array = new Float32Array(100 * 3)  // x, y, size per point
-let netLineData: Float32Array = new Float32Array(25 * 25 * 4)  // x,y pairs max
+const netPointData: Float32Array = new Float32Array(100 * 3)  // x, y, size per point
+const netLineData: Float32Array = new Float32Array(25 * 25 * 4)  // x,y pairs max
 let netPointCount = 0
 let netLineVerts = 0
 
@@ -1089,10 +1089,12 @@ const current: {
 
 function compile(src: string, type: number): WebGLShader | null {
   const sh = gl!.createShader(type as 35633 | 35634)
+  if (!sh) return null
   gl!.shaderSource(sh, src)
   gl!.compileShader(sh)
   if (!gl!.getShaderParameter(sh, gl!.COMPILE_STATUS)) {
     console.error('Shader compile:', gl!.getShaderInfoLog(sh), src)
+    gl!.deleteShader(sh)
     return null
   }
   return sh

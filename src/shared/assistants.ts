@@ -64,6 +64,7 @@ export interface AssistantRuntimeStatus {
 export type HintSource = 'memory' | 'skill' | 'capability' | 'briefing' | 'navigator' | 'archivist' | 'economist' | 'constitution'
 
 export interface AssistantsSettings {
+  decision?: DecisionSettings
   enabled: boolean
   watcherEnabled: boolean
   janitorEnabled: boolean
@@ -96,6 +97,7 @@ export interface AssistantsSettings {
 }
 
 export const DEFAULT_ASSISTANTS_SETTINGS: AssistantsSettings = {
+  decision: { ...DEFAULT_DECISION_SETTINGS },
   enabled: true,
   watcherEnabled: true,
   janitorEnabled: true,
@@ -173,3 +175,5 @@ export interface AssistantsWeights {
 
 export const ASSISTANTS_LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 export const ASSISTANTS_LOG_MAX_ENTRIES = 2000
+import { DEFAULT_DECISION_SETTINGS, type DecisionSettings } from './decision'
+

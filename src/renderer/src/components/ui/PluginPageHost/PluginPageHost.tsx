@@ -8,7 +8,7 @@
  */
 import { useEffect } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import AppIcon from '../AppIcon/AppIcon'
+import AppIcon, { resolveIconName } from '../AppIcon/AppIcon'
 import PluginIframe from '../PluginSlot/PluginIframe'
 import { usePluginPanelStore } from '../../../store/pluginPanel.store'
 import { useExtensionsStore } from '../../../store/extensions.store'
@@ -46,7 +46,7 @@ export default function PluginPageHost(): JSX.Element | null {
       >
         <div className="plugin-page-header">
           <div className="plugin-page-title">
-            <AppIcon name={contrib.icon || 'puzzle'} size="sm" tone="accent" />
+            <AppIcon name={resolveIconName(contrib.icon)} size="sm" tone="accent" />
             <span>{title}</span>
           </div>
           <button className="plugin-page-close" onClick={closePage} title="Закрыть страницу" aria-label="Закрыть">

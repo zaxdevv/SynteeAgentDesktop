@@ -1,7 +1,6 @@
 import { useEffect } from 'react'
 import { v4 as uuid } from 'uuid'
 import type { ToolStep, SteerAttachmentMeta } from '../../../shared/types'
-import { useChatStore } from '../store/chat.store'
 import { buffers, getBuf, liveSet, drainBufs, isAuxWindow } from './chatRunRuntime'
 
 // ── Time-based throttle для agent:tool_progress → liveSet ──────────────
@@ -127,6 +126,7 @@ export function useToolProgress() {
       content: string; success?: boolean; imageUrl?: string; imagePaths?: string[]
       msgId?: string; callId?: string; pendingCallId?: string; chatId?: string
       diff?: string
+      serverName?: string
       // execute_code: trace должен попасть в live ToolStep так же, как в сохранённый.
       codeMode?: { code: string; trace?: Array<{ name: string; args: unknown; result: string; status: 'success' | 'failure'; diff?: string }> }
       // Native analyze_image lifecycle: 'tool_result' несёт pending, отдельный
@@ -137,7 +137,7 @@ export function useToolProgress() {
       steerApplied?: boolean
       attachments?: SteerAttachmentMeta[]
       // Мини-агенты: подсказки и оптимизация контекста (live-карточки).
-      hintSource?: string
+      hintSource?: ToolStep['hintSource']
       hintId?: string
       janitorKind?: string
       janitorTokensSaved?: number
@@ -208,6 +208,7 @@ export function useToolProgress() {
           thinking: '',
           thinkingMs: undefined,
           isThinkingLive: false,
+          outputSpeed: undefined,
         })
       } else if (step.type === 'tool_call') {
         // Синхронный drain pending-токенов перед захватом в итерацию.
@@ -294,6 +295,7 @@ export function useToolProgress() {
           thinking: '',
           thinkingMs: undefined,
           isThinkingLive: false,
+          outputSpeed: undefined,
         })
       } else if (step.type === 'tool_result') {
         const newStep: ToolStep = {
@@ -516,7 +518,7 @@ export function useToolProgress() {
       const buf = getBuf(chatId)
       if (!buf.streamMsgId) return
       if (data.msgId && data.msgId !== buf.streamMsgId) return
-      const upsert = (trace: NonNullable<ToolStep['codeMode']>['trace']): NonNullable<ToolStep['codeMode']>['trace'] => {
+      const upsert = (trace: NonNullable<NonNullable<ToolStep['codeMode']>['trace']>): NonNullable<NonNullable<ToolStep['codeMode']>['trace']> => {
         const idx = entry.id ? trace.findIndex(e => e.id === entry.id) : -1
         if (idx === -1) return [...trace, entry]
         const next = trace.slice()

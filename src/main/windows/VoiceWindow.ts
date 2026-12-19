@@ -58,7 +58,8 @@ export class VoiceWindow {
   }
 
   toggle(): void {
-    this.isVisible ? this.hide() : this.show()
+    if (this.isVisible) this.hide()
+    else this.show()
   }
 
   getWindow(): BrowserWindow | null {

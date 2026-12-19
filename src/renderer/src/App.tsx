@@ -581,10 +581,10 @@ export default function App() {
   const [dataReady, setDataReady] = useState(false)
   // modelsReady — модели gateway загружены (для залогиненных) ИЛИ не нужны
   // (гостевой режим). Boot ждёт это, чтобы ModelSelector сразу показал список.
-  const [modelsReady, setModelsReady] = useState(false)
+  const [modelsLoadedFor, setModelsLoadedFor] = useState<string | null>(null)
   // fontsReady — document.fonts.ready отрезолвился. Убирает мелькание шрифтов
   // (FOUT/FOIT) сразу после исчезновения BootScreen.
-  const [fontsReady, setFontsReady] = useState(false)
+  const [fontsReady, setFontsReady] = useState(() => !('fonts' in document))
   // uiPainted — основной UI (login/app-слой) успел сделать первый layout
   // (двойной rAF). BootScreen не запускает exit пока это false, иначе crossfade
   // покажет пустой/недоотрисованный контейнер вместо готового UI.
@@ -616,7 +616,7 @@ export default function App() {
   const theme = useUIStore(s => s.theme)
 
   const authUser = useAuthStore(s => s.user)
-  const authAvailability = useAuthStore(s => s.availability)
+  const modelsReady = !authUser || modelsLoadedFor === authUser.id
   const authLoad = useAuthStore(s => s.load)
 
   // Глобальная IPC-подписка на события чатов (токены, шаги, статусы).
@@ -823,7 +823,7 @@ export default function App() {
   // Ждём готовности веб-шрифтов, чтобы после исчезновения BootScreen не было
   // мелькания (FOUT/FOIT) при подмене fallback-шрифтов на целевые.
   useEffect(() => {
-    if (!('fonts' in document)) { setFontsReady(true); return }
+    if (!('fonts' in document)) return
     let cancelled = false
     document.fonts.ready.then(() => { if (!cancelled) setFontsReady(true) })
     return () => { cancelled = true }
@@ -1123,6 +1123,7 @@ export default function App() {
       }, 300)
       return () => clearTimeout(t)
     }
+    return undefined
   }, [currentChatIdForMain])
 
   // ── Синхронизация workdir для файловых табов (Monaco editor) ──
@@ -1503,25 +1504,18 @@ export default function App() {
   // уйдёт раньше, чем ChatPage отрисует данные вошедшего пользователя.
   // bgReady/imageReady тоже сбрасываем: app-слой монтируется заново, worker
   // фона и фото-слой стартуют с нуля — сплэш должен дождаться их снова.
-  useEffect(() => {
-    if (authAvailability === 'unauthenticated' && authBoot === 'app') {
+  useEffect(() => useAuthStore.subscribe((state, previous) => {
+    if (state.user === previous.user && state.availability === previous.availability) return
+    if (state.availability === 'unauthenticated' && authBoot === 'app') {
       setAuthBoot('login')
-      return
-    }
-    if (authUser && authBoot !== 'app') {
-      window.syntee.settings.set('loginSkipped', false)
+    } else if (state.user && authBoot !== 'app') {
+      void window.syntee.settings.set('loginSkipped', false)
       useChatStore.getState().setBootRendered(false)
-      // Сброс флагов готовности фона: app-слой монтируется заново, worker фона
-      // и фото-слой стартуют с нуля — сплэш должен дождаться их снова.
-      // Синхронный setState здесь осознан: это смена «сессии» app-слоя,
-      // каскадный рендер ожидаем и происходит один раз на вход.
-      /* eslint-disable react-hooks/set-state-in-effect */
       setBgReady(false)
       setImageReady(false)
-      /* eslint-enable react-hooks/set-state-in-effect */
       setAuthBoot('app')
     }
-  }, [authUser, authAvailability, authBoot])
+  }), [authBoot])
 
   // ── Syntee-Gateway: загрузка моделей + polling статусов ─────────────────
   // При появлении юзера тянем модели и запускаем polling раз в 60с.
@@ -1533,18 +1527,14 @@ export default function App() {
   const gatewayLastFetch = useGatewayModelsStore(s => s.lastFetchAt)
   useEffect(() => {
     if (authBoot !== 'app') return
-    if (!authUser) {
-      // Гостевой режим — модели gateway недоступны, не ждём.
-      setModelsReady(true)
-      return
-    }
+    if (!authUser) return
     let cancelled = false
     void gatewayLoadStatus()
     Promise.race([
       gatewayLoad(),
       new Promise(resolve => setTimeout(resolve, 8000)),
     ]).finally(() => {
-      if (!cancelled) setModelsReady(true)
+      if (!cancelled) setModelsLoadedFor(authUser.id)
     })
     const stop = startGatewayStatusPolling()
     return () => { cancelled = true; stop() }
@@ -1574,6 +1564,7 @@ export default function App() {
       }, 300_000)
       return () => clearInterval(timer)
     }
+    return undefined
   }, [authUser, billingLoad])
 
   // ── Мессенджер: WS-подключение при входе, отключение при выходе ──────────

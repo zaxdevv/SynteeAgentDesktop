@@ -7,8 +7,12 @@ import {
 import { localModels } from '../localModels/LocalModelManager'
 import { assessAssistantHardware } from '../assistants/hardware'
 import type { AssistantRuntimeStatus, AssistantsSettings } from '../../shared/assistants'
+import { decisionClient } from '../assistants/decisionClient'
 
 export function registerAssistantsIPC(): void {
+  ipcMain.handle('assistants:getDecisionStatus', () => decisionClient.getStatus())
+  ipcMain.handle('assistants:testDecision', (_, settings?: unknown) =>
+    decisionClient.test(settings ?? getAssistantsSettings().decision))
   ipcMain.handle('assistants:getSettings', () => getAssistantsSettings())
 
   ipcMain.handle('assistants:updateSettings', (_, patch: Partial<AssistantsSettings>) => {

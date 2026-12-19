@@ -1,5 +1,4 @@
 import { useEffect } from 'react'
-import { useChatStore } from '../store/chat.store'
 import { getBuf, liveSet, isAuxWindow } from './chatRunRuntime'
 
 /**

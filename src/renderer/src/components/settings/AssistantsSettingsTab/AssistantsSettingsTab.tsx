@@ -135,7 +135,7 @@ export default function AssistantsSettingsTab() {
       setS(settings)
       setLoaded(true)
     }).catch(() => addToast('Не удалось загрузить настройки мини-агентов', 'error'))
-    void checkHardware()
+    window.syntee.assistants.getHardware().then(setHardware).catch(() => setHardware(null)).finally(() => setChecking(false))
     refreshRuntime()
     const unsubscribe = window.syntee.assistants.onSetupProgress(progress => {
       if (progress.phase === 'ready' || progress.phase === 'error') {

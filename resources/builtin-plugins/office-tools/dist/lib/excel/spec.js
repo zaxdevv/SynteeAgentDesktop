@@ -3,7 +3,7 @@ const ExcelJS = require('exceljs')
 const { mapCellStyle } = require('./styles')
 const { parseRef, specValueToCell } = require('./cells')
 
-const SHEET_NAME_RE = /[\[\]:*?/\\]/
+const SHEET_NAME_RE = /[[\]:*?/\\]/
 
 /** Применить стиль ячейки из спеки (numFmt + style) */
 function applyCellSpec(cell, cellSpec) {

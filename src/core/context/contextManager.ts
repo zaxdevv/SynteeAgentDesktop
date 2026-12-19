@@ -45,6 +45,12 @@ export function getModelContextWindow(
   const custom = customModels?.find(m => m.id === modelId && m.providerId === providerId)
   if (custom?.contextWindow && Number.isFinite(custom.contextWindow) && custom.contextWindow > 0) return custom.contextWindow
 
+  // A proxy or a loaded local model may expose a smaller window than the
+  // original vendor's model. Respect the exact connection's discovered limit.
+  const cachedModels = storeData.cachedModels as ModelMeta[] | undefined
+  const cached = cachedModels?.find(m => m.id === modelId && m.providerId === providerId)
+  if (cached?.contextWindow && Number.isFinite(cached.contextWindow) && cached.contextWindow > 0) return cached.contextWindow
+
   // 2. Модели Syntee-Gateway + каталог models.dev — берём МАКСИМУМ.
   // Gateway отдаёт max_tokens (часто это output-лимит, а не контекстное окно),
   // каталог models.dev знает честный contextWindow, но не знает провайдера
@@ -77,45 +83,8 @@ export function getModelContextWindow(
 
 // ─── НАСТРОЙКИ КОНТЕКСТА ──────────────────────────────────────────────────────
 
-export interface ContextSettings {
-  // Tool truncation
-  toolTruncEnabled: boolean
-  toolMaxChars: number
-
-  // Rolling window + summary
-  rollingEnabled: boolean
-  rollingTriggerPct: number
-  rollingKeepFirst: number
-  rollingKeepLast: number
-  contextLimitTokens: number
-
-  // Token counter
-  tokenCounterEnabled: boolean
-  /** Load large MCP tool catalogues on demand. */
-  deferredMcpTools: boolean
-
-  // Diff journal
-  diffJournalEnabled: boolean
-  diffJournalLines: number
-
-  // File Map
-  fileMapEnabled: boolean
-}
-
-export const DEFAULT_CONTEXT_SETTINGS: ContextSettings = {
-  toolTruncEnabled: true,
-  toolMaxChars: 6000,          // было 8000 — достаточно, outline компенсирует
-  rollingEnabled: true,
-  rollingTriggerPct: 85,       // авто-компакция на 85% контекста
-  rollingKeepFirst: 2,
-  rollingKeepLast: 20,         // было 12 — больше свежей истории
-  contextLimitTokens: 200_000,
-  tokenCounterEnabled: true,
-  deferredMcpTools: true,
-  diffJournalEnabled: true,
-  diffJournalLines: 15,        // было 5 — больше деталей о правках в рабочей памяти
-  fileMapEnabled: true,
-}
+import { DEFAULT_CONTEXT_SETTINGS, type ContextSettings } from '../../shared/contextSettings'
+export { DEFAULT_CONTEXT_SETTINGS, type ContextSettings } from '../../shared/contextSettings'
 
 export function getContextSettings(input: Record<string, unknown> | Partial<ContextSettings>): ContextSettings {
   const rec = input as Record<string, unknown>

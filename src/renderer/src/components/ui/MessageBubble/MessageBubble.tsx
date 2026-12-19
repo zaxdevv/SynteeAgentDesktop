@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { useState, useMemo, memo, useCallback, useEffect, useRef } from 'react'
 import { copyToClipboard } from '@renderer/utils/clipboard'
-import { motion, AnimatePresence } from 'framer-motion'
+import { motion, AnimatePresence, type MotionProps, type Transition } from 'framer-motion'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
@@ -43,6 +43,7 @@ import {
 import '../InlineAttachmentRenderer/InlineAttachmentRenderer.css'
 import 'katex/dist/katex.min.css'
 import './MessageBubble.css'
+import LiveStreamSpeed from './LiveStreamSpeed'
 import { SystemDivider } from './SystemDivider'
 import {
   EditorTextarea,
@@ -57,7 +58,7 @@ import {
 
 // Варианты анимации сообщений
 export const MSG_ANIM_VARIANTS: Record<string, {
-  initial: object; animate: object; transition: object; label: string; desc: string
+  initial: MotionProps['initial']; animate: MotionProps['animate']; transition: Transition; label: string; desc: string
 }> = {
   slide: {
     label: 'Слайд', desc: 'Снизу вверх',
@@ -185,6 +186,7 @@ function AgentCardLive({ agentId, task }: {
   task: string
 }) {
   const [agent, setAgent] = useState<AgentCardData | null>(() => agentCardCache.get(agentId) ?? null)
+  const [discoveredAt] = useState(() => Date.now())
 
   useEffect(() => {
     // IPC при cache-miss ИЛИ если кэш stale (статус non-terminal — агент
@@ -241,7 +243,7 @@ function AgentCardLive({ agentId, task }: {
         currentStep: status === 'running' && currentTool ? currentTool : undefined,
         summary: agent?.summary,
         error: agent?.error,
-        createdAt: agent?.createdAt ?? Date.now(),
+        createdAt: agent?.createdAt ?? discoveredAt,
         finishedAt: agent?.finishedAt,
         role: agent?.role,
         steps: agent?.steps as Array<{ type: string; toolName?: string; toolArgs?: Record<string, unknown>; content: string; success?: boolean; timestamp: number }> | undefined,
@@ -515,8 +517,8 @@ function splitInlineCommand(
 
 // Мемоизированный тяжёлый контент сообщения
 const MessageContent = memo(function MessageContent({
-  content, isUser, searchQuery, toolOutputMode, toolSteps,
-  onPin, onCopy, onReadAloud, onReply, onRewind, message, isPinned, createdAt,
+  content, isUser, toolOutputMode, toolSteps,
+  onPin, onCopy, onReadAloud, onReply, onRewind, message, isPinned,
   liveThinking, isStreaming, isWaiting, liveIters, liveTodo, liveTextAfter, rateLimitSec,
   userMarkdown = true, timeEl, agentStatus, toolProgress, retry, lastError,
   spawnedAgents,
@@ -710,7 +712,7 @@ const MessageContent = memo(function MessageContent({
   // сворачивается вместе с ходом работы.
   // ВАЖНО: решение принимается по шагу ИМЕННО этой итерации — иначе карточка
   // дублировалась бы под каждым шагом секции (у секции общий список steps).
-  const renderIterExtra = useCallback((iter: { call: MsgIter['steps'][number]; result?: MsgIter['steps'][number] }, isLastSection: boolean) => {
+  const renderIterExtra = useCallback((iter: { call: MsgIter['steps'][number]; result?: MsgIter['steps'][number] }) => {
     const toolName = iter.call.toolName
 
     // Карточка саб-агента — под своим spawn_agent.
@@ -1257,6 +1259,7 @@ const MessageContent = memo(function MessageContent({
 
         {/* Footer: кнопки действий + время + панель статистики */}
         <div className="message-footer">
+          {!isUser && isStreaming && !retry && !rateLimitSec && <LiveStreamSpeed chatId={message.chatId} />}
           <div className="message-actions">
             {editorActive ? (
               <>
@@ -1303,7 +1306,7 @@ const MessageContent = memo(function MessageContent({
                       .catch(() => useToast.getState().add('Не удалось добавить сообщение в сводку', 'error'))
                   }} />
                 )}
-                {onReply && <IconButton icon="reply" label="Ответить" className="msg-action-btn" onClick={onReply} />}
+                {onReply && <IconButton icon="reply" label="Ответить" className="msg-action-btn" onClick={() => onReply(message)} />}
                 {isUser && onRewind && <IconButton icon="rewind" label="Откатить к этому сообщению" className="msg-action-btn" onClick={onRewind} />}
                 {!isUser && <IconButton icon="volume" label="Озвучить" className="msg-action-btn" onClick={onReadAloud} />}
                 {/* Редактор чата: карандаш открывает режим inline-правки */}

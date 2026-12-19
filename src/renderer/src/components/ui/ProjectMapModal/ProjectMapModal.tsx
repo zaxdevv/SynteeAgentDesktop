@@ -44,7 +44,7 @@ export default function ProjectMapModal({ open, ...props }: Props) {
 
 function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Props, 'open'>) {
   const [status, setStatus] = useState<CodeMapStatus | null>(null)
-  const [result, setResult] = useState<{ path: string | null; graph: CodeMapGraph } | null>(null)
+  const [result, setResult] = useState<{ path: string | null; graph: CodeMapGraph; error?: string } | null>(null)
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
   const level = selectedFile === null ? 'files' : 'file'
   const graph = result?.path === selectedFile ? result.graph : EMPTY_GRAPH
@@ -53,7 +53,8 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
   const neighbors = nodeDetails && nodeDetails.id === selectedId ? nodeDetails.data : null
   const [search, setSearch] = useState('')
   const [kindFilter, setKindFilter] = useState<Set<CodeNodeKind>>(new Set())
-  const [loading, setLoading] = useState(true)
+  const loading = result?.path !== selectedFile
+  const loadError = result?.path === selectedFile ? result.error : null
   const [rebuilding, setRebuilding] = useState(false)
   const [progress, setProgress] = useState<number | null>(null)
   const [rebuildError, setRebuildError] = useState<string | null>(null)
@@ -84,11 +85,16 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
         if (disposed) return
         setResult({ path: selectedFile, graph })
         setStatus(status)
-      } catch { /* Keep the last usable graph on a transient IPC error. */ }
+      } catch (error) {
+        if (!disposed) setResult(previous => ({
+          path: selectedFile,
+          graph: previous?.path === selectedFile ? previous.graph : EMPTY_GRAPH,
+          error: error instanceof Error ? error.message : 'Не удалось загрузить карту.',
+        }))
+      }
       finally {
         inFlight = false
         if (!disposed) {
-          setLoading(false)
           if (refreshQueued) { refreshQueued = false; void load() }
         }
       }
@@ -110,14 +116,13 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
         if (p.phase === 'scanning') setRebuildError(null)
       }
     })
-    setLoading(true)
     void load()
     return () => { disposed = true; unsub() }
   }, [projectId, selectedFile])
 
   // Детали выбранного узла
   useEffect(() => {
-    if (!selectedId) { setNodeDetails(null); return }
+    if (!selectedId) return
     let cancelled = false
     window.syntee.projectMap.getNeighbors(projectId, selectedId).then(data => {
       if (!cancelled) setNodeDetails({ id: selectedId, data })
@@ -126,17 +131,21 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
   }, [selectedId, projectId, graph])
 
   // Поиск → подсветка
-  const [highlightIds, setHighlightIds] = useState<Set<string>>(new Set())
+  const [searchResult, setSearchResult] = useState<{ query: string; ids: Set<string> } | null>(null)
+  const searchTerm = search.trim()
+  const highlightIds = useMemo(() =>
+    searchTerm && searchResult?.query === searchTerm ? searchResult.ids : new Set<string>(),
+  [searchTerm, searchResult])
   useEffect(() => {
-    if (!search.trim()) { setHighlightIds(new Set()); return }
+    if (!searchTerm) return
     let cancelled = false
     const t = setTimeout(() => {
-      window.syntee.projectMap.findNodes(projectId, search.trim(), 50).then(nodes => {
-        if (!cancelled) setHighlightIds(new Set(nodes.map(n => n.id)))
+      window.syntee.projectMap.findNodes(projectId, searchTerm, 50).then(nodes => {
+        if (!cancelled) setSearchResult({ query: searchTerm, ids: new Set(nodes.map(n => n.id)) })
       }).catch(() => { /* ignore */ })
     }, 200)
     return () => { cancelled = true; clearTimeout(t) }
-  }, [search, projectId])
+  }, [searchTerm, projectId])
 
   // Фильтр по типу (только на уровне файла)
   const filteredGraph = useMemo(() => {
@@ -270,6 +279,7 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
           </div>
 
           {rebuildError && <div className="pmap-rebuild-error" role="alert">{rebuildError}</div>}
+          {loadError && <div className="pmap-rebuild-error" role="alert">{loadError}</div>}
           {/* Toolbar */}
           <div className="pmap-toolbar">
             {level === 'file' && (

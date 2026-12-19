@@ -438,7 +438,7 @@ export function useChatAutoscroll({ scrollContainerRef, onScrollExtra, isStreami
   // только на deltaY < 0: читаешь карточку кода и листаешь её ВНИЗ колесом,
   // pinned остаётся true, rAF-loop тянет ленту к низу — «телепает вниз».
   // Если лента далеко от низа, крутить колесо = читать, а не «хочу вниз».
-  const handleWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+  const handleWheel = useCallback(() => {
     userGestureAtRef.current = performance.now()
     const el = scrollContainerRef.current
     if (!el) return

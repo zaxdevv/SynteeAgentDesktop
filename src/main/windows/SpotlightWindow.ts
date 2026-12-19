@@ -77,7 +77,8 @@ export class SpotlightWindow {
   }
 
   toggle(): void {
-    this.isVisible ? this.hide() : this.show()
+    if (this.isVisible) this.hide()
+    else this.show()
   }
 
   // Пересчитать позицию окна так, чтобы оно оставалось по центру рабочей

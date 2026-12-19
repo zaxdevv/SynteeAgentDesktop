@@ -2,32 +2,42 @@ import { log } from '../logger'
 
 // Извлекает строку из любого формата reasoning токена
 // Провайдеры могут слать: string, {text: "..."}, {thinking: "..."}, {content: "..."}
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function extractReasoningText(val: any): string {
+export function extractReasoningText(val: unknown, depth = 0): string {
   if (val == null) return ''
   if (typeof val === 'string') return val
+  if (depth >= 6) return ''
+  if (Array.isArray(val)) return val.map(block => extractReasoningText(block, depth + 1)).join('')
   if (typeof val === 'object') {
+    const block = val as Record<string, unknown>
     // Anthropic: { type: "thinking", thinking: "..." }
-    if (typeof val.thinking === 'string') return val.thinking
+    if (typeof block.thinking === 'string') return block.thinking
     // Некоторые прокси: { text: "..." }
-    if (typeof val.text === 'string') return val.text
+    if (typeof block.text === 'string') return block.text
     // { content: "..." }
-    if (typeof val.content === 'string') return val.content
+    if (typeof block.content === 'string') return block.content
     // { delta: { thinking: "..." } }
-    if (val.delta && typeof val.delta.thinking === 'string') return val.delta.thinking
-    // Массив блоков: [{type:"thinking", thinking:"..."}]
-    if (Array.isArray(val)) {
-      return val
-        .map((b: any) => typeof b === 'string' ? b : (b.thinking ?? b.text ?? b.content ?? ''))
-        .filter(Boolean)
-        .join('')
-    }
+    if (block.delta) return extractReasoningText(block.delta, depth + 1)
+    if (Array.isArray(block.content)) return extractReasoningText(block.content, depth + 1)
   }
   return ''
 }
 
-export async function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms))
+export async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const finish = () => {
+      signal?.removeEventListener('abort', abort)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    const abort = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', abort, { once: true })
+    if (signal?.aborted) abort()
+  })
 }
 
 export function backoffDelay(attempt: number): number {

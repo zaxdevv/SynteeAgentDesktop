@@ -51,9 +51,13 @@ interface MemoryGraphTabProps {
 }
 
 export default function MemoryGraphTab({ selectedProjectId, onSelectProject, projects }: MemoryGraphTabProps) {
+  return <ProjectMemoryGraph key={selectedProjectId} selectedProjectId={selectedProjectId} onSelectProject={onSelectProject} projects={projects} />
+}
+
+function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: MemoryGraphTabProps) {
   const [graph, setGraph] = useState<{ nodes: GraphNode[]; edges: GraphEdge[] } | null>(null)
   const [stats, setStats] = useState<GraphStats | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(!!selectedProjectId)
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null)
   const [filterTypes, setFilterTypes] = useState<Set<string>>(new Set())
   const [filterEdgeTypes, setFilterEdgeTypes] = useState<Set<string>>(new Set())
@@ -72,22 +76,16 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
 
   const load = useCallback(async () => {
     const loadId = ++graphLoad.current
-    if (!selectedProjectId) {
-      setLoading(false)
-      setGraph({ nodes: [], edges: [] })
-      setStats(null)
-      return
-    }
-    setLoading(true)
-    setError(null)
+    if (!selectedProjectId) return
     try {
       const [graphData, statsData] = await Promise.all([
-        (window.syntee as any).graph.get(selectedProjectId, { limit: 400 }) as Promise<{ nodes: GraphNode[]; edges: GraphEdge[] }>,
-        (window.syntee as any).graph.stats(selectedProjectId) as Promise<GraphStats>,
+        window.syntee.graph.get(selectedProjectId, { limit: 400 }) as Promise<{ nodes: GraphNode[]; edges: GraphEdge[] }>,
+        window.syntee.graph.stats(selectedProjectId) as Promise<GraphStats>,
       ])
       if (graphLoad.current !== loadId) return
       setGraph(graphData)
       setStats(statsData)
+      setError(null)
     } catch (e) {
       if (graphLoad.current === loadId) setError((e as Error).message)
     } finally {
@@ -95,11 +93,7 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
     }
   }, [selectedProjectId])
 
-  // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => {
-    setSelectedNode(null)
-    setGraph(null)
-    setStats(null)
     void load()
     return () => { graphLoad.current++ }
   }, [load])
@@ -182,21 +176,39 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
   }
 
   const handlePin = async (id: string, pinned: boolean) => {
-    await (window.syntee as any).graph.pinNode(id, pinned)
-    await load()
-    setSelectedNode(prev => prev ? { ...prev, pinned } : null)
+    const requestId = graphLoad.current
+    try {
+      await window.syntee.graph.pinNode(id, pinned)
+      if (graphLoad.current !== requestId) return
+      setSelectedNode(prev => prev?.id === id ? { ...prev, pinned } : prev)
+      await load()
+    } catch (error) {
+      if (graphLoad.current === requestId) setError(error instanceof Error ? error.message : 'Не удалось изменить закрепление.')
+    }
   }
 
   const handleDelete = async (id: string) => {
-    await (window.syntee as any).graph.deleteNode(id)
-    setSelectedNode(null)
-    await load()
+    const requestId = graphLoad.current
+    try {
+      await window.syntee.graph.deleteNode(id)
+      if (graphLoad.current !== requestId) return
+      setSelectedNode(prev => prev?.id === id ? null : prev)
+      await load()
+    } catch (error) {
+      if (graphLoad.current === requestId) setError(error instanceof Error ? error.message : 'Не удалось удалить узел.')
+    }
   }
 
   const handlePruneIsolated = async () => {
     if (!selectedProjectId) return
-    await (window.syntee as any).graph.pruneIsolated(selectedProjectId)
-    await load()
+    const requestId = graphLoad.current
+    try {
+      await window.syntee.graph.pruneIsolated(selectedProjectId)
+      if (graphLoad.current !== requestId) return
+      await load()
+    } catch (error) {
+      if (graphLoad.current === requestId) setError(error instanceof Error ? error.message : 'Не удалось обновить граф.')
+    }
   }
 
   const handleSelectNode = useCallback((id: string | null) => {
@@ -530,7 +542,7 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
         )}
       </AnimatePresence>
 
-      {error && <div className="memory-graph-error">{error}</div>}
+      {error && <div className="memory-graph-error" role="alert">{error}</div>}
 
       {/* Content: canvas + side panel */}
       <div className="memory-graph-content">

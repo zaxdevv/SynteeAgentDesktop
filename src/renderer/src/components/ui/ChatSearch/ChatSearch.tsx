@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { motion, AnimatePresence } from 'framer-motion'
+import { motion } from 'framer-motion'
 import { whileHoverSm, whileTapSm, springHover } from '../../../utils/motionPresets'
 import './ChatSearch.css'
 
@@ -7,6 +7,11 @@ interface ChatSearchProps {
   messages: { id: string; content: string; role: string }[]
   onMatchIds: (ids: string[], query: string) => void
   onClose: () => void
+}
+
+function scrollToMatch(id: string) {
+  const el = document.querySelector(`[data-msg-id="${CSS.escape(id)}"]`)
+  el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
 export default function ChatSearch({ messages, onMatchIds, onClose }: ChatSearchProps) {
@@ -21,8 +26,6 @@ export default function ChatSearch({ messages, onMatchIds, onClose }: ChatSearch
   useEffect(() => {
     if (!query.trim()) {
       onMatchIds([], '')
-      setMatchCount(0)
-      setCurrentIdx(0)
       matchIdsRef.current = []
       return
     }
@@ -42,11 +45,6 @@ export default function ChatSearch({ messages, onMatchIds, onClose }: ChatSearch
     return () => clearTimeout(timer)
   }, [query, messages])
 
-  const scrollToMatch = (id: string) => {
-    const el = document.querySelector(`[data-msg-id="${id}"]`)
-    el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-  }
-
   const goPrev = () => {
     if (!matchIdsRef.current.length) return
     const next = currentIdx <= 1 ? matchIdsRef.current.length : currentIdx - 1
@@ -62,8 +60,11 @@ export default function ChatSearch({ messages, onMatchIds, onClose }: ChatSearch
   }
 
   const handleKey = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') { onClose(); onMatchIds([]) }
-    if (e.key === 'Enter') e.shiftKey ? goPrev() : goNext()
+    if (e.key === 'Escape') { onClose(); onMatchIds([], '') }
+    if (e.key === 'Enter') {
+      if (e.shiftKey) goPrev()
+      else goNext()
+    }
   }
 
   return (
@@ -73,7 +74,12 @@ export default function ChatSearch({ messages, onMatchIds, onClose }: ChatSearch
         className="chat-search-input"
         placeholder="Поиск в чате..."
         value={query}
-        onChange={e => setQuery(e.target.value)}
+        onChange={e => {
+          setQuery(e.target.value)
+          setMatchCount(0)
+          setCurrentIdx(0)
+          matchIdsRef.current = []
+        }}
         onKeyDown={handleKey}
       />
       <span className="chat-search-count">

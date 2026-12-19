@@ -49,8 +49,8 @@ const THUMB_HEIGHT = 6   // px, совпадает с CSS .colorpicker-hue-thumb
 
 function ColorPicker({ value, onChange, onCommit, recent = [], className }: ColorPickerProps) {
   const [hex, setHex] = useState(value)
-  const [h, setH] = useState(0)
-  const [sv, setSV] = useState<SV>({ s: 100, v: 100 })
+  const [, setH] = useState(0)
+  const [, setSV] = useState<SV>({ s: 100, v: 100 })
   const svRef = useRef<HTMLDivElement>(null)
   const cursorRef = useRef<HTMLDivElement>(null)
   const hueThumbRef = useRef<HTMLDivElement>(null)

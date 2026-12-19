@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef } from 'react'
 import { jsonrepair } from 'jsonrepair'
 import { useChatRemeasure } from './remeasure'
 import { useChartPreviewStore } from '../../../store/chartPreview.store'
@@ -228,7 +228,8 @@ export function PieChart({ spec }: { spec: ChartSpec }) {
   }
 
   let angle = -Math.PI / 2 // старт с 12 часов
-  const sectors = data.map((v, i) => {
+  const sectors = []
+  for (const [i, v] of data.entries()) {
     const frac = v / total
     const a0 = angle
     const a1 = angle + frac * Math.PI * 2
@@ -241,8 +242,8 @@ export function PieChart({ spec }: { spec: ChartSpec }) {
     // Подпись процента — на середине сектора, радиус между inner и outer
     const mid = (a0 + a1) / 2
     const lr = (r + innerR) / 2
-    return { i, v, frac, x0, y0, x1, y1, xi0, yi0, xi1, yi1, large, lx: cx + lr * Math.cos(mid), ly: cy + lr * Math.sin(mid) }
-  })
+    sectors.push({ i, v, frac, x0, y0, x1, y1, xi0, yi0, xi1, yi1, large, lx: cx + lr * Math.cos(mid), ly: cy + lr * Math.sin(mid) })
+  }
 
   return (
     <svg viewBox={`0 0 ${W2} ${H2}`} className="chart-svg" role="img" aria-label={spec.title ?? 'Круговая диаграмма'}>
@@ -292,7 +293,7 @@ const ChartBlock = memo(function ChartBlock({ code }: { code: string }) {
   // useMemo: парсинг на каждый code-апдейт (каждый токен внутри блока) —
   // jsonrepair быстрый (~мкс на <2кб), но не гоняем его на каждый рендер.
   const parsed = useMemo(() => parseChart(code), [code])
-  const [remeasuredFor, setRemeasuredFor] = useState<string | null>(null)
+  const remeasuredFor = useRef<string | null>(null)
   // Перемер ряда виртуализатора после появления графика (высота блока
   // меняется с placeholder на SVG — RO может не успеть). Как у MermaidBlock.
   const remeasure = useChatRemeasure()
@@ -309,8 +310,8 @@ const ChartBlock = memo(function ChartBlock({ code }: { code: string }) {
   }, [parsed])
 
   useEffect(() => {
-    if (parsed && parsed !== 'incomplete' && remeasuredFor !== code) {
-      setRemeasuredFor(code)
+    if (parsed && parsed !== 'incomplete' && remeasuredFor.current !== code) {
+      remeasuredFor.current = code
       requestAnimationFrame(() => remeasure?.())
     }
   }, [parsed, code, remeasuredFor, remeasure])

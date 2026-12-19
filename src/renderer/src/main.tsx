@@ -10,7 +10,7 @@ import '@xterm/xterm/css/xterm.css'
 // Типизация window.syntee
 declare global {
   interface Window {
-    syntee: import('../../preload/index').SynteeAPI
+    syntee: import('../../preload/index.d').SynteeAPI
   }
 }
 

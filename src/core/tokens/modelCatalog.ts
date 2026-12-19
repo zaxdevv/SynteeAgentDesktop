@@ -53,6 +53,36 @@ let _cache: CachedCatalog | null = null
 let _cachePath: string | null = null
 let _lastFetchAt: number | null = null
 let _refreshing = false
+let modelCount = 0
+type SearchEntry = { provider: string; id: string; normalized: string; info: CatalogModelInfo }
+let searchBuckets: Map<string, SearchEntry[]> | undefined
+
+function installCatalog(catalog: CachedCatalog | null) {
+  _cache = catalog
+  _lastFetchAt = catalog?.fetchedAt ?? null
+  modelCount = catalog ? Object.keys(catalog.models).length : 0
+  searchBuckets = undefined
+}
+
+// Variants always share the portion before the first hyphen. Preserve the
+// original iteration order within each bucket for identical fallback ranking.
+function searchCandidates(normalized: string): SearchEntry[] {
+  if (!_cache) return []
+  if (!searchBuckets) {
+    searchBuckets = new Map()
+    for (const [key, info] of Object.entries(_cache.models)) {
+      const colon = key.indexOf(':')
+      if (colon < 0) continue
+      const id = key.slice(colon + 1)
+      const norm = normalizeModelId(id)
+      const family = norm.split('-', 1)[0]
+      const bucket = searchBuckets.get(family) ?? []
+      bucket.push({ provider: key.slice(0, colon), id, normalized: norm, info })
+      searchBuckets.set(family, bucket)
+    }
+  }
+  return searchBuckets.get(normalized.split('-', 1)[0]) ?? []
+}
 
 // ─── Provider remap: наш providerId → models.dev provider key ─────────────────
 // null = проксирующий/не-LLM провайдер, нет прямой записи в models.dev
@@ -164,13 +194,12 @@ export function initModelCatalog(cachePath: string): void {
       const raw = readFileSync(cachePath, 'utf-8')
       const parsed = JSON.parse(raw) as CachedCatalog
       if (parsed && parsed.models && typeof parsed.fetchedAt === 'number') {
-        _cache = parsed
-        _lastFetchAt = parsed.fetchedAt
+        installCatalog(parsed)
       }
     }
   } catch {
     // битый кэш — не критично, работаем без него
-    _cache = null
+    installCatalog(null)
   }
 }
 
@@ -220,14 +249,8 @@ function lookupInProvider(providerKey: string, modelId: string): CatalogModelInf
 
   // Variant fallback в рамках того же провайдера — префикс + '-'-суффикс,
   // версионные бампы ('glm-5.3' → 'glm-5') не матчятся (см. isVariantMatch)
-  const prefix = `${providerKey}:`
-  for (const [key, val] of Object.entries(_cache.models)) {
-    if (!key.startsWith(prefix)) continue
-    const catalogModelId = key.slice(prefix.length)
-    const normCatalog = normalizeModelId(catalogModelId)
-    if (isVariantMatch(normCatalog, normId)) {
-      return val
-    }
+  for (const entry of searchCandidates(normId)) {
+    if (entry.provider === providerKey && isVariantMatch(entry.normalized, normId)) return entry.info
   }
 
   return null
@@ -248,13 +271,7 @@ function globalSearch(modelId: string): CatalogModelInfo | null {
   const normMatches: Array<{ providerKey: string; info: CatalogModelInfo }> = []
   const substringMatches: Array<{ providerKey: string; info: CatalogModelInfo }> = []
 
-  for (const [key, val] of Object.entries(_cache.models)) {
-    const colonIdx = key.indexOf(':')
-    if (colonIdx < 0) continue
-    const provKey = key.slice(0, colonIdx)
-    const catalogModelId = key.slice(colonIdx + 1)
-    const normCatalog = normalizeModelId(catalogModelId)
-
+  for (const { id: catalogModelId, normalized: normCatalog, provider: provKey, info: val } of searchCandidates(normId)) {
     if (catalogModelId === modelId) {
       exactMatches.push({ providerKey: provKey, info: val })
     } else if (normCatalog === normId) {
@@ -429,11 +446,10 @@ export async function refreshCatalog(cachePath?: string, force?: boolean): Promi
       // диск недоступен — обновляем только память
     }
 
-    _cache = newCache
-    _lastFetchAt = newCache.fetchedAt
+    installCatalog(newCache)
     _refreshing = false
 
-    return { ok: true, modelCount: Object.keys(flattened).length }
+    return { ok: true, modelCount }
   } catch (e: unknown) {
     _refreshing = false
     return { ok: false, error: e instanceof Error ? e.message : String(e), modelCount: 0 }
@@ -443,7 +459,7 @@ export async function refreshCatalog(cachePath?: string, force?: boolean): Promi
 export function getCatalogStatus(): { lastFetch: number | null; modelCount: number; stale: boolean } {
   return {
     lastFetch: _lastFetchAt,
-    modelCount: _cache?.models ? Object.keys(_cache.models).length : 0,
+    modelCount,
     stale: _lastFetchAt != null ? (Date.now() - _lastFetchAt) > ONE_DAY_MS : true,
   }
 }

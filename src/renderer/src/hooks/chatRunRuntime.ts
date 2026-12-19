@@ -24,6 +24,7 @@ export interface ChatBuffers {
   thinkingBuf: string        // time-based throttle буфер для thinking-токенов
   flushTimer: ReturnType<typeof setTimeout> | null  // id setTimeout для батч-флеша
   streamMsgId: string | null // msgId текущего стрима (для матчинга step→итерация)
+  pendingSpeed?: ChatLiveState['outputSpeed']
   toolProgress: Record<string, { stage: string; detail?: string; sessionId?: string; filesProcessed?: number; filesTotal?: number; filesFound?: Array<{ path: string; score: number; why: string }>; ts: number }>
   /** Live-маппинг саб-агентов текущего стрима (для мгновенной карточки). */
   spawnedAgents: Array<{ agentId: string; callId?: string; task: string; msgId: string; model?: string; role?: string; ts: number }>
@@ -112,6 +113,7 @@ export function initChatSend(chatId: string) {
   if (existing && existing.streamMsgId) return
   const buf = getBuf(chatId)
   buf.streamMsgId = 'streaming-pending'
+  buf.pendingSpeed = undefined
   buf.text = ''
   buf.thinking = ''
   buf.thinkingMs = undefined
@@ -346,6 +348,7 @@ export function initSideChatSend(parentChatId: string) {
   if (buffers.has(sideChatId)) return
   const buf = getBuf(sideChatId)
   buf.streamMsgId = 'streaming-pending'
+  buf.pendingSpeed = undefined
   buf.text = ''
   buf.thinking = ''
   buf.thinkingMs = undefined
@@ -406,17 +409,7 @@ export const FLUSH_MS = 50
 export const flushTokens = (chatId: string) => {
   const buf = getBuf(chatId)
   buf.flushTimer = null
-  const partial: Partial<ChatLiveState> = {}
-  if (buf.tokenBuf) {
-    buf.text += buf.tokenBuf
-    buf.tokenBuf = ''
-    partial.text = buf.text
-  }
-  if (buf.thinkingBuf) {
-    buf.thinking += buf.thinkingBuf
-    buf.thinkingBuf = ''
-    partial.thinking = buf.thinking
-  }
+  const partial = drainBufs(chatId)
   if (Object.keys(partial).length > 0) {
     liveSet(chatId, partial)
   }
@@ -435,6 +428,10 @@ export const scheduleFlush = (chatId: string) => {
 export const drainBufs = (chatId: string): Partial<ChatLiveState> => {
   const buf = getBuf(chatId)
   const partial: Partial<ChatLiveState> = {}
+  if (buf.pendingSpeed) {
+    partial.outputSpeed = buf.pendingSpeed
+    buf.pendingSpeed = undefined
+  }
   if (buf.tokenBuf) {
     buf.text += buf.tokenBuf
     buf.tokenBuf = ''
@@ -453,7 +450,7 @@ export const drainBufs = (chatId: string): Partial<ChatLiveState> => {
 // хотя значения не меняются после первого. Теперь только при промоуте.
 export const promoteMsgId = (chatId: string, msgId: string) => {
   const buf = getBuf(chatId)
-  if (buf.streamMsgId === 'streaming-pending') {
+  if (!buf.streamMsgId || buf.streamMsgId === 'streaming-pending') {
     buf.streamMsgId = msgId
     liveSet(chatId, { msgId, isTyping: true })
   }

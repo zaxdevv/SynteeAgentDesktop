@@ -17,6 +17,7 @@ export interface LiveIter {
 
 export interface ChatLiveState {
   msgId: string | null
+  outputSpeed?: { rate: number; at: number }
   text: string
   thinking: string
   thinkingMs?: number

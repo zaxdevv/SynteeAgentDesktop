@@ -108,6 +108,9 @@ const ICONS = {
 } satisfies Record<string, IconComponent>
 
 export type IconName = keyof typeof ICONS
+export function resolveIconName(name: string | undefined, fallback: IconName = 'puzzle'): IconName {
+  return name && Object.hasOwn(ICONS, name) ? name as IconName : fallback
+}
 export type IconSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl'
 export type IconTone = 'default' | 'muted' | 'accent' | 'success' | 'warning' | 'danger'
 export type IconAnimation = 'none' | 'spin' | 'pulse'

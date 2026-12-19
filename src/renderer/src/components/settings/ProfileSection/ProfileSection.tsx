@@ -6,7 +6,7 @@ import Identicon from '../../ui/Identicon/Identicon'
 import { useAuthStore, type GatewayUser } from '../../../store/auth.store'
 import { useBillingStore } from '../../../store/billing.store'
 import { useToast } from '../../ui/Toast/Toast'
-import { whileHoverWide, whileTapWide, springHover, whileHoverSm, whileTapSm, whileHoverTiny, whileTapTiny } from '../../../utils/motionPresets'
+import { whileHoverWide, whileTapWide, springHover, whileHoverTiny, whileTapTiny } from '../../../utils/motionPresets'
 import './ProfileSection.css'
 
 interface ApiKey {

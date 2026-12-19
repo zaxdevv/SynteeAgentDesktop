@@ -2,9 +2,11 @@ import { BrowserWindow, ipcMain } from 'electron'
 import type Store from 'electron-store'
 import type { Provider, ModelMeta, ModelAssignment, ModelParams } from '../../shared/types'
 import { BUILTIN_MODELS } from '../../shared/data/builtinModels'
-import { getCatalogModel, inferSpeed, getCatalogStatus, type CatalogModelInfo } from '../../core/tokens/modelCatalog'
+import { getCatalogModel, getExactCatalogModel, inferSpeed, getCatalogStatus, type CatalogModelInfo } from '../../core/tokens/modelCatalog'
 import { getGatewayModelsCache, GATEWAY_PROVIDER_ID } from '../../core/tokens/gatewayModelsCache'
-import { opencodeProviderHeaders, isOpencodeProvider } from '../../shared/constants'
+import { isOpencodeProvider } from '../../shared/constants'
+import { listProviderModels } from '../services/providerModels'
+import type { ListedModel } from '../services/modelList'
 import { fetchCodexModels } from '../services/codexAuth'
 import { getGatewayApiUrl } from '../services/gatewayClient'
 import { hasTokens } from '../services/tokenStore'
@@ -36,6 +38,7 @@ function getCatalogModelCached(providerId: string, modelId: string): CatalogMode
   const key = `${providerId}:${modelId}`
   if (enrichCache.has(key)) return enrichCache.get(key) ?? null
   const result = getCatalogModel(providerId, modelId)
+  if (enrichCache.size >= 20_000) enrichCache.delete(enrichCache.keys().next().value!)
   enrichCache.set(key, result)
   return result
 }
@@ -106,129 +109,99 @@ const DEFAULT_ASSIGNMENTS: ModelAssignment[] = [
 // Вынесен из ipcMain.handle('providers:fetchModels') — теперь его вызывает и
 // авто-обновление opencode-провайдеров (см. autoRefreshOpencodeModels).
 
-async function fetchProviderModels(
-  store: Store,
-  providerId: string,
-): Promise<{ ok: boolean; error: string | null; models: ModelMeta[]; count: number }> {
-  const list = store.get('providers', []) as Provider[]
-  const provider = list.find(p => p.id === providerId)
-  if (!provider) return { ok: false, error: 'Провайдер не найден', models: [], count: 0 }
+type CatalogResult = { ok: boolean; error: string | null; models: ModelMeta[]; count: number }
+const fetching = new Map<string, { provider: Provider; promise: Promise<CatalogResult> }>()
+const failure = (error: string): CatalogResult => ({ ok: false, error, models: [], count: 0 })
 
-  let fetched: ModelMeta[] = []
-  let error: string | null = null
+function notifyModelsChanged() {
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (!window.isDestroyed()) window.webContents.send('providers:catalogChanged')
+  }
+}
 
-  if (provider.id === GATEWAY_PROVIDER_ID) {
-    try {
+function sameCatalog(a: Provider, b: Provider) {
+  return a.baseUrl === b.baseUrl && a.type === b.type && a.enabled === b.enabled
+    && a.modelsEndpoint === b.modelsEndpoint && a.apiKey === b.apiKey && a.anonymous === b.anonymous
+    && JSON.stringify(a.apiKeys) === JSON.stringify(b.apiKeys)
+    && JSON.stringify(a.modelsCatalog) === JSON.stringify(b.modelsCatalog)
+    && JSON.stringify(a.modelsOverride) === JSON.stringify(b.modelsOverride)
+}
+
+function catalogMeta(providerId: string, row: ListedModel): ModelMeta {
+  const { id } = row
+  const exact = BUILTIN_MODELS.find(b => b.id === id && b.providerId === providerId)
+  const known = exact ?? BUILTIN_MODELS.find(b => b.id === id)
+  const cat = getCatalogModelCached(providerId, id)
+  const priced = getExactCatalogModel(providerId, id)
+  return mergeModelMediaMetadata({
+    ...known, id, providerId,
+    name: row.name ?? known?.name ?? cat?.displayName ?? id,
+    contextWindow: row.contextWindow ?? known?.contextWindow ?? cat?.contextWindow ?? 0,
+    inputPrice: exact?.inputPrice ?? (priced?.hasPricing ? priced.inputPricePerM / 100 : undefined),
+    outputPrice: exact?.outputPrice ?? (priced?.hasPricing ? priced.outputPricePerM / 100 : undefined),
+    speed: known?.speed ?? inferSpeed(id),
+    capabilities: known?.capabilities ?? cat?.capabilities ?? [],
+    description: known?.description ?? cat?.description ?? '',
+  }, cat)
+}
+
+function withAlias(model: ModelMeta, provider?: Provider): ModelMeta {
+  const aliases = provider?.modelAliases
+  const alias = aliases && Object.hasOwn(aliases, model.id) ? aliases[model.id] : undefined
+  return alias ? { ...model, name: alias, displayAlias: alias } : model
+}
+
+async function fetchProviderModels(store: Store, providerId: string): Promise<CatalogResult> {
+  const provider = (store.get('providers', []) as Provider[]).find(p => p.id === providerId)
+  if (!provider) return failure('Провайдер не найден')
+  const active = fetching.get(providerId)
+  if (active && sameCatalog(active.provider, provider)) return active.promise
+  const promise = refreshProviderModels(store, provider)
+  fetching.set(providerId, { provider, promise })
+  try { return await promise } finally {
+    if (fetching.get(providerId)?.promise === promise) fetching.delete(providerId)
+  }
+}
+
+async function refreshProviderModels(store: Store, provider: Provider): Promise<CatalogResult> {
+  const providerId = provider.id
+  try {
+    if (providerId === GATEWAY_PROVIDER_ID) {
       const result = await fetchGatewayModels()
       const models = getGatewayModelsCache()
       return { ok: result.error === null, error: result.error, models, count: models.length }
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err), models: [], count: 0 }
     }
-  }
 
-  if (provider.type === 'openai-codex') {
-    // ChatGPT-подписка: список моделей живёт не на provider.baseUrl + '/models',
-    // а на бэкенде Codex (/backend-api/codex/models?client_version=…). Бэкенд
-    // сам фильтрует по тарифу аккаунта и отдаёт display_name, контекст и уровни
-    // reasoning — поэтому каталога в BUILTIN_MODELS для этой ветки нет.
-    const result = await fetchCodexModels()
-    error = result.error ?? null
-    fetched = result.models
-  } else {
-    try {
-      const url = provider.baseUrl.replace(/\/$/, '') + (provider.modelsEndpoint || '/models')
-      const res = await fetch(url, {
-        headers: {
-          // Анонимные провайдеры (opencode-free) шлют apiKey 'public' → Bearer public.
-          // Если apiKey пуст — fallback на 'public' (как делает opencode CLI).
-          'Authorization': `Bearer ${provider.apiKey || 'public'}`,
-          'Content-Type': 'application/json',
-          ...opencodeProviderHeaders(provider),
-        },
-      })
-      if (!res.ok) {
-        error = `HTTP ${res.status}: ${res.statusText}`
-      } else {
-        const data = await res.json() as { data?: { id: string }[]; models?: { id: string }[] }
-        // Поддерживаем оба формата: { data: [...] } и { models: [...] }
-        const items = data.data || data.models || []
-        let ids: string[] = items.map((m: { id: string }) => m.id).filter(Boolean)
-
-        // OpenCode Zen Free — анонимный провайдер, оставляем только free-модели.
-        // Live-endpoint /zen/v1/models возвращает все id; дискриминатор free —
-        // суффикс -free. Исключения:
-        //   big-pickle — free без суффикса (stealth-модель, Free в доке Zen);
-        //   deepseek-v4-flash-free — фантом: есть в /models, но отсутствует в
-        //     доке free-моделей и бэкенд отдаёт 400 «Model is unavailable».
-        if (provider.id === 'opencode-free') {
-          ids = ids.filter(id => (id.endsWith('-free') || id === 'big-pickle') && id !== 'deepseek-v4-flash-free')
-        }
-
-        fetched = ids.map(id => {
-          const known = BUILTIN_MODELS.find(b => b.id === id)
-          if (known) return { ...known, providerId }
-          // Пытаемся получить статы из каталога models.dev
-          const fromCatalog = getCatalogModel(providerId, id)
-          return {
-            id, providerId,
-            name: fromCatalog?.displayName ?? id,
-            contextWindow: fromCatalog?.contextWindow ?? 0,
-            // Цена — только если models.dev реально отдал cost (hasPricing);
-            // иначе undefined = «цена неизвестна» (не путаем с «бесплатно»).
-            inputPrice: fromCatalog?.hasPricing ? fromCatalog.inputPricePerM / 100 : undefined,
-            outputPrice: fromCatalog?.hasPricing ? fromCatalog.outputPricePerM / 100 : undefined,
-            speed: inferSpeed(id),
-            capabilities: fromCatalog?.capabilities ?? [],
-            description: fromCatalog?.description ?? '',
-          }
-        })
-      }
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e)
+    let fetched: ModelMeta[]
+    if (provider.type === 'openai-codex') {
+      const result = await fetchCodexModels()
+      if (result.error) return failure(result.error)
+      fetched = result.models.map(m => mergeModelMediaMetadata(m, getCatalogModelCached(providerId, m.id)))
+    } else {
+      const rows = await listProviderModels(provider)
+      fetched = rows.map(row => catalogMeta(providerId, row))
     }
-  }
+    const ids = new Set(fetched.map(m => m.id))
+    for (const id of provider.modelsOverride ?? []) {
+      if (!ids.has(id)) fetched.push(catalogMeta(providerId, { id }))
+      ids.add(id)
+    }
 
-  // Timestamp провайдера + кэш моделей — общий шаг для обоих источников.
-  if (!error) {
+    // Settings, credentials or provider may have changed while awaiting the server.
     const current = store.get('providers', []) as Provider[]
-    const idx = current.findIndex(p => p.id === providerId && p.baseUrl === provider.baseUrl)
-    if (idx >= 0) {
-      current[idx] = { ...current[idx], lastModelsFetch: Date.now() }
-      store.set('providers', current)
+    const index = current.findIndex(p => p.id === providerId && sameCatalog(p, provider))
+    if (index < 0 || fetching.get(providerId)?.provider !== provider) {
+      return failure('Настройки изменились. Обновите список ещё раз.')
     }
-
-    // Сохраняем модели в cachedModels — убираем старые от этого провайдера, добавляем новые
-    const cached = store.get('cachedModels', []) as ModelMeta[]
-    const filtered = cached.filter(m => m.providerId !== providerId)
-    if (idx >= 0) store.set('cachedModels', [...filtered, ...fetched])
-  }
-
-  // Добавляем ручные переопределения
-  const overrides = provider.modelsOverride || []
-  for (const id of overrides) {
-    if (!fetched.find(m => m.id === id)) {
-      const fromCatalog = getCatalogModel(providerId, id)
-      fetched.push({
-        id, providerId,
-        name: fromCatalog?.displayName ?? id,
-        contextWindow: fromCatalog?.contextWindow ?? 0,
-        inputPrice: fromCatalog ? fromCatalog.inputPricePerM / 100 : undefined,
-        outputPrice: fromCatalog ? fromCatalog.outputPricePerM / 100 : undefined,
-        speed: inferSpeed(id),
-        capabilities: fromCatalog?.capabilities ?? [],
-        description: fromCatalog?.description ?? '',
-      })
-    }
-  }
-
-  fetched = fetched.map(m => mergeModelMediaMetadata(m, getCatalogModelCached(m.providerId, m.id)))
-  // Persist enriched modalities as well as returning them to the picker.
-  if (!error) {
     const cached = store.get('cachedModels', []) as ModelMeta[]
     store.set('cachedModels', [...cached.filter(m => m.providerId !== providerId), ...fetched])
+    current[index] = { ...current[index], lastModelsFetch: Date.now() }
+    store.set('providers', current)
+    notifyModelsChanged()
+    return { ok: true, error: null, models: fetched.map(model => withAlias(model, current[index])), count: fetched.length }
+  } catch (e) {
+    return failure(e instanceof Error ? e.message : 'Не удалось получить список моделей.')
   }
-  return { ok: !error, error, models: fetched, count: fetched.length }
 }
 
 // ── Auto-refresh моделей OpenCode-провайдеров ──────────────────────────────
@@ -381,14 +354,19 @@ export function registerProviderIPC(store: Store): void {
   ipcMain.handle('providers:save', (_e, provider: Provider) => {
     const list = store.get('providers', []) as Provider[]
     const idx = list.findIndex(p => p.id === provider.id)
-    if (idx >= 0) list[idx] = provider
-    else list.push(provider)
+    if (idx >= 0) {
+      const previous = list[idx]
+      const changed = !sameCatalog(previous, provider)
+      if (changed) fetching.delete(provider.id)
+      list[idx] = { ...provider, modelAliases: previous.modelAliases, lastModelsFetch: changed ? undefined : previous.lastModelsFetch }
+    } else list.push(provider)
     store.set('providers', list)
     if (provider.id === LM_STUDIO_ID) lmStudio.configure(provider.enabled)
   })
 
   ipcMain.handle('providers:delete', (_e, id: string) => {
     if (id === LM_STUDIO_ID) lmStudio.configure(false)
+    fetching.delete(id)
     const list = (store.get('providers', []) as Provider[]).filter(p => p.id !== id)
     store.set('providers', list)
     // Удаляем все модели этого провайдера: кастомные и закэшированные.
@@ -398,6 +376,7 @@ export function registerProviderIPC(store: Store): void {
     store.set('customModels', custom)
     const cached = (store.get('cachedModels', []) as ModelMeta[]).filter(m => m.providerId !== id)
     store.set('cachedModels', cached)
+    notifyModelsChanged()
   })
 
   ipcMain.handle('providers:testKey', async (_e, providerId: string, draft?: Provider) => {
@@ -405,18 +384,10 @@ export function registerProviderIPC(store: Store): void {
     const provider = draft?.id === providerId ? draft : list.find(p => p.id === providerId)
     if (!provider) return { ok: false, error: 'Провайдер не найден' }
     try {
-      const url = provider.baseUrl.replace(/\/$/, '') + (provider.modelsEndpoint || '/models')
-      const res = await fetch(url, {
-        signal: AbortSignal.timeout(15000),
-        headers: {
-          'Authorization': `Bearer ${provider.apiKey}`,
-          'x-api-key': provider.apiKey,
-          ...opencodeProviderHeaders(provider),
-        },
-      })
-      return res.ok ? { ok: true } : { ok: false, error: `HTTP ${res.status}` }
+      const models = await listProviderModels(provider)
+      return { ok: true, count: models.length }
     } catch (e: unknown) {
-      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+      return { ok: false, error: e instanceof Error ? e.message : 'Ошибка подключения.' }
     }
   })
 
@@ -462,6 +433,8 @@ export function registerProviderIPC(store: Store): void {
     // Cached/custom модели. Дозаполняем статы из каталога models.dev «на лету»:
     // каталог мог расшириться после сохранения модели (новые capabilities,
     // цены, описания). Триггер — хоть один пробел в данных модели.
+    const manual = new Map(custom.map(model => [JSON.stringify([model.providerId, model.id]), model]))
+    const byId = new Map(providers.map(p => [p.id, p]))
     const modelKeys = new Set(all.map(model => JSON.stringify([model.providerId, model.id])))
     for (const m of [...cached, ...custom]) {
       if (m.providerId === GATEWAY_PROVIDER_ID) continue
@@ -477,14 +450,15 @@ export function registerProviderIPC(store: Store): void {
         || m.inputPrice === undefined || m.contextWindow === 0
       if (needsEnrich) {
         const fromCatalog = getCatalogModelCached(m.providerId, m.id)
+        const priced = getExactCatalogModel(m.providerId, m.id)
         if (fromCatalog) {
           all.push({
             ...m,
             name: m.name === m.id ? (fromCatalog.displayName ?? m.name) : m.name,
             contextWindow: m.contextWindow || fromCatalog.contextWindow,
             // Цена — только известная (hasPricing); своя цена приоритетнее.
-            inputPrice: m.inputPrice ?? (fromCatalog.hasPricing ? fromCatalog.inputPricePerM / 100 : undefined),
-            outputPrice: m.outputPrice ?? (fromCatalog.hasPricing ? fromCatalog.outputPricePerM / 100 : undefined),
+            inputPrice: m.inputPrice ?? (priced?.hasPricing ? priced.inputPricePerM / 100 : undefined),
+            outputPrice: m.outputPrice ?? (priced?.hasPricing ? priced.outputPricePerM / 100 : undefined),
             // Union capabilities: свои + свежие из каталога (без дублей).
             capabilities: [...new Set([...m.capabilities, ...(fromCatalog.capabilities ?? [])])],
             description: m.description || (fromCatalog.description ?? ''),
@@ -500,14 +474,15 @@ export function registerProviderIPC(store: Store): void {
       for (const id of (p.modelsOverride || [])) {
         if (!all.find(x => x.id === id && x.providerId === p.id)) {
           const fromCatalog = getCatalogModelCached(p.id, id)
+          const priced = getExactCatalogModel(p.id, id)
           all.push({
             id, providerId: p.id,
             name: fromCatalog?.displayName ?? id,
             contextWindow: fromCatalog?.contextWindow ?? 0,
             // Цена — только если models.dev реально отдал cost (hasPricing);
             // иначе undefined = «цена неизвестна» (не путаем с «бесплатно»).
-            inputPrice: fromCatalog?.hasPricing ? fromCatalog.inputPricePerM / 100 : undefined,
-            outputPrice: fromCatalog?.hasPricing ? fromCatalog.outputPricePerM / 100 : undefined,
+            inputPrice: priced?.hasPricing ? priced.inputPricePerM / 100 : undefined,
+            outputPrice: priced?.hasPricing ? priced.outputPricePerM / 100 : undefined,
             speed: inferSpeed(id),
             capabilities: fromCatalog?.capabilities ?? [],
             description: fromCatalog?.description ?? '',
@@ -534,8 +509,8 @@ export function registerProviderIPC(store: Store): void {
             ...m,
             contextWindow: Math.max(m.contextWindow ?? 0, fromCatalog.contextWindow),
             // Цена — только если каталог реально отдал cost; своя цена приоритетнее.
-            inputPrice: m.inputPrice ?? (fromCatalog.hasPricing ? fromCatalog.inputPricePerM / 100 : undefined),
-            outputPrice: m.outputPrice ?? (fromCatalog.hasPricing ? fromCatalog.outputPricePerM / 100 : undefined),
+            inputPrice: m.inputPrice,
+            outputPrice: m.outputPrice,
             capabilities: [...new Set([...m.capabilities, ...(fromCatalog.capabilities ?? [])])],
             description: m.description || (fromCatalog.description ?? ''),
           })
@@ -552,7 +527,24 @@ export function registerProviderIPC(store: Store): void {
     for (let i = 0; i < all.length; i++) {
       const cat = getCatalogModelCached(all[i].providerId, all[i].id)
       // Enrich every source (including builtins and fully populated old caches).
-      all[i] = mergeModelMediaMetadata(all[i], cat)
+      const model = all[i]
+      const saved = manual.get(JSON.stringify([model.providerId, model.id]))
+      const provider = byId.get(model.providerId)
+      // Old automatic custom caches may contain a different vendor's tariff.
+      // A user-entered price or an exact route price remains authoritative.
+      const exactPrice = provider?.isCustom ? getExactCatalogModel(model.providerId, model.id) : null
+      const pricedModel = provider?.isCustom ? {
+        ...model,
+        inputPrice: exactPrice?.hasPricing ? exactPrice.inputPricePerM / 100 : undefined,
+        outputPrice: exactPrice?.hasPricing ? exactPrice.outputPricePerM / 100 : undefined,
+      } : model
+      const merged = saved ? {
+        ...pricedModel, isCustom: true, name: saved.name && saved.name !== model.id ? saved.name : model.name,
+        inputPrice: saved.inputPrice ?? pricedModel.inputPrice,
+        outputPrice: saved.outputPrice ?? pricedModel.outputPrice,
+        contextWindow: saved.contextWindow || model.contextWindow,
+      } : pricedModel
+      all[i] = withAlias(mergeModelMediaMetadata(merged, cat), provider)
       if (!all[i].reasoningOptions && cat?.reasoningOptions) {
         all[i] = { ...all[i], reasoningOptions: cat.reasoningOptions }
       }
@@ -561,18 +553,42 @@ export function registerProviderIPC(store: Store): void {
     return all
   })
 
-  ipcMain.handle('models:saveCustom', (_e, model: ModelMeta) => {
+  function setAlias(providerId: string, id: string, name: string) {
+    const providers = store.get('providers', []) as Provider[]
+    const provider = providers.find(p => p.id === providerId && p.isCustom)
+    if (!provider || !id) throw new Error('Провайдер или модель не найдены.')
+    const aliases = new Map(Object.entries(provider.modelAliases ?? {}))
+    const label = name.trim().slice(0, 120)
+    if (label) aliases.set(id, label)
+    else aliases.delete(id)
+    provider.modelAliases = aliases.size ? Object.fromEntries(aliases) : undefined
+    store.set('providers', providers)
+  }
+
+  ipcMain.handle('models:setAlias', (_e, providerId: string, id: string, name: string) => {
+    setAlias(providerId, id, name)
+    notifyModelsChanged()
+  })
+
+  ipcMain.handle('models:saveCustom', (_e, model: ModelMeta, alias?: string) => {
+    if (alias?.trim()) setAlias(model.providerId, model.id, alias)
     const list = store.get('customModels', []) as ModelMeta[]
     const idx = list.findIndex(m => m.id === model.id && m.providerId === model.providerId)
     if (idx >= 0) list[idx] = { ...model, isCustom: true }
     else list.push({ ...model, isCustom: true })
     store.set('customModels', list)
+    notifyModelsChanged()
   })
 
   ipcMain.handle('models:deleteCustom', (_e, modelId: string, providerId: string) => {
     const list = (store.get('customModels', []) as ModelMeta[])
       .filter(m => !(m.id === modelId && m.providerId === providerId))
     store.set('customModels', list)
+    const provider = (store.get('providers', []) as Provider[]).find(p => p.id === providerId)
+    if (provider?.isCustom && provider.modelAliases && Object.hasOwn(provider.modelAliases, modelId)) {
+      setAlias(providerId, modelId, '')
+    }
+    notifyModelsChanged()
   })
 
   // ── Assignments ────────────────────────────────────────────────────────────

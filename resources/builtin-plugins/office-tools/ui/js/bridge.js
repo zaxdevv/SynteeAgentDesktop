@@ -11,7 +11,8 @@ const synteeBridge = (() => {
     // RPC-ответ
     if (d.rpc && pending.has(d.id)) {
       const p = pending.get(d.id); pending.delete(d.id)
-      d.ok ? p.resolve(d.result) : p.reject(new Error(d.error || 'RPC error'))
+      if (d.ok) p.resolve(d.result)
+      else p.reject(new Error(d.error || 'RPC error'))
       return
     }
     // Тема (при загрузке iframe и при смене)

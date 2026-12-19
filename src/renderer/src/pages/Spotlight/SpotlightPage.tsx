@@ -100,26 +100,19 @@ export default function SpotlightPage() {
   const [clipboardText, setClipboardText] = useState('')
 
   // ── Загрузка контекста при монтировании/показе ──────────────────────
-  const loadContext = useCallback(async () => {
-    try {
-      const [chats, activeId, hist] = await Promise.all([
-        window.syntee.chat.getAll() as Promise<ChatBrief[]>,
-        window.syntee.chat.getActive() as Promise<string | null>,
-        window.syntee.spotlight.getHistory() as Promise<string[]>,
-      ])
-      const sorted = (chats ?? [])
-        .filter(c => c && c.id)
-        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
-        .slice(0, 4)
-      setRecentChats(sorted)
-      setActiveChatId(activeId ?? null)
-      setHistory(Array.isArray(hist) ? hist : [])
-    } catch { /* ок — вне electron */ }
-
-    // Буфер обмена — через нативный IPC (работает на file://).
-    const text = (await readClipboard()) ?? ''
-    setClipboardText(text.length > 20 ? text : '')
-  }, [])
+  const loadContext = useCallback(() => Promise.all([
+    window.syntee.chat.getAll() as Promise<ChatBrief[]>,
+    window.syntee.chat.getActive() as Promise<string | null>,
+    window.syntee.spotlight.getHistory() as Promise<string[]>,
+    readClipboard().catch(() => ''),
+  ]).then(([chats, activeId, hist, text]) => {
+    const sorted = (chats ?? []).filter(chat => chat?.id)
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).slice(0, 4)
+    setRecentChats(sorted)
+    setActiveChatId(activeId ?? null)
+    setHistory(Array.isArray(hist) ? hist : [])
+    setClipboardText(text && text.length > 20 ? text : '')
+  }).catch(() => {}), [])
 
   // ── Слушатель spotlight:mode (main шлёт 'normal' / 'quick' при show) ──
   useEffect(() => {

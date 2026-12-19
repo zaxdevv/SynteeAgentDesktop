@@ -57,7 +57,7 @@ export default function OverlayPage() {
     setSelection({ x, y, width, height })
   }, [mode, startPos])
 
-  const handleMouseUp = useCallback(async (e: React.MouseEvent) => {
+  const handleMouseUp = useCallback(async () => {
     if (mode !== 'selecting' || !selection) return
     if (selection.width < 10 || selection.height < 10) {
       setMode('idle')
@@ -77,7 +77,6 @@ export default function OverlayPage() {
 
     // Захватываем экран
     try {
-      const screens = await window.syntee.overlay.getDisplays()
       const captures = await (window.syntee as any).overlay.captureScreen()
       if (!captures?.length) { setMode('idle'); return }
 

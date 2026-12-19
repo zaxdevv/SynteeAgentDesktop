@@ -92,11 +92,11 @@ const AttachmentProcessingBlock = memo(function AttachmentProcessingBlock({ resu
   useEffect(() => {
     if (hasLive) {
       wasLiveRef.current = true
-      setExpanded(true)
     } else if (wasLiveRef.current && !hasLive) {
       const t = setTimeout(() => setExpanded(false), 1500)
       return () => clearTimeout(t)
     }
+    return undefined
   }, [hasLive])
 
   // Live-прогресс
@@ -106,9 +106,7 @@ const AttachmentProcessingBlock = memo(function AttachmentProcessingBlock({ resu
 
   // Финальный результат
   const files = result.files ?? []
-  const totalFiles = files.length
   const totalProcessed = result.totalProcessed ?? 0
-  const totalErrors = result.totalErrors ?? 0
   const totalImages = result.totalImages ?? 0
 
   return (
@@ -142,7 +140,7 @@ const AttachmentProcessingBlock = memo(function AttachmentProcessingBlock({ resu
           )}
           <motion.span
             className="apb-chevron"
-            animate={{ rotate: expanded ? 0 : -90 }}
+            animate={{ rotate: expanded || hasLive ? 0 : -90 }}
             transition={{ type: 'spring', stiffness: 400, damping: 25 }}
           >
             <ChevronDown size={14} />
@@ -151,7 +149,7 @@ const AttachmentProcessingBlock = memo(function AttachmentProcessingBlock({ resu
       </div>
 
       <AnimatePresence initial={false}>
-        {expanded && (
+        {(expanded || hasLive) && (
           <motion.div
             className="apb-body"
             initial={{ height: 0, opacity: 0 }}

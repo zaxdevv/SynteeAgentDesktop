@@ -577,9 +577,7 @@ declare const synteeAPI: {
              *  Несовместимые режимы (Ask/Plan/image) main отклоняет броском —
              *  renderer показывает причину в блоке оркестрации. */
             orchestration?: import("../shared/orchestration").OrchestrationSelection;
-          /** §resume — «Продолжить» с карточки прерванного рана: план и
-           *  список сделанного. Ран стартует сразу с исполнения. */
-          orchestrationResume?: import("../shared/orchestration").OrchestrationResume;
+            orchestrationResume?: import("../shared/orchestration").OrchestrationResume;
         }) => Promise<any>;
         delete: (chatId: string) => Promise<any>;
         rename: (chatId: string, title: string) => Promise<any>;
@@ -822,7 +820,8 @@ declare const synteeAPI: {
     };
     models: {
         getAll: () => Promise<any>;
-        saveCustom: (model: unknown) => Promise<any>;
+        saveCustom: (model: unknown, alias?: string) => Promise<any>;
+        setAlias: (providerId: string, modelId: string, name: string) => Promise<any>;
         deleteCustom: (modelId: string, providerId: string) => Promise<any>;
         getAssignments: () => Promise<any>;
         setAssignment: (assignment: unknown) => Promise<any>;
@@ -833,7 +832,7 @@ declare const synteeAPI: {
         getPinned: () => Promise<any>;
         togglePin: (modelId: string, providerId: string) => Promise<any>;
     };
-    on: (channel: string, callback: (...args: unknown[]) => void) => () => Electron.IpcRenderer;
+    on: <Args extends unknown[]>(channel: string, callback: (...args: Args) => void) => () => void;
     off: (channel: string, _callback: (...args: unknown[]) => void) => void;
     once: (channel: string, callback: (...args: unknown[]) => void) => void;
     debug: {

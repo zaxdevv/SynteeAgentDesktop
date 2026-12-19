@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import type { BrandLogo } from '../../../utils/modelFormat'
 import './BrandAvatar.css'
 
@@ -25,10 +25,9 @@ export default function BrandAvatar({ logo, fallbackColor, size = 16, className 
   // Если <img> не смог загрузить logo.url (битая ссылка/провайдер iconUrl
   // недоступен) — откатываемся на цветную точку вместо нативной иконки
   // "broken image".
-  const [imgFailed, setImgFailed] = useState(false)
-  useEffect(() => { setImgFailed(false) }, [logo?.url])
+  const [failedUrl, setFailedUrl] = useState<string>()
 
-  if (!logo || (imgFailed && !logo.mono)) {
+  if (!logo || (failedUrl === logo.url && !logo.mono)) {
     return (
       <span
         className={`brand-avatar brand-avatar--dot ${className ?? ''}`}
@@ -63,7 +62,7 @@ export default function BrandAvatar({ logo, fallbackColor, size = 16, className 
       alt=""
       className={`brand-avatar brand-avatar--img ${className ?? ''}`}
       style={{ width: size, height: size }}
-      onError={() => setImgFailed(true)}
+      onError={() => setFailedUrl(logo.url)}
     />
   )
 }

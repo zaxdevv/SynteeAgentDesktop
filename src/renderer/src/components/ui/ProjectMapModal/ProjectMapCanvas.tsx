@@ -3,7 +3,7 @@
  * Переиспользует физику из Memory graph (createSimulation). Pan/zoom, drag
  * узлов, клик — выбор, двойной клик — открыть файл. Пунктир = неточное ребро.
  */
-import { useEffect, useRef, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useRef, useCallback } from 'react'
 import type { Simulation } from 'd3-force'
 import {
   createSimulation, dragNode, releaseNode, stopSimulation,
@@ -57,11 +57,13 @@ export default function ProjectMapCanvas({ nodes, links, precision, selectedId, 
   const selRef = useRef(selectedId)
   const hlRef = useRef(highlightIds)
   const precRef = useRef(precision)
-  nodesRef.current = nodes
-  linksRef.current = links
-  selRef.current = selectedId
-  hlRef.current = highlightIds
-  precRef.current = precision
+  useLayoutEffect(() => {
+    nodesRef.current = nodes
+    linksRef.current = links
+    selRef.current = selectedId
+    hlRef.current = highlightIds
+    precRef.current = precision
+  }, [nodes, links, selectedId, highlightIds, precision])
 
   const toWorld = useCallback((sx: number, sy: number) => {
     const cam = camRef.current

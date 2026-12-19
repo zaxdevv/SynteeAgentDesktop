@@ -48,6 +48,8 @@ export default function MonacoDiffEditor(props: React.ComponentProps<typeof Diff
       {...props}
       onMount={(editor, monaco) => {
         editorRef.current = editor
+        editor.getOriginalEditor().getModel()?.updateOptions({ tabSize: 2 })
+        editor.getModifiedEditor().getModel()?.updateOptions({ tabSize: 2 })
         props.onMount?.(editor, monaco)
       }}
     />

@@ -385,7 +385,7 @@ export default function SettingsPage() {
   const extPlugins = useExtensionsStore(s => s.plugins)
   const pluginSections = useMemo(() => {
     const running = selectRunningPlugins()
-    const nameById = new Map(running.map(p => [p.id, p.name]))
+    const nameById = new Map(running.map(p => [p.id, p.manifest.name]))
     return collectSettingsSections().map(s => ({
       key: `plugin:${s.pluginId}:${s.id}`,
       pluginId: s.pluginId,
@@ -689,7 +689,7 @@ export default function SettingsPage() {
               <HotkeysSection settings={settings} onSet={handleSet} />
             )}
             {section === 'agent' && (
-              <AgentSection settings={settings} onSet={handleSet} />
+              <AgentSection />
             )}
             {section === 'security' && (
               <SecuritySection settings={settings} onSet={handleSet} />
@@ -2548,7 +2548,7 @@ const HotkeysSection = memo(function HotkeysSection({ settings, onSet }: { setti
   )
 })
 
-const AgentSection = memo(function AgentSection({ settings, onSet }: { settings: Record<string, unknown>; onSet: (k: string, v: unknown) => void }) {
+const AgentSection = memo(function AgentSection() {
   const [agentSettings, setAgentSettings] = useState<SharedAgentSettings>(DEFAULT_AGENT_SETTINGS)
 
   useEffect(() => {
@@ -2909,7 +2909,7 @@ const IntegrationsSection = memo(function IntegrationsSection({ settings, onSet 
 const DataSection = memo(function DataSection({ settings, onSet, toast }: {
   settings: Record<string, unknown>
   onSet: (k: string, v: unknown) => void
-  toast: (msg: string, type?: string) => void
+  toast: (msg: string, type?: 'error' | 'info' | 'default' | 'success') => void
 }) {
   return (
     <>

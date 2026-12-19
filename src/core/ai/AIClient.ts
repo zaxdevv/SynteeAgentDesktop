@@ -9,9 +9,10 @@ import { buildReasoningParams, responsesReasoningParam } from '../../shared/reas
 import { getGatewayModelsCache } from '../tokens/gatewayModelsCache'
 import { getCatalogModel } from '../tokens/modelCatalog'
 import { getNextApiKey } from '../../shared/roundRobin'
+import { sdkBaseUrl } from '../../shared/modelEndpoint'
 import { getIdentityHeaders, isOpencodeGo, isOpencodeProvider, opencodeProviderHeaders } from '../../shared/constants'
 import { goSessionHeaders } from './opencodeGo'
-import type { Provider, ModelParams, ReasoningOptionSpec, ModelMeta } from '../../shared/types'
+import type { Provider, ModelAssignment, ModelParams, ReasoningOptionSpec, ModelMeta } from '../../shared/types'
 import { isAnthropicProvider } from './anthropicConverters'
 import { log, sleep, backoffDelay, OVERALL_TIMEOUT_MS, DEFAULT_TEMPERATURE, DEFAULT_MAX_TOKENS, extractReasoningText } from './shared'
 import { chatWithToolsAnthropic } from './anthropicNative'
@@ -212,7 +213,6 @@ export class AIClient {
   /** Wrap only SDK request creation; existing streaming/UI callbacks stay intact. */
   private observeClient<T>(client: T, providerId: string, source: string, anthropic = false, providerType?: string): T {
     // SDK create overloads return APIPromise/Stream; our call sites await them.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const sdk = client as any
     const go = isOpencodeGo(sdk.baseURL, providerId, providerType)
     // OpenRouter reports USD-denominated credit usage in usage.cost. Compatible
@@ -357,7 +357,13 @@ export class AIClient {
     if (!assignment?.providerId) return null
     const providers = this.store.get('providers') as Provider[] | undefined
     const provider = providers?.find(p => p.id === assignment.providerId && p.enabled)
-    if (!provider?.baseUrl) return null
+    if (!provider?.baseUrl) {
+      if (assignment.providerId.startsWith('custom-') || providers?.some(p => p.id === assignment.providerId && p.isCustom)) {
+        throw new Error('Провайдер модели недоступен. Проверьте подключение в настройках ИИ.')
+      }
+      return null
+    }
+    if (provider.type === 'custom' && provider.chatAuth === 'none') return { provider, apiKey: 'public' }
 
     // Syntee-Gateway: авторизация через JWT, не через статический apiKey.
     // Возвращаем маркер — реальный токен подставится в getClientForRoleAsync.
@@ -373,7 +379,10 @@ export class AIClient {
 
     // Round-robin: выбираем следующий ключ из списка
     const { key, updatedProviders } = getNextApiKey(providers || [], assignment.providerId)
-    if (!key && !localInferenceUrl(provider.baseUrl)) return null
+    if (!key && !localInferenceUrl(provider.baseUrl)) {
+      if (provider.type === 'custom') throw new Error('Укажите ключ API или выберите «Без ключа» для отправки сообщений.')
+      return null
+    }
 
     // Сохраняем обновлённый индекс в store
     if (updatedProviders !== providers) this.store.set('providers', updatedProviders)
@@ -390,6 +399,7 @@ export class AIClient {
     const providers = this.store.get('providers') as Provider[] | undefined
     const provider = providers?.find(p => p.id === providerId && p.enabled)
     if (!provider?.baseUrl) return null
+    if (provider.type === 'custom' && provider.chatAuth === 'none') return { provider, apiKey: 'public' }
     if (provider.id === 'syntee-gateway' || provider.type === 'syntee-gateway') {
       return { provider, apiKey: '__JWT__' }
     }
@@ -404,7 +414,7 @@ export class AIClient {
 
   /** Responses-API нужен модели по её провайдеру (фазовый override). */
   private usesResponsesApiForProvider(model: string, provider: Provider | undefined): boolean {
-    if (this.responsesOnlyModels.has(model)) return true
+    if (this.responsesOnlyModels.has(this.responsesRouteKey(model, provider))) return true
     return provider?.type === 'openai-codex'
   }
 
@@ -448,7 +458,7 @@ export class AIClient {
       console.log(`[AIClient] getClientForRoleAsync(${type}): no provider info, using default client`)
       return this.client
     }
-    console.log(`[AIClient] getClientForRoleAsync(${type}): provider=${info.provider.id} baseUrl=${info.provider.baseUrl}`)
+    console.log(`[AIClient] getClientForRoleAsync(${type}): provider=${info.provider.id}`)
     if (info.apiKey === '__JWT__') {
       // Worker thread не имеет доступа к electron-store/tokenStore.
       // Токен передаётся из main через workerData.gatewayToken.
@@ -495,7 +505,7 @@ export class AIClient {
     }
     return this.observeClient(new OpenAI({
       apiKey: info.apiKey,
-      baseURL: info.provider.baseUrl,
+      baseURL: sdkBaseUrl(info.provider),
       defaultHeaders: this.providerHeaders(info.provider),
       fetch: this.keyFailover.forProvider(info.provider, info.apiKey),
     }), info.provider.id, type, false, info.provider.type)
@@ -557,6 +567,16 @@ export class AIClient {
    */
   private responsesOnlyModels = new Set<string>()
 
+  private responsesRouteKey(model: string, providerOrRole: Provider | string | undefined): string {
+    let provider: Provider | undefined
+    if (typeof providerOrRole === 'string') {
+      const assignments = this.store.get('modelAssignments', []) as ModelAssignment[]
+      const id = assignments.find(item => item.role === providerOrRole)?.providerId
+      provider = (this.store.get('providers', []) as Provider[]).find(item => item.id === id)
+    } else provider = providerOrRole
+    return JSON.stringify([provider?.id ?? '', provider?.baseUrl ?? '', model])
+  }
+
   /**
    * Модели OpenCode Zen, отвечающие только через Responses API (/responses,
    * формат OpenAI Responses) — chat/completions для них отдаёт HTTP 500.
@@ -579,7 +599,7 @@ export class AIClient {
   }
 
   private usesResponsesApi(model: string, modelType: string): boolean {
-    if (this.responsesOnlyModels.has(model)) return true
+    if (this.responsesOnlyModels.has(this.responsesRouteKey(model, modelType))) return true
     // ChatGPT-подписка (Codex): chat/completions на этом бэкенде нет вообще.
     if (this.isCodexRole(modelType)) return true
     return model.startsWith('muse-spark') && this.isOpencodeRole(modelType)
@@ -643,6 +663,7 @@ export class AIClient {
           if (!thinkingStartMs) thinkingStartMs = Date.now()
           callbacks.onThinkingToken?.((event as { delta: string }).delta)
           break
+        case 'response.incomplete':
         case 'response.completed': {
           const u = (event as { response?: { usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number } } }).response?.usage
           if (u) {
@@ -712,6 +733,15 @@ export class AIClient {
     const reasoningValue = (this.store.get('reasoningValue') as string) || ''
     const reasoningExtra = buildReasoningParams(reasoningValue, this.getReasoningMeta(model, modelType))
 
+    let fullText = ''
+    let receivedOutput = false
+    const responsesCallbacks: StreamCallbacks = {
+      ...callbacks,
+      onToken: token => { receivedOutput ||= !!token; fullText += token; callbacks.onToken(token) },
+      onThinkingToken: token => { receivedOutput ||= !!token; callbacks.onThinkingToken?.(token) },
+      onUsage: usage => { receivedOutput = true; callbacks.onUsage?.(usage) },
+    }
+
     // ── Модели только с Responses API (muse-spark и runtime-выявленные) ─────
     // Известные модели идут в /responses сразу; остальные определяются
     // автоматически — авто-фоллбэком в catch ниже (completions упал → пробуем
@@ -720,21 +750,22 @@ export class AIClient {
       callbacks.onWaiting?.()
       const isCodex = this.isCodexRole(modelType)
       try {
-        const text = await this.streamViaResponses(client, model, allMessages, callbacks, signal, DEFAULT_MAX_TOKENS, reasoningExtra, isCodex)
+        const text = await this.streamViaResponses(client, model, allMessages, responsesCallbacks, signal, DEFAULT_MAX_TOKENS, reasoningExtra, isCodex)
         callbacks.onDone(text)
       } catch (err: unknown) {
         const error = err as { status?: number; name?: string; message?: string }
         if (error?.name === 'AbortError' || signal?.aborted) {
-          callbacks.onDone('')
+          callbacks.onDone(fullText)
           return
         }
+        if (receivedOutput) { callbacks.onError(new Error(error?.message || String(err))); return }
         // 401 на Codex-бэкенде = access-токен протух: форс-рефреш и один ретрай.
         if (isCodex && error?.status === 401) {
           const fresh = await refreshCodexTokenAfter401()
           if (fresh) {
             try {
               client = await this.getClientForRoleAsync(modelType)
-              const text = await this.streamViaResponses(client, model, allMessages, callbacks, signal, DEFAULT_MAX_TOKENS, reasoningExtra, true)
+              const text = await this.streamViaResponses(client, model, allMessages, responsesCallbacks, signal, DEFAULT_MAX_TOKENS, reasoningExtra, true)
               callbacks.onDone(text)
               return
             } catch (retryErr: unknown) {
@@ -752,24 +783,23 @@ export class AIClient {
 
     let attempt = 0
     let retried401 = false
-    let fullText = ''
     // Usage текущего запроса — ровно один onUsage на вызов модели (см. ниже).
     let requestUsage: ChatUsage | null = null
     const deadlineMs = Date.now() + OVERALL_TIMEOUT_MS
 
     while (attempt <= this.maxRetries) {
       try {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        if (signal?.aborted) { callbacks.onDone(fullText); return }
         callbacks.onWaiting?.()
         const stream = await (client.chat.completions.create as any)({
           model,
           messages: allMessages,
           stream: true,
           stream_options: { include_usage: true },
-          temperature: DEFAULT_TEMPERATURE,
+          temperature: temperatureOverride ?? DEFAULT_TEMPERATURE,
           max_tokens: DEFAULT_MAX_TOKENS,
           ...reasoningExtra,
-        }, { signal })
+        }, { signal, maxRetries: 0 })
 
         let thinkingStartMs = 0
         let thinkingDoneSent = false
@@ -784,6 +814,7 @@ export class AIClient {
         }
         const emitText = (text: string, thinking: boolean) => {
           if (!text) return
+          receivedOutput = true
           if (thinking) {
             if (!thinkingStartMs) thinkingStartMs = Date.now()
             callbacks.onThinkingToken?.(text)
@@ -807,14 +838,14 @@ export class AIClient {
 
           if (chunk.usage) requestUsage = mergeChatUsage(requestUsage, chunk.usage)
 
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const delta = (chunk.choices?.[0]?.delta ?? {}) as Record<string, any>
 
-          const reasoning = delta.reasoning_content ?? delta.thinking
+          const reasoning = delta.reasoning_content ?? delta.thinking ?? delta.reasoning ?? delta.reasoning_summary ?? delta.reasoning_details
           if (reasoning != null) emitText(extractReasoningText(reasoning), true)
-          if (!delta.content) continue
+          const outputText = extractReasoningText(delta.content || delta.refusal)
+          if (!outputText) continue
 
-          let text: string = pendingTag + delta.content
+          let text: string = pendingTag + outputText
           pendingTag = ''
           while (text) {
             const tag = inThinkTag ? '</think>' : '<think>'
@@ -839,14 +870,13 @@ export class AIClient {
         finishThinking()
 
         // Фоллбэк: стрим дал 0 токенов
-        if (!fullText && !signal?.aborted) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        if (!fullText && !thinkingStartMs && !requestUsage?.completionTokens && !signal?.aborted) {
           const res = await (client.chat.completions.create as any)({
             model, messages: allMessages, stream: false,
             temperature: temperatureOverride ?? DEFAULT_TEMPERATURE,
             max_tokens: DEFAULT_MAX_TOKENS,
           }, { signal })
-          fullText = res.choices[0]?.message?.content || ''
+          fullText = extractReasoningText(res.choices[0]?.message?.content || res.choices[0]?.message?.refusal)
           if (fullText) callbacks.onToken(fullText)
           const u = res.usage as { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined
           if (u?.prompt_tokens != null) {
@@ -872,6 +902,11 @@ export class AIClient {
           callbacks.onDone(fullText ?? '')
           return
         }
+        if (receivedOutput || requestUsage) {
+          if (requestUsage) callbacks.onUsage?.(requestUsage)
+          callbacks.onError(new Error('Поток прерван. Ответ уже начался, повторная отправка отключена.'))
+          return
+        }
         if (error?.status === 429) {
           const delay = backoffDelay(attempt)
           const waitSec = Math.round(delay / 1000)
@@ -881,7 +916,7 @@ export class AIClient {
             callbacks.onError(new Error(`Overall AI response wait time exceeded (${Math.round(OVERALL_TIMEOUT_MS / 1000)}s). Try again later or switch provider.`))
             return
           }
-          await sleep(delay)
+          await sleep(delay, signal)
           attempt++
           continue
         }
@@ -908,11 +943,17 @@ export class AIClient {
         if (this.isOpencodeRole(modelType) && !this.usesResponsesApi(model, modelType)
           && !signal?.aborted && this.isCompletionsUnsupported(error)) {
           try {
-            const text = await this.streamViaResponses(client, model, allMessages, callbacks, signal, DEFAULT_MAX_TOKENS, reasoningExtra)
-            this.responsesOnlyModels.add(model)
+            const text = await this.streamViaResponses(client, model, allMessages, responsesCallbacks, signal, DEFAULT_MAX_TOKENS, reasoningExtra)
+            this.responsesOnlyModels.add(this.responsesRouteKey(model, modelType))
             callbacks.onDone(text)
             return
-          } catch { /* Responses тоже не сработал — идём в обычную обработку */ }
+          } catch (fallbackError) {
+            if (signal?.aborted) { callbacks.onDone(fullText); return }
+            if (receivedOutput) {
+              callbacks.onError(fallbackError instanceof Error ? fallbackError : new Error(String(fallbackError)))
+              return
+            }
+          }
         }
         const msg = (error?.message ?? '').toLowerCase()
         const isNetwork = !error?.status || error.status >= 500 ||
@@ -926,7 +967,7 @@ export class AIClient {
             callbacks.onError(new Error(`Overall AI response wait time exceeded (${Math.round(OVERALL_TIMEOUT_MS / 1000)}s). Try again later or switch provider.`))
             return
           }
-          await sleep(delay)
+          await sleep(delay, signal)
           attempt++
           continue
         }
@@ -1032,7 +1073,7 @@ export class AIClient {
           && this.isCompletionsUnsupported(error)) {
           try {
             const text = await this.completeViaResponses(client, model, messages, systemPrompt, opts?.maxTokens, reasoningExtra)
-            this.responsesOnlyModels.add(model)
+            this.responsesOnlyModels.add(this.responsesRouteKey(model, modelType))
             return text
           } catch { /* Responses тоже не сработал — идём в обычную обработку */ }
         }
@@ -1155,7 +1196,6 @@ export class AIClient {
       onToolCallStarted?: (index: number, toolName: string) => void
     },
   ): Promise<{ content: string; tool_calls?: unknown[]; reasoning?: string; hadStreamedTokens?: boolean; thinking_blocks?: Array<{ thinking: string; signature: string }> }> {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     type AnyItem = Record<string, any>
 
     // 1. System-сообщение → instructions, остальное → items
@@ -1216,7 +1256,6 @@ export class AIClient {
       }))
 
     // 3. Стрим (input — гетерогенные items, типизируем свободно)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const stream = await (client.responses.create as any)({
       model,
       instructions: typeof systemMsg?.content === 'string' ? systemMsg.content : undefined,
@@ -1276,6 +1315,7 @@ export class AIClient {
           if (entry) entry.call.arguments += (event as AnyItem).delta ?? ''
           break
         }
+        case 'response.incomplete':
         case 'response.completed': {
           const usage = (event as AnyItem).response?.usage
           if (usage?.input_tokens != null) {
@@ -1496,7 +1536,8 @@ export class AIClient {
     let client = providerInfo
       ? this.observeClient(new OpenAI({
           apiKey: isGateway ? gatewayToken! : isCodex ? codexToken! : providerInfo.apiKey,
-          baseURL: providerInfo.provider.baseUrl,
+          baseURL: sdkBaseUrl(providerInfo.provider),
+          ...(providerInfo.provider.type === 'custom' ? { maxRetries: 0 } : {}),
           defaultHeaders: isCodex
             ? { ...this.identityHeaders(), ...codexHeaderExtras }
             : this.providerHeaders(providerInfo.provider),
@@ -1506,19 +1547,26 @@ export class AIClient {
       : this.client
     reportContextEstimate()
 
+    let receivedOutput = false
+    const responsesCallbacks = {
+      onToken: (token: string) => { receivedOutput ||= !!token; onToken?.(token) },
+      onThinkingToken: (token: string) => { receivedOutput ||= !!token; onThinkingToken?.(token) },
+      onThinkingDone,
+      onUsage: (...usage: Parameters<NonNullable<typeof onUsage>>) => { receivedOutput = true; onUsage?.(...usage) },
+      onToolCallStarted: (index: number, name: string) => { receivedOutput = true; onToolCallStarted?.(index, name) },
+    }
+
     // ── Модели только с Responses API (muse-spark и runtime-выявленные) ─────
     // Известные модели идут в /responses сразу; остальные — авто-фоллбэком
     // в catch ниже (completions упал → пробуем Responses → запоминаем).
     if (responsesApi) {
-      const viaResponses = () => this.chatWithToolsViaResponses(client, model, messages, tools, signal, maxTokens, reasoningExtra, isCodex, {
-        onToken, onUsage, onThinkingToken, onThinkingDone, onToolCallStarted,
-      })
+      const viaResponses = () => this.chatWithToolsViaResponses(client, model, messages, tools, signal, maxTokens, reasoningExtra, isCodex, responsesCallbacks)
       if (!isCodex) return viaResponses()
       try {
         return await viaResponses()
       } catch (err: unknown) {
         // 401 на Codex-бэкенде = access-токен протух: форс-рефреш и один ретрай.
-        if ((err as { status?: number })?.status !== 401) throw err
+        if (receivedOutput || signal?.aborted || (err as { status?: number })?.status !== 401) throw err
         const fresh = await refreshCodexTokenAfter401()
         if (!fresh) throw new Error('ChatGPT-сессия истекла — подключите подписку заново (Настройки → ИИ и модели).')
         setCodexToken(fresh)
@@ -1544,11 +1592,10 @@ export class AIClient {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
       try {
         console.log('[AIClient] chatWithTools: model=%s attempt=%d/%d messages=%d tools=%d', model, attempt + 1, maxAttempts, messages.length, tools.length)
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const stream = await (client.chat.completions.create as any)({
           model,
           messages,
-          ...(local && !tools.length ? {} : { tools, tool_choice: 'auto' }),
+          ...(tools.length ? { tools, tool_choice: 'auto' } : {}),
           stream: true,
           stream_options: { include_usage: true },
           ...this.promptCacheKeyParam(providerInfo?.provider, model),
@@ -1581,29 +1628,33 @@ export class AIClient {
           if (!delta) continue
 
           // Keep the text once, without retaining every individual chunk.
-          if (delta.content) {
-            content += delta.content
+          const outputText = extractReasoningText(delta.content || delta.refusal)
+          if (outputText) {
+            receivedOutput = true
+            content += outputText
             if (!hasToolCalls) {
               streamedText = true
-              onToken?.(delta.content)
+              onToken?.(outputText)
             }
           }
 
           // Reasoning токены — стримим в реальном времени
-          const rTok = delta.reasoning_content ?? delta.thinking ?? delta.reasoning_summary
+          const rTok = delta.reasoning_content ?? delta.thinking ?? delta.reasoning ?? delta.reasoning_summary ?? delta.reasoning_details
           const reasoningChunk = extractReasoningText(rTok)
           if (reasoningChunk) {
+            receivedOutput = true
             if (!thinkingStartMs) thinkingStartMs = Date.now()
             reasoning += reasoningChunk
             onThinkingToken?.(reasoningChunk)
-          } else if (thinkingStartMs && !thinkingDoneSent && (delta.content || delta.tool_calls)) {
+          } else if (thinkingStartMs && !thinkingDoneSent && (outputText || delta.tool_calls?.length)) {
             // Reasoning закончился, пошёл контент или tool_calls
             thinkingDoneSent = true
             onThinkingDone?.(Date.now() - thinkingStartMs)
           }
 
           // Tool call чанки — собираем по index
-          if (delta.tool_calls) {
+          if (delta.tool_calls?.length) {
+            receivedOutput = true
             hasToolCalls = true
             for (const tc of delta.tool_calls) {
               const idx = tc.index ?? 0
@@ -1672,6 +1723,12 @@ export class AIClient {
           }
           throw err
         }
+        if (receivedOutput || usageOfRequest) {
+          if (usageOfRequest) {
+            onUsage?.(usageOfRequest.promptTokens, usageOfRequest.completionTokens, usageOfRequest.cacheReadTokens, usageOfRequest.cacheWriteTokens)
+          }
+          throw err
+        }
         const errMsg = error?.message ?? String(err)
         const errLower = errMsg.toLowerCase()
         // ── Авто-фоллбэк на Responses API (только opencode-провайдеры) ──────
@@ -1684,12 +1741,11 @@ export class AIClient {
           && this.isCompletionsUnsupported({ status: realStatus || undefined, message: errMsg })) {
           try {
             log('[AIClient] completions не поддерживается (model=%s) — авто-фоллбэк на Responses API', model)
-            const result = await this.chatWithToolsViaResponses(client, model, messages, tools, signal, maxTokens, reasoningExtra, isCodex, {
-              onToken, onUsage, onThinkingToken, onThinkingDone, onToolCallStarted,
-            })
-            this.responsesOnlyModels.add(model)
+            const result = await this.chatWithToolsViaResponses(client, model, messages, tools, signal, maxTokens, reasoningExtra, isCodex, responsesCallbacks)
+            this.responsesOnlyModels.add(this.responsesRouteKey(model, providerInfo?.provider))
             return result
           } catch (fbErr: unknown) {
+            if (receivedOutput || signal?.aborted) throw fbErr
             log('[AIClient] Responses-фоллбэк тоже не сработал (model=%s): %s', model,
               (fbErr as Error)?.message ?? String(fbErr))
           }
@@ -1716,7 +1772,7 @@ export class AIClient {
           if (Date.now() >= deadlineMs) {
             throw new Error(`Overall AI response wait time exceeded (${Math.round(OVERALL_TIMEOUT_MS / 1000)}s). Try again later or switch provider.`)
           }
-          await sleep(delay)
+          await sleep(delay, signal)
           attempt++
           continue
         }
@@ -1760,7 +1816,7 @@ export class AIClient {
           if (Date.now() >= deadlineMs) {
             throw new Error(`Overall AI response wait time exceeded (${Math.round(OVERALL_TIMEOUT_MS / 1000)}s). Try again later or switch provider.`)
           }
-          await sleep(delay)
+          await sleep(delay, signal)
           attempt++
           continue
         }

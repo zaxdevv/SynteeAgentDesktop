@@ -1,7 +1,6 @@
 // remark plugin: парсит :::note/:::tip/:::warning/:::danger блоки
 import type { Plugin } from 'unified'
 import type { Root, Paragraph, Text, BlockContent } from 'mdast'
-import { visit } from 'unist-util-visit'
 
 export interface AdmonitionNode {
   type: 'admonition'

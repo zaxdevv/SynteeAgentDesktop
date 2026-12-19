@@ -1,5 +1,6 @@
 import type { Provider } from '../../shared/types'
 import { providerApiKeys } from '../../shared/roundRobin'
+import { customChatFetch } from './customChat'
 
 const RATE_LIMIT_COOLDOWN_MS = 30_000
 const KEY_COOLDOWN_MS = 15 * 60_000
@@ -7,12 +8,15 @@ const KEY_ERROR = /\b(?:insufficient[\s_-]+quota|(?:token|api[\s_-]*key|quota|cr
 
 export class KeyFailover {
   private readonly cooldowns = new Map<string, number>()
+  private readonly unsupported = new Set<string>()
 
   constructor(private readonly send: typeof fetch = globalThis.fetch.bind(globalThis), private readonly now = Date.now) {}
 
   forProvider(provider: Provider, preferredKey: string): typeof fetch | undefined {
     const keys = providerApiKeys(provider)
-    if (keys.length < 2 || provider.anonymous) return undefined
+    const custom = provider.type === 'custom' ? customChatFetch(provider, this.send, this.unsupported) : undefined
+    if (keys.length < 2 || provider.anonymous || provider.chatAuth === 'none') return custom
+    const send = custom ?? this.send
     const origin = new URL(provider.baseUrl).origin
     const index = Math.max(0, keys.indexOf(preferredKey))
     const ordered = [...keys.slice(index), ...keys.slice(0, index)]
@@ -22,7 +26,7 @@ export class KeyFailover {
       // The SDK supplies URL + replayable JSON. Never retry a consumed body,
       // change a different origin's authorization, or replay an accepted stream.
       if (input instanceof Request || new URL(input).origin !== origin
-        || (init?.body != null && typeof init.body !== 'string')) return this.send(input, init)
+        || (init?.body != null && typeof init.body !== 'string')) return send(input, init)
       const now = this.now()
       for (const [id, expires] of this.cooldowns) {
         if (expires <= now) this.cooldowns.delete(id)
@@ -35,7 +39,7 @@ export class KeyFailover {
         if (response) void response.body?.cancel().catch(() => {})
         const headers = new Headers(init?.headers)
         headers.set('Authorization', `Bearer ${key}`)
-        response = await this.send(input, { ...init, headers })
+        response = await send(input, { ...init, headers })
         if (response.ok) {
           const error = await streamingJsonKeyError(response, init?.body)
           if (!error) return response

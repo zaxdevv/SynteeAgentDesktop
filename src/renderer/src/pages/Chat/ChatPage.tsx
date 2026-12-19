@@ -1165,7 +1165,7 @@ const chatId = compactingCurrentChatIdRef.current
   // Selection reply — выделил текст в чате → popup с кнопкой Reply
   useEffect(() => {
     let lastFireTime = 0
-    const handleMouseUp = (e: MouseEvent) => {
+const handleMouseUp = () => {
       // ChatPage keep-alive — игнорируем выделение, пока чат не активен.
       if (useNavStore.getState().mainPage !== 'chat') return
       const now = Date.now()
@@ -1746,6 +1746,24 @@ const chatId = compactingCurrentChatIdRef.current
     // Снапшот выбора на момент клика: дальше пользователь может менять блок,
     // а отправка уходит ровно с тем, что видно сейчас.
     const orchestrationToSend: OrchestrationSelection | undefined = activeOrchestration ?? undefined
+    // ChatInput clears optimistically. Restore only that draft, never a command
+    // injected by a plugin or text the user entered while IPC was pending.
+    const submittedDraft = draftRef.current.trim() === raw ? draftRef.current : ''
+    const submittedAttachments = [...draftAttachmentsRef.current]
+    let targetChatId = currentChatId
+    let accepted = false
+    const restoreDraft = () => {
+      if (accepted || orchestrationToSend || !submittedDraft || draftRef.current) return
+      if (useChatStore.getState().currentChatId !== targetChatId) return
+      draftRef.current = submittedDraft
+      setDraft(submittedDraft)
+      setDraftLive(submittedDraft)
+      if (targetChatId && !isIncognito) {
+        if (draftSaveTimerRef.current) clearTimeout(draftSaveTimerRef.current)
+        draftSaveTimerRef.current = null
+        void window.syntee.chat.setDraft(targetChatId, submittedDraft).catch(() => {})
+      }
+    }
 
     // При отправке сообщения — принудительно закрепляем автоскролл.
     // Пользователь ожидает увидеть своё сообщение и ответ, даже если до этого
@@ -1886,15 +1904,7 @@ const chatId = compactingCurrentChatIdRef.current
           const all: Chat[] = await window.syntee.chat.getAll()
           setChats(all)
           setCurrentChat(result.chatId)
-        if (result.messages) {
-          setMessages(result.messages)
-          // Скроллим к divider'у (он в середине ленты, не внизу), чтобы
-          // пользователь увидел результат сжатия. useEffect ниже найдёт
-          // индекс по id и вызовет virtualizer.scrollToIndex(center).
-          if (result.stats?.dividerMessageId) {
-            pendingScrollToDividerRef.current = result.stats.dividerMessageId
-          }
-        }
+          if (result.messages) setMessages(result.messages)
           toast(`Чат форкнут: ${result.title ?? 'новый чат'}`, 'success')
         }
       } catch (e) {
@@ -2028,7 +2038,7 @@ const chatId = compactingCurrentChatIdRef.current
       let pid = activeProjectId
       if (!pid && !isGoalCommand) {
         const picked = await window.syntee.projects.pickWorkdir()
-        if (!picked) return
+        if (!picked) { restoreDraft(); return }
         const project: Project = await window.syntee.projects.create(picked)
         const allProjects: Project[] = await window.syntee.projects.getAll()
         setProjects(allProjects)
@@ -2037,6 +2047,7 @@ const chatId = compactingCurrentChatIdRef.current
       }
       const chat: Chat = await window.syntee.chat.create(isIncognito, activeMode, pid ?? undefined)
       chatId = chat.id
+      targetChatId = chatId
       setCurrentChat(chatId)
       setMessages([])
       const all: Chat[] = await window.syntee.chat.getAll()
@@ -2142,7 +2153,7 @@ const chatId = compactingCurrentChatIdRef.current
         }
       }
     }
-    const mergedAttachments = [...draftAttachmentsRef.current, ...replyAttachments]
+    const mergedAttachments = [...submittedAttachments, ...replyAttachments]
 
     const userMsg: Message = {
       id: uuid(), chatId,
@@ -2173,7 +2184,7 @@ const chatId = compactingCurrentChatIdRef.current
               en: hook.reason ? `Orchestration rejected by a plugin: ${hook.reason}` : 'Orchestration rejected by a plugin',
             })
           } else {
-            handleDraftChange(raw)
+            restoreDraft()
           }
           toast(hook.reason ? `Отправка отклонена плагином: ${hook.reason}` : 'Отправка отклонена плагином', 'error')
           return
@@ -2186,27 +2197,8 @@ const chatId = compactingCurrentChatIdRef.current
       }
     }
 
-    // Реплаи считаем «израсходованными» только здесь — после beforeSend-хука:
-    // если плагин отклонил отправку (early return выше), чипы реплаев
-    // остаются в инпуте и пользователь не теряет контекст.
-    setReplyTo([])
-
-    // Копия вложений для отправки — очистим draft до await, чтобы UI сразу
-    // обновился (чипы пропадут из инпута). main-процесс получит их в params.
-    // mergedAttachments = draft + вложения реплайнутых сообщений (source:'reply').
+    // Keep chips until chat:send accepts the request, including queued messages.
     const attachmentsToSend = mergedAttachments
-    // One-turn оркестрация: чипы снимаем только после принятой отправки
-    // (см. ниже) — при отказе пользователь не теряет вложения.
-    if (!isIncognito && chatId && !orchestrationToSend) {
-      setDraftAttachments([])
-      draftAttachmentsRef.current = []
-      window.syntee.draft.clearAttachments(chatId).catch(() => {})
-      // ВНИМАНИЕ: cleanupOrphans здесь вызывать НЕЛЬЗЯ. IPC из renderer
-      // обрабатываются в main строго по порядку (FIFO) — очистка выполнится
-      // ДО того, как chat:send сохранит user-сообщение с путями вложений в
-      // БД, и свежие файлы будут удалены как «сироты». Очистка выполняется
-      // в main (runChatSend) сразу после saveMessage(userMsg).
-    }
 
     // Отправляем запрос. Если в чате уже идёт генерация — main поставит
     // в очередь и вернёт { queued: true }. В этом случае НЕ добавляем
@@ -2257,6 +2249,7 @@ const chatId = compactingCurrentChatIdRef.current
     let result: { queued?: boolean; assistantMsgId?: string }
     try {
       result = await window.syntee.chat.send(sendParams)
+      accepted = true
     } catch (e) {
       // Отказ старта: показываем причину в блоке оркестрации (черновик и
       // вложения не тронуты — ChatInput их в этом режиме не чистит).
@@ -2270,29 +2263,26 @@ const chatId = compactingCurrentChatIdRef.current
       throw e
     }
 
-    // Принятая отправка — снимаем АКТИВНЫЙ one-turn выбор и чистим поле/чипы.
-    // Запомненный выбор чата (settings['orchestrationByChat']) НЕ удаляем: блок
-    // просто закрывается, а следующий /orchestrate в этом чате поднимет тот же
-    // выбор — включая модель и уровень мышления.
-    if (orchestrationToSend) {
-      // Сверяемся с ЖИВЫМ чатом: пока шёл IPC, пользователь мог переключиться
-      // или создать другой чат. Тогда setOrchestration/очистка черновика
-      // относятся уже к ДРУГОМУ чату — трогать их нельзя (иначе снесём новый
-      // текст/вложения и закроем блок в новом чате).
-      const stillHere = currentChatIdRef.current === chatId
-      if (stillHere) {
+    if (useChatStore.getState().currentChatId === chatId) {
+      if (replyTo.length) {
+        const sentReplyIds = new Set(replyTo.map(r => r.id))
+        setReplyTo(current => current.filter(r => !sentReplyIds.has(r.id)))
+      }
+      if (orchestrationToSend) {
         setOrchestration(null)
         setOrchestrationIssue(null)
-        // Текст не тронут — снимаем его; начал печатать заново — оставляем.
         if (draftRef.current.trim() === raw) setDraftClearToken(t => t + 1)
-        if (!isIncognito && chatId) {
-          // Снимаем только отправленные чипы: добавленные после клика остаются.
-          const sentIds = new Set(attachmentsToSend.map(a => a.id))
-          const left = draftAttachmentsRef.current.filter(a => !sentIds.has(a.id))
-          setDraftAttachments(left)
-          draftAttachmentsRef.current = left
-          if (left.length === 0) window.syntee.draft.clearAttachments(chatId).catch(() => {})
-          else window.syntee.draft.setAttachments(chatId, left).catch(() => {})
+      }
+      if (submittedAttachments.length) {
+        const sentIds = new Set(submittedAttachments.map(a => a.id))
+        const left = draftAttachmentsRef.current.filter(a => !sentIds.has(a.id))
+        setDraftAttachments(left)
+        draftAttachmentsRef.current = left
+        if (!isIncognito) {
+          if (attachmentsSaveTimerRef.current) clearTimeout(attachmentsSaveTimerRef.current)
+          attachmentsSaveTimerRef.current = null
+          if (!left.length) void window.syntee.draft.clearAttachments(chatId).catch(() => {})
+          else void window.syntee.draft.setAttachments(chatId, left).catch(() => {})
         }
       }
     }
@@ -2339,10 +2329,11 @@ const chatId = compactingCurrentChatIdRef.current
     // data-значения (режимы, replyTo, customCommands) — во время стриминга
     // ссылка handleSend стабильна, memo ChatInput не пробивается.
     } catch (e) {
+      restoreDraft()
       if (isGoalCommand) toast('Не удалось запустить цель: ' + String(e), 'error')
-      else throw e
+      else if (!orchestrationToSend) toast('Не удалось отправить сообщение. ' + String((e as Error)?.message ?? e), 'error')
     } finally { if (isGoalCommand) goalActionRef.current = false }
-  }, [customCommands, currentChatId, activeProjectId, isIncognito, activeMode, planningMode, askMode, imageMode, replyTo, toast, setMessages, setChats, setCurrentChat, setProjects, setActiveProject, addMessage, pinAutoscroll, handleDraftChange, applyGoal, stopChatRun, orchestration, handleOrchestrationActivate])
+  }, [customCommands, currentChatId, activeProjectId, isIncognito, activeMode, planningMode, askMode, imageMode, replyTo, toast, setMessages, setChats, setCurrentChat, setProjects, setActiveProject, addMessage, pinAutoscroll, applyGoal, stopChatRun, orchestration, handleOrchestrationActivate])
 
   /**
    * «Продолжить» с карточки прерванного рана.

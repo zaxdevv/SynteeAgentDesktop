@@ -14,7 +14,7 @@ import './FileEditorPane.css'
 // ── Reveal на строку (клик по src/foo.ts:42 в сообщении) ────────────────
 // Скроллит к строке, ставит туда каретку и подсвечивает диапазон (:42-58).
 // Один декорейшен-коллекшен на таб — старая подсветка снимается автоматически.
-let revealDecorations: { editor: unknown; decorations: { dispose(): void } } | null = null
+let revealDecorations: { editor: unknown; decorations: monaco.editor.IEditorDecorationsCollection } | null = null
 
 function applyReveal(
   editor: import('monaco-editor').editor.IStandaloneCodeEditor,
@@ -28,7 +28,7 @@ function applyReveal(
     editor.focus()
   } catch { /* редактор ещё монтируется */ }
   try {
-    revealDecorations?.decorations.dispose()
+    revealDecorations?.decorations.clear()
     revealDecorations = {
       editor,
       decorations: editor.createDecorationsCollection([
@@ -294,7 +294,6 @@ export default function FileEditorPane({ tab, treeOpen, onToggleTree }: FileEdit
               automaticLayout: true,
               scrollBeyondLastLine: false,
               wordWrap: 'on',
-              tabSize: 2,
               lineNumbers: 'on',
               renderSideBySide: true,
               padding: { top: 8, bottom: 8 },

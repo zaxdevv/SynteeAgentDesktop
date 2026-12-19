@@ -74,7 +74,7 @@ function detectTransport(entry: McpJsonEntry): McpTransport {
  * Каждый вызов перечитывает оба файла с диска (они небольшие).
  */
 export function loadAllServers(
-  store: Store,
+  _store: Store,
   projectWorkdir?: string,
   projectId?: string,
 ): McpServerConfig[] {

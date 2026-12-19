@@ -48,8 +48,10 @@ function persist(vars: StoredVar[]): void {
 }
 
 function toMeta(v: StoredVar): ProtectedVarMeta {
-  const { valueEnc: _valueEnc, ...meta } = v
-  return meta
+  return {
+    id: v.id, key: v.key, description: v.description, group: v.group,
+    linkedIds: v.linkedIds, enabled: v.enabled, createdAt: v.createdAt, updatedAt: v.updatedAt,
+  }
 }
 
 /** All vars as metadata (renderer-safe, no values). */
@@ -79,8 +81,7 @@ export function saveVar(input: ProtectedVarSaveInput): ProtectedVarMeta {
   if (input.id) {
     const existing = vars.find(v => v.id === input.id)
     if (!existing) throw new Error('Переменная не найдена')
-    const valueProvided = typeof input.value === 'string' && input.value.length > 0
-    if (valueProvided) {
+    if (typeof input.value === 'string' && input.value.length > 0) {
       if (!canEncrypt()) throw new Error('Шифрование недоступно в этой системе (safeStorage)')
       existing.valueEnc = safeStorage.encryptString(input.value).toString('base64')
     }
@@ -118,11 +119,9 @@ export function deleteVar(id: string): boolean {
   const idx = vars.findIndex(v => v.id === id)
   if (idx === -1) return false
   vars.splice(idx, 1)
-  let changed = false
   for (const v of vars) {
     if (v.linkedIds.includes(id)) {
       v.linkedIds = v.linkedIds.filter(l => l !== id)
-      changed = true
     }
   }
   persist(vars)

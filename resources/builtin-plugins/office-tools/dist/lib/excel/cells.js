@@ -41,7 +41,7 @@ function rangeToString(r) {
   return numToLetters(r.c1) + r.r1 + ':' + numToLetters(r.c2) + r.r2
 }
 
-const DATE_STR_RE = /^(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4})$/ // dd.mm.yyyy
+const DATE_STR_RE = /^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/ // dd.mm.yyyy
 
 /** Парсинг даты-строки: dd.mm.yyyy (или ISO) → Date (UTC-полдень) | null */
 function parseDateStr(s) {

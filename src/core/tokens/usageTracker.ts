@@ -39,6 +39,13 @@ const MESSAGE_TOKEN_CACHE_MAX_BYTES = 8 * 1024 * 1024
 let _messageTokenCacheBytes = 0
 const _utf8Encoder = new TextEncoder()
 
+/** Streaming fragments are one-shot and should not evict cached prompts or retain private reasoning. */
+export function estimateStreamTokens(text: string): number {
+  if (!text) return 0
+  try { return getEncoder().encode(text, [], ['all']).length }
+  catch { return Math.ceil(text.length / 3.5) }
+}
+
 /** Exact-text LRU. UTF-8 byte accounting bounds retained text independently of entry count. */
 export function estimateTokens(text: string): number {
   if (!text) return 0
@@ -48,14 +55,7 @@ export function estimateTokens(text: string): number {
     _tokenCache.set(text, cached)
     return cached.tokens
   }
-  let result: number
-  try {
-    // Treat special-token spellings as ordinary text. Token counting must not
-    // throw (or use an approximate fallback) when user content contains them.
-    result = getEncoder().encode(text, [], ['all']).length
-  } catch {
-    result = Math.ceil(text.length / 3.5)
-  }
+  const result = estimateStreamTokens(text)
   const bytes = _utf8Encoder.encode(text).byteLength
   if (bytes <= TOKEN_CACHE_MAX_BYTES) {
     while (_tokenCache.size >= TOKEN_CACHE_MAX_ENTRIES || _tokenCacheBytes + bytes > TOKEN_CACHE_MAX_BYTES) {

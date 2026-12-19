@@ -61,6 +61,8 @@ function fixture(options = {}) {
   vm.runInNewContext(source, {
     exports, process, console, Buffer, AbortController, AbortSignal, setTimeout, clearTimeout, setInterval, clearInterval,
     require: name => {
+      if (name.endsWith('/decisionClient')) return { decisionClient: { configure() {} } }
+      if (name.endsWith('/decision')) return { normalizeDecisionSettings: value => value }
       if (name === 'child_process') return { spawn }
       if (name === 'fs') return { existsSync: () => false }
       if (name === 'electron') return { app: { getAppPath: () => '/fixture' }, webContents: { getAllWebContents: () => [] } }

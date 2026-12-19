@@ -2,7 +2,7 @@ import { useEffect } from 'react'
 import { IPC_EVENTS } from '../../../shared/constants'
 import type { Message } from '../../../shared/types'
 import { useChatStore } from '../store/chat.store'
-import { buffers, getBuf, liveSet, liveClear, isSideChat, sideParent, isAuxWindow, promoteMsgId, scheduleFlush, clearBufTimers } from './chatRunRuntime'
+import { buffers, getBuf, liveSet, liveClear, isSideChat, sideParent, isAuxWindow, promoteMsgId, scheduleFlush } from './chatRunRuntime'
 
 /**
  * Обработка стриминга токенов ответа: CHAT_STREAM_TOKEN (текст + reasoning),
@@ -14,22 +14,27 @@ export function useStreamHandler() {
 
     // CHAT_STREAM_TOKEN — токены ответа и reasoning
     const offToken = window.syntee.on(IPC_EVENTS.CHAT_STREAM_TOKEN, (data: {
-      chatId: string; msgId: string; token?: string
+      chatId: string; msgId: string; token?: string; speed?: number
       thinkingToken?: string; thinkingDone?: boolean; thinkingMs?: number
     }) => {
-      if (!data || !data.chatId) return
+      if (!data?.chatId || !data.msgId) return
       const buf = getBuf(data.chatId)
-      buf.streamMsgId = data.msgId
+      if (buf.streamMsgId && buf.streamMsgId !== 'streaming-pending' && buf.streamMsgId !== data.msgId) return
+      if (buf.streamMsgId !== data.msgId) promoteMsgId(data.chatId, data.msgId)
+      if (typeof data.speed === 'number' && Number.isFinite(data.speed) && data.speed > 0) {
+        buf.pendingSpeed = { rate: data.speed, at: performance.now() }
+      }
+      if ((data.thinkingToken || data.token) && (buf.retry || buf.lastError)) {
+        buf.retry = null
+        buf.lastError = null
+        liveSet(data.chatId, { retry: null, lastError: null })
+      }
 
       if (data.thinkingToken) {
         const tok = typeof data.thinkingToken === 'string' ? data.thinkingToken : String(data.thinkingToken ?? '')
         buf.thinkingBuf += tok
         const wasLive = buf.isThinkingLive
         buf.isThinkingLive = true
-        // Промоут msgId один раз (thinking приходит раньше text).
-        if (buf.streamMsgId === 'streaming-pending') {
-          promoteMsgId(data.chatId, data.msgId)
-        }
         // Пушим isThinkingLive=true в store на каждом переходе false → true,
         // а не только при первом промоуте msgId. Иначе в agent-режиме (тулы,
         // итерации) после первого thinkingDone флаг остаётся false в store,
@@ -50,18 +55,6 @@ export function useStreamHandler() {
         return
       }
       if (data.token) {
-        // Промоут msgId один раз (только при первом text-токене).
-        if (buf.streamMsgId === 'streaming-pending') {
-          promoteMsgId(data.chatId, data.msgId)
-        }
-        // Пришли новые токены — ретрай/ошибка больше не актуальны,
-        // сбрасываем чтобы индикатор не показывал «повтор 3/5» после
-        // успешного восстановления.
-        if (buf.retry || buf.lastError) {
-          buf.retry = null
-          buf.lastError = null
-          liveSet(data.chatId, { retry: null, lastError: null })
-        }
         buf.tokenBuf += data.token
         scheduleFlush(data.chatId)
       }

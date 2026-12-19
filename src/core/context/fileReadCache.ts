@@ -59,11 +59,7 @@ export function getFileCacheSnapshot(chatId: string): Record<string, FileCacheEn
   const m = cache.get(chatId)
   if (!m || m.size === 0) return {}
   touchChat(chatId, m)
-  const result: Record<string, FileCacheEntry> = {}
-  for (const [path, entry] of m) {
-    result[path] = entry
-  }
-  return result
+  return Object.fromEntries([...m].map(([path, entry]) => [path, { ...entry }]))
 }
 
 /**
@@ -74,7 +70,11 @@ export function mergeFileCache(chatId: string, updates: Record<string, FileCache
   if (!updates || Object.keys(updates).length === 0) return
   const m = getOrCreateChatMap(chatId)
   for (const [path, entry] of Object.entries(updates)) {
-    m.set(path, entry)
+    if (!entry || typeof entry.output !== 'string'
+      || !Number.isFinite(entry.cachedAt) || !Number.isFinite(entry.mtimeMs)
+      || !Number.isFinite(entry.size) || entry.size < 0
+      || Buffer.byteLength(entry.output, 'utf8') > MAX_TOTAL_BYTES_PER_CHAT) continue
+    m.set(path, { ...entry })
   }
   evictIfNeeded(m)
   touchChat(chatId, m)
@@ -95,18 +95,18 @@ export function clearFileCache(chatId: string): void {
 function evictIfNeeded(m: Map<string, FileCacheEntry>): void {
   if (m.size <= MAX_ENTRIES_PER_CHAT) {
     let totalBytes = 0
-    for (const entry of m.values()) totalBytes += entry.output.length
+    for (const entry of m.values()) totalBytes += Buffer.byteLength(entry.output, 'utf8')
     if (totalBytes <= MAX_TOTAL_BYTES_PER_CHAT) return
   }
 
   // Сортируем по cachedAt (возрастание), удаляем самые старые пока не уложимся
   const entries = Array.from(m.entries()).sort((a, b) => a[1].cachedAt - b[1].cachedAt)
   let totalBytes = 0
-  for (const entry of m.values()) totalBytes += entry.output.length
+  for (const entry of m.values()) totalBytes += Buffer.byteLength(entry.output, 'utf8')
 
   for (const [path, entry] of entries) {
     if (m.size <= MAX_ENTRIES_PER_CHAT && totalBytes <= MAX_TOTAL_BYTES_PER_CHAT) break
-    totalBytes -= entry.output.length
+    totalBytes -= Buffer.byteLength(entry.output, 'utf8')
     m.delete(path)
   }
 }

@@ -12,7 +12,7 @@
  */
 import './PluginSidebarSlots.css'
 import { motion } from 'framer-motion'
-import AppIcon from '../AppIcon/AppIcon'
+import AppIcon, { resolveIconName } from '../AppIcon/AppIcon'
 import { useExtensionsStore } from '../../../store/extensions.store'
 import { usePluginPanelStore } from '../../../store/pluginPanel.store'
 import { useToast } from '../Toast/Toast'
@@ -105,7 +105,7 @@ export default function PluginSidebarSlots(): JSX.Element | null {
           whileHover={{ scale: 1.04 }}
           whileTap={{ scale: 0.96 }}
         >
-          <AppIcon name={c.icon || 'puzzle'} size="xs" />
+          <AppIcon name={resolveIconName(c.icon)} size="xs" />
           <span className="plugin-slot-btn-label">{c.label}</span>
         </motion.button>
       ))}

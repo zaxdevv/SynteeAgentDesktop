@@ -64,14 +64,16 @@ export function resolveToolPath(p: string, workdir?: string): string {
 // Покрывает: SGR (цвета), CSI cursor/erase, OSC, простые escape (\r, \b).
 export function stripAnsi(text: string): string {
   if (!text) return text
-  // eslint-disable-next-line no-control-regex
   return text
     // CSI sequences: ESC [ ... letter  (цвета, курсор, очистка строк/экрана)
+    // eslint-disable-next-line no-control-regex -- Literal ESC is the terminal control sequence introducer.
     .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
     // OSC sequences: ESC ] ... BEL/ST  (заголовок окна и т.п.)
+    // eslint-disable-next-line no-control-regex -- Strip OSC including its BEL or ESC terminator.
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     // Прочие ESC-коды: ESC + один символ (например \x1b=, \x1b>)
     // Исключаем [ и ] чтобы не матчить CSI/OSC (уже обработаны выше).
+    // eslint-disable-next-line no-control-regex -- Strip the remaining single-character ESC controls.
     .replace(/\x1b[^[\]]/g, '')
     // Backspace и вертикальный таб — артефакты PTY
     .replace(/[\b]/g, '')

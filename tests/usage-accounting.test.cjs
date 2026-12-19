@@ -1,5 +1,3 @@
-/* global require, __dirname, TextEncoder, URL, setTimeout, clearTimeout */
-/* eslint-disable @typescript-eslint/no-require-imports -- Test production modules with fake providers and a real temporary SQLite ledger. */
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -278,6 +276,7 @@ function loadClient(FakeSDK, overrides = {}) {
     '../tokens/gatewayModelsCache': { getGatewayModelsCache: () => [] },
     '../tokens/modelCatalog': { getCatalogModel: () => null },
     '../../shared/roundRobin': { getNextApiKey: providers => ({ key: 'fixture', updatedProviders: providers }) },
+    '../../shared/modelEndpoint': load('src/shared/modelEndpoint.ts'),
     './keyFailover': { KeyFailover: class { forProvider() { return undefined } } },
     '../../shared/localInference': { localInferenceUrl: () => undefined },
     '../../shared/constants': constants,
@@ -478,4 +477,139 @@ test('Go routing recognizes explicit IDs and only the official custom endpoints'
   for (const base of ['https://opencode.ai/zen/v1', 'https://opencode.ai/inference/gone', 'https://example.com/?q=opencode.ai/inference/go', 'http://opencode.ai/inference/go']) {
     assert.equal(constants.isOpencodeGo(base), false)
   }
+})
+
+test('custom chat does not retry or reroute a partial reasoning stream and omits empty tools', async () => {
+  const calls = []
+  class Fixture {
+    constructor(options) {
+      this.baseURL = options.baseURL
+      const create = async params => {
+        calls.push(params)
+        return (async function* () {
+          yield { choices: [{ delta: { reasoning: 'thinking' } }] }
+          yield { choices: [{ delta: { content: 'partial' } }] }
+          throw new Error('socket disconnected')
+        })()
+      }
+      this.chat = { completions: { create } }
+      this.responses = { create }
+      this.embeddings = { create }
+    }
+  }
+  const { AIClient } = loadClient(Fixture, { '../../shared/roundRobin': load('src/shared/roundRobin.ts') })
+  const provider = { id: 'custom-fixture', type: 'custom', enabled: true, isCustom: true,
+    baseUrl: 'https://proxy.invalid/v1', apiKey: 'fixture', modelAliases: { actual: 'My favorite' } }
+  const assignment = { role: 'main', modelId: 'actual', providerId: provider.id }
+  const store = { get: (name, fallback) => ({ providers: [provider], modelAssignments: [assignment] })[name] ?? fallback }
+  const client = new AIClient(store)
+  const messages = [{ role: 'user', content: 'test' }]
+  const events = []
+  const callbacks = {
+    onThinkingToken: token => events.push(token), onToken: token => events.push(token),
+    onDone: () => assert.fail('should signal interruption'), onError: err => events.push(err.message),
+  }
+  await client.streamChat(messages, callbacks, 'main', undefined, undefined, 0)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].model, 'actual')
+  assert.equal(calls[0].temperature, 0)
+  assert.deepEqual(events.slice(0, 2), ['thinking', 'partial'])
+  assert.match(events[2], /прерван/)
+  await assert.rejects(client.chatWithTools(messages, []), /socket disconnected/)
+  assert.equal(calls.length, 2)
+  assert.equal('tools' in calls[1], false)
+  assert.equal('tool_choice' in calls[1], false)
+  provider.apiKey = ''
+  await assert.rejects(client.streamChat(messages, callbacks), /ключ API/)
+  provider.enabled = false
+  await assert.rejects(client.streamChat(messages, callbacks), /недоступен/)
+  assert.equal(calls.length, 2)
+})
+
+test('Responses-only discovery is isolated by provider and endpoint even when model IDs match', async () => {
+  const calls = []
+  class Fixture {
+    constructor(options) {
+      this.baseURL = options.baseURL
+      this.chat = { completions: { create: async () => {
+        calls.push(['chat', this.baseURL])
+        if (this.baseURL === 'https://a.invalid/v1') throw Object.assign(new Error('unsupported completions'), { status: 501 })
+        return { choices: [{ message: { content: 'chat answer' } }] }
+      } } }
+      this.responses = { create: async () => { calls.push(['responses', this.baseURL]); return { output_text: 'responses answer' } } }
+      this.embeddings = { create() {} }
+    }
+  }
+  const provider = { id: 'opencode', type: 'opencode', enabled: true, baseUrl: 'https://a.invalid/v1', apiKey: 'fixture' }
+  const assignment = { role: 'main', modelId: 'identical', providerId: provider.id }
+  const store = { get: (name, fallback) => ({ providers: [provider], modelAssignments: [assignment] })[name] ?? fallback }
+  const { AIClient } = loadClient(Fixture)
+  const client = new AIClient(store)
+  assert.equal(await client.complete([], 'main'), 'responses answer')
+  assert.equal(await client.complete([], 'main'), 'responses answer')
+  provider.baseUrl = 'https://b.invalid/v1'
+  assert.equal(await client.complete([], 'main'), 'chat answer')
+  provider.id = assignment.providerId = 'custom-other'
+  provider.type = 'custom'
+  assert.equal(await client.complete([], 'main'), 'chat answer')
+  assert.deepEqual(calls.map(c => c[0]), ['chat', 'responses', 'responses', 'chat', 'chat'])
+})
+
+test('partial Responses fallback never replays text generation in chat or tool mode', async () => {
+  let chats = 0, responses = 0
+  class Fixture {
+    constructor(options) {
+      this.baseURL = options.baseURL
+      this.chat = { completions: { create: async () => { chats++; throw Object.assign(new Error('server error'), { status: 500 }) } } }
+      this.responses = { create: async () => {
+        responses++
+        return (async function* () {
+          yield { type: 'response.output_text.delta', delta: 'paid partial answer' }
+          throw new Error('socket disconnected')
+        })()
+      } }
+      this.embeddings = { create() {} }
+    }
+  }
+  const provider = { id: 'opencode', type: 'opencode', enabled: true, baseUrl: 'https://a.invalid/v1', apiKey: 'fixture' }
+  const store = { get: (name, fallback) => ({ providers: [provider], modelAssignments: [{ role: 'main', modelId: 'actual', providerId: provider.id }] })[name] ?? fallback }
+  const { AIClient } = loadClient(Fixture)
+  const client = new AIClient(store)
+  let answer = '', error
+  await client.streamChat([], { onToken: value => { answer += value }, onError: e => { error = e }, onDone: () => assert.fail('interrupted stream') })
+  assert.equal(answer, 'paid partial answer')
+  assert.match(error.message, /socket disconnected/)
+  assert.equal(chats, 1)
+  assert.equal(responses, 1)
+  await assert.rejects(client.chatWithTools([], []), /socket disconnected/)
+  assert.equal(chats, 2)
+  assert.equal(responses, 2)
+})
+
+test('array text, nested reasoning and refusal chunks stay readable without requesting a second answer', async () => {
+  const shared = load('src/core/ai/shared.ts', { '../logger': { log() {} } })
+  assert.equal(shared.extractReasoningText([null, 'a', 7, { content: [{ text: 'b' }] }, { delta: { thinking: 'c' } }]), 'abc')
+  let calls = 0
+  class Fixture {
+    constructor(options) {
+      this.baseURL = options.baseURL
+      this.chat = { completions: { create: async () => {
+        calls++
+        return (async function* () {
+          yield { choices: [{ delta: { reasoning_details: [null, { text: 'reason' }] } }] }
+          yield { choices: [{ delta: { content: [{ type: 'text', text: 'text' }, null] } }] }
+          yield { choices: [{ delta: { refusal: 'refusal' } }] }
+        })()
+      } } }
+      this.responses = { create() {} }; this.embeddings = { create() {} }
+    }
+  }
+  const provider = { id: 'custom-fixture', type: 'custom', enabled: true, baseUrl: 'https://a.invalid/v1', apiKey: 'fixture' }
+  const store = { get: (name, fallback) => ({ providers: [provider], modelAssignments: [{ role: 'main', modelId: 'actual', providerId: provider.id }] })[name] ?? fallback }
+  const { AIClient } = loadClient(Fixture, { './shared': shared })
+  let output = '', reasoning = ''
+  await new AIClient(store).streamChat([], { onToken: text => { output += text }, onThinkingToken: text => { reasoning += text }, onError: e => { throw e }, onDone() {} })
+  assert.equal(output, 'textrefusal')
+  assert.equal(reasoning, 'reason')
+  assert.equal(calls, 1)
 })

@@ -578,6 +578,7 @@ const synteeAPI = {
        *  Несовместимые режимы (Ask/Plan/image) main отклоняет броском —
        *  renderer показывает причину в блоке оркестрации. */
       orchestration?: import('../shared/orchestration').OrchestrationSelection
+      orchestrationResume?: import('../shared/orchestration').OrchestrationResume
     }) => ipcRenderer.invoke('chat:send', params),
     delete: (chatId: string) => ipcRenderer.invoke('chat:delete', chatId),
     rename: (chatId: string, title: string) => ipcRenderer.invoke('chat:rename', chatId, title),
@@ -900,7 +901,8 @@ const synteeAPI = {
 
   models: {
     getAll: () => ipcRenderer.invoke('models:getAll'),
-    saveCustom: (model: unknown) => ipcRenderer.invoke('models:saveCustom', model),
+    saveCustom: (model: unknown, alias?: string) => ipcRenderer.invoke('models:saveCustom', model, alias),
+    setAlias: (providerId: string, modelId: string, name: string) => ipcRenderer.invoke('models:setAlias', providerId, modelId, name),
     deleteCustom: (modelId: string, providerId: string) => ipcRenderer.invoke('models:deleteCustom', modelId, providerId),
     getAssignments: () => ipcRenderer.invoke('models:getAssignments'),
     setAssignment: (assignment: unknown) => ipcRenderer.invoke('models:setAssignment', assignment),
@@ -913,10 +915,10 @@ const synteeAPI = {
   },
 
   // События (подписка)
-  on: (channel: string, callback: (...args: unknown[]) => void) => {
-    const handler = (_: Electron.IpcRendererEvent, ...args: unknown[]) => callback(...args)
+  on: <Args extends unknown[]>(channel: string, callback: (...args: Args) => void) => {
+    const handler = (_: Electron.IpcRendererEvent, ...args: unknown[]) => callback(...args as Args)
     ipcRenderer.on(channel, handler)
-    return () => ipcRenderer.removeListener(channel, handler)
+    return () => { ipcRenderer.removeListener(channel, handler) }
   },
 
   // callback не используется — removeAllListeners снимает все подписки на

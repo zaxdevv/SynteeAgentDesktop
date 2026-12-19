@@ -1,13 +1,14 @@
 import { useState } from 'react'
-import type { Provider } from '../../../../../shared/types'
+import type { ModelCatalogOptions, Provider } from '../../../../../shared/types'
+import { chatRequestUrl, modelEndpointLabel, modelRequest, parseModelEndpoint } from '../../../../../shared/modelEndpoint'
 import DialogShell from './DialogShell'
 import CodexAuthPanel from './CodexAuthPanel'
 import { localInferenceUrl } from '../../../../../shared/localInference'
 
-type Props = { provider: Provider; onClose: () => void; onSaved: () => Promise<void> }
+type Props = { provider: Provider; onClose: () => void; onSaved: () => Promise<void>; onShowModels: (p: Provider) => void }
 const requiredKey = (id: string) => id === 'opencode' || id === 'opencode-go'
 
-export default function ProviderEditorDialog({ provider, onClose, onSaved }: Props) {
+export default function ProviderEditorDialog({ provider, onClose, onSaved, onShowModels }: Props) {
   const anonymous = provider.id === 'opencode-free'
   // ChatGPT-подписка: API-ключ не нужен, вход — OAuth/импорт из Codex CLI.
   const isCodex = provider.type === 'openai-codex'
@@ -23,7 +24,25 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
   )
   const anonymousMode = !!provider.anonymous || anonymous
   const [operation, setOperation] = useState<'save' | 'test' | null>(null)
-  const [modelsEndpoint, setModelsEndpoint] = useState(provider.modelsEndpoint || '')
+  const [initial] = useState(() => {
+    try { return parseModelEndpoint(provider.modelsEndpoint, provider.modelsCatalog?.method) }
+    catch { return { method: 'GET' as const, path: provider.modelsEndpoint ?? '' } }
+  })
+  const [modelsEndpoint, setModelsEndpoint] = useState(initial.path)
+  const [catalog, setCatalog] = useState<ModelCatalogOptions>({ ...provider.modelsCatalog, method: initial.method })
+  const [chatEndpoint, setChatEndpoint] = useState(provider.chatEndpoint ?? '')
+  const [chatAuth, setChatAuth] = useState<Provider['chatAuth']>(provider.chatAuth ?? 'bearer')
+  const changeEndpoint = (value: string) => {
+    if (/^\s*\/?(?:GET|POST)\s+\S/i.test(value)) {
+      try {
+        const { method, path } = parseModelEndpoint(value)
+        setCatalog(current => ({ ...current, method }))
+        setModelsEndpoint(path)
+        return
+      } catch { /* keep invalid input editable */ }
+    }
+    setModelsEndpoint(value)
+  }
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [testResult, setTestResult] = useState('')
@@ -42,6 +61,10 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
       return 'ChatGPT-провайдер должен использовать https.'
     if (isLocalPreset && !localInferenceUrl(baseUrl.trim()))
       return 'Укажите адрес сервера на этом ПК.'
+    if (provider.isCustom) {
+      try { modelRequest(draft()); chatRequestUrl(draft()) }
+      catch (e) { return e instanceof Error ? e.message : 'Проверьте настройки каталога.' }
+    }
     return ''
   }
   const draft = (): Provider => ({
@@ -53,6 +76,14 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
     rrIndex: 0,
     anonymous: anonymousMode || undefined,
     modelsEndpoint: modelsEndpoint.trim() || undefined,
+    chatEndpoint: provider.isCustom ? chatEndpoint.trim() || undefined : provider.chatEndpoint,
+    chatAuth: provider.isCustom ? chatAuth : provider.chatAuth,
+    modelsCatalog: provider.isCustom ? {
+      ...catalog, body: catalog.method === 'POST' ? catalog.body?.trim() || undefined : undefined,
+      listPath: catalog.listPath?.trim() || undefined,
+      idField: catalog.idField?.trim() || undefined,
+      nameField: catalog.nameField?.trim() || undefined,
+    } : provider.modelsCatalog,
     enabled: true
   })
   /**
@@ -69,15 +100,18 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
     await onSaved()
   }
   const save = async () => {
+    setTestResult('')
     const issue = validate()
     setError(issue)
     if (issue) return
     setBusy(true)
     setOperation('save')
     try {
-      await window.syntee.providers.save(draft())
+      const saved = draft()
+      await window.syntee.providers.save(saved)
       await onSaved()
       onClose()
+      if (saved.isCustom) onShowModels(saved)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Не удалось сохранить провайдера.')
     } finally {
@@ -96,23 +130,20 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
         // У ChatGPT-подписки нет /models по baseUrl — проверяем живой каталог
         // бэкенда Codex: он же подтверждает, что токен рабочий.
         const result = (await window.syntee.codex.models()) as { ok: boolean; error?: string; models?: unknown[] }
-        setTestResult(result.ok
-          ? `Подписка работает. Доступно моделей: ${result.models?.length ?? 0}.`
-          : `Не удалось: ${result.error || 'нет ответа от бэкенда ChatGPT'}`)
+        if (result.ok) setTestResult(`Подписка работает. Доступно моделей: ${result.models?.length ?? 0}.`)
+        else setError(result.error || 'Нет ответа от бэкенда ChatGPT.')
         return
       }
       const result = (await window.syntee.providers.testKey(provider.id, draft())) as {
         ok: boolean
+        count?: number
         error?: string
         message?: string
       }
-      setTestResult(
-        result.ok
-          ? 'Подключение успешно.'
-          : result.error || result.message || 'Проверка не пройдена.'
-      )
+      if (result.ok) setTestResult(`Подключено · моделей в каталоге — ${result.count ?? 0}`)
+      else setError(result.error || result.message || 'Проверка не пройдена.')
     } catch (e) {
-      setTestResult(e instanceof Error ? e.message : 'Ошибка проверки.')
+      setError(e instanceof Error ? e.message : 'Ошибка проверки.')
     } finally {
       setBusy(false)
     }
@@ -122,7 +153,7 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
       title={`${provider.isCustom ? 'Провайдер' : 'Настройка'}: ${provider.name}`}
       onClose={onClose}
     >
-      <div className="provider-dialog-content">
+      <div className="provider-dialog-content" onChange={() => { setError(''); setTestResult('') }}>
         <label className="provider-form-label">
           Название
           <input
@@ -152,15 +183,70 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
           <CodexAuthPanel onConnected={connectedRefresh} />
         )}
         {provider.isCustom && (
-          <label className="provider-form-label">
-            Models endpoint
-            <input
-              className="provider-form-input"
-              value={modelsEndpoint}
-              onChange={(e) => setModelsEndpoint(e.target.value)}
-              placeholder="/v1/models (по умолчанию /models)"
-            />
-          </label>
+          <section className="provider-catalog" aria-label="Каталог моделей">
+            <label className="provider-form-label" htmlFor="provider-models-path">Каталог моделей</label>
+            <div className="provider-catalog-route">
+              <select aria-label="Метод запроса" className="provider-form-input" value={catalog.method}
+                onChange={e => setCatalog({ ...catalog, method: e.target.value as ModelCatalogOptions['method'] })}>
+                <option>GET</option><option>POST</option>
+              </select>
+              <input id="provider-models-path" className="provider-form-input" value={modelsEndpoint}
+                onChange={e => changeEndpoint(e.target.value)} spellCheck={false}
+                placeholder="/models, GET /v1/models или полный URL" />
+            </div>
+            <output className="provider-catalog-preview">{modelEndpointLabel(draft()) || 'Проверьте адрес и параметры каталога'}</output>
+            {catalog.method === 'POST' && (
+              <label className="provider-form-label">Тело запроса · JSON
+                <textarea className="provider-form-input" rows={2} placeholder="{}" maxLength={32768}
+                  spellCheck={false} value={catalog.body ?? ''} onChange={e => setCatalog({ ...catalog, body: e.target.value })} />
+              </label>
+            )}
+            <details>
+              <summary>Дополнительно</summary>
+              <div className="provider-catalog-fields">
+                <label className="provider-form-label">Авторизация каталога
+                  <select className="provider-form-input" value={catalog.auth ?? 'auto'}
+                    onChange={e => setCatalog({ ...catalog, auth: e.target.value as ModelCatalogOptions['auth'] })}>
+                    <option value="auto">Авто</option>
+                    <option value="bearer">Bearer</option>
+                    <option value="x-api-key">x-api-key</option>
+                    <option value="api-key">api-key</option>
+                    <option value="x-goog-api-key">x-goog-api-key</option>
+                    <option value="none">Без ключа</option>
+                  </select>
+                </label>
+                {([
+                  ['listPath', 'Путь к списку', 'data.models'],
+                  ['idField', 'Поле ID модели', 'id'],
+                  ['nameField', 'Поле названия', 'display_name']
+                ] as const).map(([field, label, example]) => (
+                  <label className="provider-form-label" key={field}>{label}
+                    <input className="provider-form-input" value={catalog[field] ?? ''} spellCheck={false}
+                      placeholder={`Авто · ${example}`} maxLength={256}
+                      onChange={e => setCatalog({ ...catalog, [field]: e.target.value })} />
+                  </label>
+                ))}
+              </div>
+              <p className="provider-dialog-hint">Оставьте поля пустыми для автоопределения. Вложенные поля указывайте через точку.</p>
+              <div className="provider-catalog-fields">
+                <label className="provider-form-label">Авторизация чата
+                  <select className="provider-form-input" value={chatAuth}
+                    onChange={e => setChatAuth(e.target.value as Provider['chatAuth'])}>
+                    <option value="bearer">Bearer</option>
+                    <option value="x-api-key">x-api-key</option>
+                    <option value="api-key">api-key</option>
+                    <option value="x-goog-api-key">x-goog-api-key</option>
+                    <option value="none">Без ключа</option>
+                  </select>
+                </label>
+                <label className="provider-form-label">Отправка сообщений · POST
+                  <input className="provider-form-input" value={chatEndpoint} spellCheck={false}
+                    placeholder="/chat/completions" onChange={e => setChatEndpoint(e.target.value)} />
+                </label>
+              </div>
+              <p className="provider-dialog-hint">Для чата нужен API в формате OpenAI Chat Completions.</p>
+            </details>
+          </section>
         )}
         {!anonymous && !isCodex && (
           <>
@@ -229,7 +315,7 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved }: Pro
             {busy && operation === 'test' ? 'Проверка…' : 'Проверить подключение'}
           </button>
           <button className="provider-btn provider-btn--save" disabled={busy} onClick={save}>
-            {busy && operation === 'save' ? 'Сохранение…' : 'Сохранить'}
+            {busy && operation === 'save' ? 'Сохранение…' : provider.isCustom ? 'Сохранить и загрузить' : 'Сохранить'}
           </button>
           <button className="provider-btn" disabled={busy} onClick={onClose}>
             Отмена

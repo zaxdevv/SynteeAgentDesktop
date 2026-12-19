@@ -15,6 +15,16 @@ export type ProviderType =
   /** ChatGPT-подписка (Codex OAuth): токен вместо ключа, Responses API на chatgpt.com */
   | 'openai-codex'
 
+/** Only for model discovery. Generation always uses the original API ID and adapter. */
+export interface ModelCatalogOptions {
+  method?: 'GET' | 'POST'
+  auth?: 'auto' | 'bearer' | 'x-api-key' | 'api-key' | 'x-goog-api-key' | 'none'
+  body?: string
+  listPath?: string
+  idField?: string
+  nameField?: string
+}
+
 export interface Provider {
   id: string               // уникальный slug: 'openai', 'my-custom-1'
   type: ProviderType
@@ -30,6 +40,11 @@ export interface Provider {
   modelsOverride?: string[]// ручные модели добавленные пользователем
   /** Кастомный путь к endpoint /models (например '/v1/models'). По умолчанию '/models'. */
   modelsEndpoint?: string
+  modelsCatalog?: ModelCatalogOptions
+  /** Optional custom OpenAI-compatible chat route. Never reuse a public catalog's auth implicitly. */
+  chatEndpoint?: string
+  chatAuth?: Exclude<ModelCatalogOptions['auth'], 'auto'>
+  modelAliases?: Record<string, string>
   /** Провайдер работает без API-ключа (анонимный, шлёт Bearer public). */
   anonymous?: boolean
 }
@@ -81,6 +96,7 @@ export interface ModelMeta {
   outputModalities?: string[]
   description?: string
   isCustom?: boolean       // добавлена пользователем вручную
+  displayAlias?: string    // только для интерфейса
   /** Режимы мышления (reasoning_effort) — из /v1/models Syntee-Gateway. */
   reasoning?: { supported: boolean; levels: string[] }
   /** Спеки режимов мышления из каталога models.dev (reasoning_options). */
@@ -235,10 +251,11 @@ export interface ProviderIPC {
   'providers:getAll': () => Provider[]
   'providers:save': (provider: Provider) => void
   'providers:delete': (id: string) => void
-  'providers:fetchModels': (providerId: string) => ModelMeta[]
-  'providers:testKey': (providerId: string) => { ok: boolean; error?: string }
+  'providers:fetchModels': (providerId: string) => { ok: boolean; models: ModelMeta[]; count: number; error: string | null }
+  'providers:testKey': (providerId: string, draft?: Provider) => { ok: boolean; count?: number; error?: string }
   'models:getAll': () => ModelMeta[]
-  'models:saveCustom': (model: ModelMeta) => void
+  'models:saveCustom': (model: ModelMeta, alias?: string) => void
+  'models:setAlias': (providerId: string, modelId: string, name: string) => void
   'models:deleteCustom': (modelId: string, providerId: string) => void
   'models:getAssignments': () => ModelAssignment[]
   'models:setAssignment': (assignment: ModelAssignment) => void

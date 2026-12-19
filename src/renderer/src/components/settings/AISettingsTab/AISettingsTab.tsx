@@ -11,6 +11,7 @@ import type {
 } from '../../../../../shared/types'
 import { BUILTIN_PROVIDERS_META } from '../../../../../shared/data/builtinModels'
 import { localInferenceUrl } from '../../../../../shared/localInference'
+import { modelEndpointLabel } from '../../../../../shared/modelEndpoint'
 import ModelPicker from '../../ui/ModelPicker/ModelPicker'
 import ReasoningSelector from '../../ui/ReasoningSelector/ReasoningSelector'
 import AppIcon from '../../ui/AppIcon/AppIcon'
@@ -106,6 +107,7 @@ export default function AISettingsTab() {
   })
   const [configuring, setConfiguring] = useState<Provider | null>(null)
   const [modelsProvider, setModelsProvider] = useState<Provider | null>(null)
+  const [refreshOnOpen, setRefreshOnOpen] = useState(false)
   const [providerQuery, setProviderQuery] = useState('')
   const [providerFilter, setProviderFilter] = useState<'all' | 'connected' | 'builtin' | 'custom'>(
     'all'
@@ -470,8 +472,7 @@ export default function AISettingsTab() {
                       <span className="provider-status provider-status--ok">Кастомный</span>
                     </div>
                     <div className="provider-url">
-                      {p.baseUrl}
-                      {p.modelsEndpoint || '/models'}
+                      {modelEndpointLabel(p) || 'Проверьте адрес каталога'}
                     </div>
                     <div className="provider-card-footer">
                       <button className="provider-btn" onClick={() => setConfiguring(p)}>
@@ -504,13 +505,15 @@ export default function AISettingsTab() {
                 provider={configuring}
                 onClose={() => setConfiguring(null)}
                 onSaved={load}
+                onShowModels={p => { setRefreshOnOpen(true); setModelsProvider(p) }}
               />
             )}
             {modelsProvider && (
               <ProviderModelsDialog
                 key={modelsProvider.id}
                 provider={modelsProvider}
-                onClose={() => setModelsProvider(null)}
+                refreshOnOpen={refreshOnOpen}
+                onClose={() => { setRefreshOnOpen(false); setModelsProvider(null) }}
                 onChanged={load}
               />
             )}

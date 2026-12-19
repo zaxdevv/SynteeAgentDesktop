@@ -211,7 +211,7 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
     // Context providers плагинов: живой контекст в system prompt.
     // Инкогнито — пропуск (приватность). Таймауты внутри collectContext.
     let pluginContext: Array<{ name: string; content: string }> = []
-    if (!isIncognito) {
+    if (!isIncognito && chatId) {
       try {
         pluginContext = await getPluginManager().collectContext(chatId)
       } catch { /* плагины не должны ломать промпт */ }
@@ -263,7 +263,7 @@ export async function getSystemPrompt(store: Store, chatId?: string, isIncognito
 
     // Хук prompt:before-build — последняя точка вмешательства плагинов
     // в system prompt (modify → новый текст).
-    if (!isIncognito && !inspection && contextPrefs.sources.instructions) {
+    if (!isIncognito && chatId && !inspection && contextPrefs.sources.instructions) {
       try {
         systemPrompt = await perfPhaseAsync('chat.system_prompt.plugin_hook', () => getPluginManager().runPromptHook(chatId, systemPrompt))
       } catch { /* ignore */ }
