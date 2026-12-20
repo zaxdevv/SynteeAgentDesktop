@@ -189,8 +189,11 @@ export function ChatInputPlusMenu({
   const direction = pos?.openUp ? 1 : -1
   const [sections, setSections] = useState<Record<SectionId, boolean>>({ files: false, skills: false, mcp: false, plugins: false, commands: false })
   const [fileQuery, setFileQuery] = useState('')
-  const [fileResults, setFileResults] = useState<MentionItem[]>([])
-  const [fileLoading, setFileLoading] = useState(false)
+  const [fileResultsState, setFileResultsState] = useState<{ key: string; items: MentionItem[] } | null>(null)
+  const [fileLoadingKey, setFileLoadingKey] = useState<string | null>(null)
+  const fileResultsKey = `${chatId ?? ''}\u0000${workdir ?? ''}\u0000${fileQuery.trim()}`
+  const fileResults = fileResultsState?.key === fileResultsKey ? fileResultsState.items : []
+  const fileLoading = fileLoadingKey === fileResultsKey
   const [skillQuery, setSkillQuery] = useState('')
   const [pendingSkill, setPendingSkill] = useState<string | null>(null)
   const [pendingMcp, setPendingMcp] = useState<string | null>(null)
@@ -272,20 +275,23 @@ export function ChatInputPlusMenu({
   useEffect(() => {
     if (!open || !sections.files) return
     const q = fileQuery.trim()
-    if (!q) { setFileResults([]); setFileLoading(false); return }
-    setFileLoading(true)
+    const key = `${chatId ?? ''}\u0000${workdir ?? ''}\u0000${q}`
+    if (!q) return
     const token = ++fileToken.current
     const timer = window.setTimeout(() => {
+      setFileLoadingKey(key)
       window.syntee.mentions.search({ workdir, query: q, limit: 24, chatId })
         .then((items: MentionItem[]) => {
           if (token !== fileToken.current) return
-          setFileResults((items ?? []).filter(i => i.type === 'file' || i.type === 'image'))
-          setFileLoading(false)
+          setFileResultsState({ key, items: (items ?? []).filter(i => i.type === 'file' || i.type === 'image') })
         })
-        .catch(() => {
+        .catch(error => {
           if (token !== fileToken.current) return
-          setFileResults([])
-          setFileLoading(false)
+          console.error('[chat input file search] failed', error)
+          setFileResultsState({ key, items: [] })
+        })
+        .finally(() => {
+          if (token === fileToken.current) setFileLoadingKey(null)
         })
     }, 160)
     return () => window.clearTimeout(timer)

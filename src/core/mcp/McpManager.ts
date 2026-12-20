@@ -50,6 +50,8 @@ export class McpManager {
   /** Не переподключаемся к упавшему серверу чаще, чем раз в это время
    *  (см. ensureConnected) — защита от повторных зависаний на каждый chat:send. */
   private static readonly RECONNECT_COOLDOWN_MS = 60_000
+  /** Таймаут для graceful shutdown всех серверов при выходе (мс). */
+  private static readonly SHUTDOWN_TIMEOUT_MS = 3_000
 
   private store: Store
   /** serverId → McpClient. */
@@ -64,6 +66,11 @@ export class McpManager {
   private globalConfigSignature = ''
   /** Кэш последних загруженных конфигов (для getAll без перечитывания). */
   private lastConfigs: McpServerConfig[] = []
+  /** Флаг shutdown — блокирует новые подключения во время выхода. */
+  private isShuttingDown = false
+  /** Settles when currently-started lazy handshakes finish/observe shutdown. */
+  private pendingConnections = new Set<Promise<McpClient | null>>()
+  private pendingConnectionWaiters = new Set<() => void>()
 
   constructor(store: Store) {
     this.store = store
@@ -408,8 +415,53 @@ export class McpManager {
     }
   }
 
+  /**
+   * Отключение всех серверов (shutdown при выходе из приложения).
+   * Устанавливает флаг isShuttingDown для блокировки новых подключений,
+   * отключает все активные клиенты с таймаутом SHUTDOWN_TIMEOUT_MS.
+   * Безопасно вызывать многократно (идемпотентен).
+   */
+  async disconnectAll(): Promise<void> {
+    // Блокируем новые подключения, затем дождёмся всех текущих handshake.
+    this.isShuttingDown = true
+
+    if (this.clients.size === 0) {
+      this.lastConnectAttempt.clear()
+      return
+    }
+
+    const promises: Promise<void>[] = []
+    for (const [serverId, client] of this.clients) {
+      promises.push(client.disconnect().catch(err => {
+        log('[McpManager] disconnectAll: failed to disconnect %s: %s', serverId, err instanceof Error ? err.message : String(err))
+      }))
+    }
+
+    // Гарантированное завершение за SHUTDOWN_TIMEOUT_MS
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    try {
+      const timeoutPromise = new Promise<void>((resolve) => {
+        timeout = setTimeout(() => {
+          log('[McpManager] disconnectAll: timeout reached, forcing cleanup')
+          resolve()
+        }, McpManager.SHUTDOWN_TIMEOUT_MS)
+      })
+
+      await Promise.race([
+        Promise.allSettled([...promises, ...this.pendingConnections]),
+        timeoutPromise,
+      ])
+    } finally {
+      if (timeout) clearTimeout(timeout)
+      this.clients.clear()
+      this.lastConnectAttempt.clear()
+    }
+  }
+
   /** Lazy-подключение: создаёт клиент если нет, подключает. */
   private async ensureConnected(config: McpServerConfig): Promise<McpClient | null> {
+    // Блокируем новые подключения во время shutdown
+    if (this.isShuttingDown) return null
     if (this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) return null
     let client = this.clients.get(config.id)
     if (client && client.status === 'connected') return client
@@ -441,15 +493,25 @@ export class McpManager {
       this.clients.set(config.id, client)
     }
     this.lastConnectAttempt.set(config.id, Date.now())
-    await client.connect()
-    // Выключение могло произойти пока выполнялся handshake.
-    if (this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) {
-      if (this.clients.get(config.id) === client) this.clients.delete(config.id)
-      await client.disconnect()
-      this.emitStatus(config.id, 'disconnected')
-      return null
+    const connecting = (async (): Promise<McpClient | null> => {
+      await client.connect()
+      // Shutdown or disable may happen while the handshake is in flight.
+      if (this.isShuttingDown || this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) {
+        if (this.clients.get(config.id) === client) this.clients.delete(config.id)
+        await client.disconnect()
+        this.emitStatus(config.id, 'disconnected')
+        return null
+      }
+      return client
+    })()
+    this.pendingConnections.add(connecting)
+    try {
+      return await connecting
+    } finally {
+      this.pendingConnections.delete(connecting)
+      for (const notify of this.pendingConnectionWaiters) notify()
+      this.pendingConnectionWaiters.clear()
     }
-    return client
   }
 
   // ── Агрегация тулов для чата ──────────────────────────────────────────────

@@ -83,10 +83,13 @@ interface ActionContext {
 export default function SpotlightPage() {
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState(0)
-  const [items, setItems] = useState<SuggestionItem[]>([])
+  const queryText = query.trim()
+  const [itemsState, setItemsState] = useState<{ query: string; items: SuggestionItem[] } | null>(null)
   const [quickMode, setQuickMode] = useState(false)
-  const [loading, setLoading] = useState(false)
-  const [hasResults, setHasResults] = useState(false)
+  const [loadingState, setLoadingState] = useState<{ query: string; value: boolean } | null>(null)
+  const [hasResultsState, setHasResultsState] = useState<{ query: string; value: boolean } | null>(null)
+  const loading = loadingState?.query === query.trim() ? loadingState.value : false
+  const hasResults = hasResultsState?.query === query.trim() ? hasResultsState.value : false
   const inputRef = useRef<HTMLInputElement>(null)
   const searchSeq = useRef(0)
 
@@ -141,15 +144,6 @@ export default function SpotlightPage() {
     const offShow = window.syntee.on('spotlight:show', onShow)
     return () => { offShow() }
   }, [loadContext])
-
-  // ── Управление высотой окна: expand когда есть контент ────────────────
-  useEffect(() => {
-    if (items.length > 0 || hasResults || loading) {
-      window.syntee.spotlight.expand()
-    } else {
-      window.syntee.spotlight.collapse()
-    }
-  }, [items.length, hasResults, loading])
 
   // ── Закрытие ─────────────────────────────────────────────────────────
   const handleClose = useCallback(() => {
@@ -253,6 +247,15 @@ export default function SpotlightPage() {
 
     return out
   }, [clipboardText, recentChats, history, actionCtx, askAI, openChat])
+  const items = useMemo(() => queryText
+    ? (itemsState?.query === queryText ? itemsState.items : [])
+    : defaultSuggestions, [queryText, itemsState, defaultSuggestions])
+
+  // ── Управление высотой окна: expand когда есть контент ────────────────
+  useEffect(() => {
+    if (items.length > 0 || hasResults || loading) window.syntee.spotlight.expand()
+    else window.syntee.spotlight.collapse()
+  }, [items.length, hasResults, loading])
 
   // Финализация поиска: собираем items, ставим selected на первый history.
   const finishSearch = useCallback((
@@ -282,13 +285,13 @@ export default function SpotlightPage() {
     })
 
     const all = [...actionItems, ...matchedCmds, ...historyItems, ...pluginItems]
-    setHasResults(historyItems.length > 0 || pluginItems.length > 0)
-    setItems(all)
+    setHasResultsState({ query: q, value: historyItems.length > 0 || pluginItems.length > 0 })
+    setItemsState({ query: q, items: all })
     // Автовыбор: если есть history-результаты — встаём на первый найденный
     // (пропуская action-items). Иначе — на top (Спросить).
     const firstHistoryIdx = actionItems.length + matchedCmds.length
     setSelected(historyItems.length > 0 ? firstHistoryIdx : 0)
-    if (seq === searchSeq.current) setLoading(false)
+    if (seq === searchSeq.current) setLoadingState({ query: q, value: false })
   }, [openChat, openSettings])
 
   // Собрать SuggestionItem[] из ответа search-провайдеров плагинов.
@@ -323,12 +326,7 @@ export default function SpotlightPage() {
   useEffect(() => {
     const q = query.trim()
 
-    if (!q) {
-      setItems(defaultSuggestions)
-      setHasResults(false)
-      setLoading(false)
-      return
-    }
+    if (!q) return
 
     // ── Action-items: "Спросить (новый)" + опционально "Спросить (в текущем)"
     const actionItems: SuggestionItem[] = [{
@@ -369,13 +367,14 @@ export default function SpotlightPage() {
     // Мгновенно показываем actions + matched cmds, параллельно запускаем
     // асинхронный поиск по истории с debounce 120ms.
     const instant = [...actionItems, ...matchedCmds]
-    setLoading(true)
-    setHasResults(false)
-    setItems(instant)
-    setSelected(0)
-
     const seq = ++searchSeq.current
+    let cancelled = false
     const timer = setTimeout(async () => {
+      if (cancelled || seq !== searchSeq.current) return
+      setLoadingState({ query: q, value: true })
+      setHasResultsState({ query: q, value: false })
+      setItemsState({ query: q, items: instant })
+      setSelected(0)
       // Кеш: если недавно уже искали этот query — переиспользуем.
       const cached = searchCache.current.get(q)
       const cachedResults = cached && Date.now() - cached.ts < 30_000 ? cached.results : null
@@ -391,15 +390,15 @@ export default function SpotlightPage() {
             ? getPluginsExt().search!({ query: q })
             : Promise.resolve([]),
         ])
-        if (seq !== searchSeq.current) return
+        if (cancelled || seq !== searchSeq.current) return
         results = h ?? []
         pluginItems = buildPluginSearchItems(pRes ?? [], q)
         if (!cachedResults) searchCache.current.set(q, { results: results ?? [], ts: Date.now() })
         finishSearch(seq, q, actionItems, matchedCmds, results ?? [], pluginItems)
       } catch (e) {
-        if (seq !== searchSeq.current) return
+        if (cancelled || seq !== searchSeq.current) return
         console.error('[spotlight search]', e)
-        setHasResults(pluginItems.length > 0)
+        setHasResultsState({ query: q, value: pluginItems.length > 0 })
         if (seq === searchSeq.current) {
           // Даже при ошибке истории — показываем результаты плагинов.
           finishSearch(seq, q, actionItems, matchedCmds, [], pluginItems)
@@ -407,7 +406,10 @@ export default function SpotlightPage() {
       }
     }, 120)
 
-    return () => clearTimeout(timer)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
   }, [query, defaultSuggestions, actionCtx, askAI, activeChatId, finishSearch, buildPluginSearchItems])
 
   // ── Группировка для рендера ──────────────────────────────────────────

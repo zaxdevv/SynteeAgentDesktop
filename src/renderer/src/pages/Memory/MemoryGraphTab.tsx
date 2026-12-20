@@ -55,14 +55,17 @@ export default function MemoryGraphTab({ selectedProjectId, onSelectProject, pro
 }
 
 function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: MemoryGraphTabProps) {
-  const [graph, setGraph] = useState<{ nodes: GraphNode[]; edges: GraphEdge[] } | null>(null)
-  const [stats, setStats] = useState<GraphStats | null>(null)
-  const [loading, setLoading] = useState(!!selectedProjectId)
+  const [graphState, setGraphState] = useState<{ projectId: string; graph: { nodes: GraphNode[]; edges: GraphEdge[] }; stats: GraphStats } | null>(null)
+  const [loadState, setLoadState] = useState<{ projectId: string; loading: boolean } | null>(null)
+  const graph = graphState?.projectId === selectedProjectId ? graphState.graph : null
+  const stats = graphState?.projectId === selectedProjectId ? graphState.stats : null
+  const loading = !!selectedProjectId && (loadState?.projectId === selectedProjectId ? loadState.loading : !stats)
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null)
   const [filterTypes, setFilterTypes] = useState<Set<string>>(new Set())
   const [filterEdgeTypes, setFilterEdgeTypes] = useState<Set<string>>(new Set())
   const [viewMode, setViewMode] = useState<'all' | 'memory' | 'files'>('all')
-  const [error, setError] = useState<string | null>(null)
+  const [errorState, setErrorState] = useState<{ projectId: string; message: string } | null>(null)
+  const error = errorState && errorState.projectId === selectedProjectId ? errorState.message : null
   const [searchQuery, setSearchQuery] = useState('')
   const [minWeight, setMinWeight] = useState(0)
   const [minDegree, setMinDegree] = useState(0)
@@ -83,20 +86,29 @@ function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: Me
         window.syntee.graph.stats(selectedProjectId) as Promise<GraphStats>,
       ])
       if (graphLoad.current !== loadId) return
-      setGraph(graphData)
-      setStats(statsData)
-      setError(null)
+      setGraphState({ projectId: selectedProjectId, graph: graphData, stats: statsData })
+      setLoadState({ projectId: selectedProjectId, loading: false })
+      setErrorState(null)
     } catch (e) {
-      if (graphLoad.current === loadId) setError((e as Error).message)
-    } finally {
-      if (graphLoad.current === loadId) setLoading(false)
+      if (graphLoad.current === loadId) {
+        setErrorState({ projectId: selectedProjectId, message: (e as Error).message })
+        setLoadState({ projectId: selectedProjectId, loading: false })
+      }
     }
   }, [selectedProjectId])
 
   useEffect(() => {
-    void load()
-    return () => { graphLoad.current++ }
-  }, [load])
+    if (!selectedProjectId) return
+    const requestId = ++graphLoad.current
+    const pending = Promise.resolve().then(load)
+    pending.catch(error => {
+      if (graphLoad.current === requestId) {
+        setErrorState({ projectId: selectedProjectId, message: error instanceof Error ? error.message : String(error) })
+        setLoadState({ projectId: selectedProjectId, loading: false })
+      }
+    })
+    return () => { graphLoad.current = Math.max(graphLoad.current, requestId + 1) }
+  }, [selectedProjectId, load])
 
   // ─── Filtered data ─────────────────────────────────────────────────────────
 
@@ -160,8 +172,8 @@ function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: Me
 
   const handleRebuild = async () => {
     if (!selectedProjectId) return
-    setLoading(true)
-    setError(null)
+    setLoadState({ projectId: selectedProjectId, loading: true })
+    setErrorState(null)
     const requestId = ++graphLoad.current
     try {
       await (window.syntee as any).graph.rebuild(selectedProjectId)
@@ -169,9 +181,10 @@ function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: Me
       setSelectedNode(null)
       await load()
     } catch (e) {
-      if (graphLoad.current === requestId) setError((e as Error).message)
-    } finally {
-      if (graphLoad.current === requestId) setLoading(false)
+      if (graphLoad.current === requestId) {
+        setErrorState({ projectId: selectedProjectId, message: (e as Error).message })
+        setLoadState({ projectId: selectedProjectId, loading: false })
+      }
     }
   }
 
@@ -183,7 +196,7 @@ function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: Me
       setSelectedNode(prev => prev?.id === id ? { ...prev, pinned } : prev)
       await load()
     } catch (error) {
-      if (graphLoad.current === requestId) setError(error instanceof Error ? error.message : 'Не удалось изменить закрепление.')
+      if (graphLoad.current === requestId) setErrorState({ projectId: selectedProjectId, message: error instanceof Error ? error.message : 'Не удалось изменить закрепление.' })
     }
   }
 
@@ -195,7 +208,7 @@ function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: Me
       setSelectedNode(prev => prev?.id === id ? null : prev)
       await load()
     } catch (error) {
-      if (graphLoad.current === requestId) setError(error instanceof Error ? error.message : 'Не удалось удалить узел.')
+      if (graphLoad.current === requestId) setErrorState({ projectId: selectedProjectId, message: error instanceof Error ? error.message : 'Не удалось удалить узел.' })
     }
   }
 
@@ -207,7 +220,7 @@ function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: Me
       if (graphLoad.current !== requestId) return
       await load()
     } catch (error) {
-      if (graphLoad.current === requestId) setError(error instanceof Error ? error.message : 'Не удалось обновить граф.')
+      if (graphLoad.current === requestId) setErrorState({ projectId: selectedProjectId, message: error instanceof Error ? error.message : 'Не удалось обновить граф.' })
     }
   }
 

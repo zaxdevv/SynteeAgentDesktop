@@ -33,7 +33,6 @@ const KIND_LABELS: Record<string, string> = {
 
 const FILTER_KINDS: CodeNodeKind[] = ['function', 'class', 'variable', 'interface', 'enum', 'field']
 const EMPTY_GRAPH: CodeMapGraph = { nodes: [], edges: [] }
-
 function basename(p: string): string {
   return p.split('/').pop() ?? p
 }
@@ -58,6 +57,7 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
   const [rebuilding, setRebuilding] = useState(false)
   const [progress, setProgress] = useState<number | null>(null)
   const [rebuildError, setRebuildError] = useState<string | null>(null)
+  const [rebuildNotice, setRebuildNotice] = useState<string | null>(null)
 
   // Esc закрывает
   useEffect(() => {
@@ -109,10 +109,12 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
         setRebuilding(false)
         setProgress(null)
         if (p.error) setRebuildError(p.error)
+        setRebuildNotice(null)
         void load()
       } else {
         setRebuilding(true)
         setProgress(p.percent)
+        setRebuildNotice(null)
         if (p.phase === 'scanning') setRebuildError(null)
       }
     })
@@ -226,8 +228,15 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
     setRebuilding(true)
     setProgress(null)
     setRebuildError(null)
+    setRebuildNotice(null)
     try {
-      await window.syntee.projectMap.rebuild(projectId)
+      const result = await window.syntee.projectMap.rebuild(projectId)
+      if (result?.status === 'already-running') {
+        setRebuildNotice('Пересборка уже выполняется.')
+      } else if (result?.status === 'already-queued') {
+        setRebuildNotice('Пересборка уже в очереди.')
+      }
+      if (result?.status !== 'queued') setRebuilding(result?.status === 'already-running')
     } catch (error) {
       setRebuilding(false)
       setRebuildError((error as Error).message)
@@ -279,6 +288,7 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
           </div>
 
           {rebuildError && <div className="pmap-rebuild-error" role="alert">{rebuildError}</div>}
+          {rebuildNotice && <div className="pmap-rebuild-error" role="status">{rebuildNotice}</div>}
           {loadError && <div className="pmap-rebuild-error" role="alert">{loadError}</div>}
           {/* Toolbar */}
           <div className="pmap-toolbar">

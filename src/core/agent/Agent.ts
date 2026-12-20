@@ -804,6 +804,7 @@ export class Agent {
     const contextStore = {
       modelAssignments,
       customModels: this.store.get('customModels'),
+      cachedModels: this.store.get('cachedModels'),
       mainModel: this.store.get('mainModel'),
       subagentModel: this.store.get('subagentModel'),
     }
@@ -1073,13 +1074,20 @@ export class Agent {
         && this.janitor.shouldScan(this.janitorRoundCounter, messages as ChatMessage[], scanMode, tailOverride, forcedJanitorScan)
       this.forceJanitorMode = null
       if (this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled && janitorDue) {
-        const report = this.janitor.scan(messages as ChatMessage[], this.janitorRoundCounter, scanMode, tailOverride, contextCalibration)
-        log('[Agent] janitor scan round=%s mode=%s actions=%d saved=%d enabled=%s', this.janitorRoundCounter, scanMode, report.actions.length, report.totalTokensSaved, this.assistantsSettings.enabled)
-        // J2: не применяем микро-компакции — они инвалидируют кэш чаще, чем экономят.
-        if (report.actions.length > 0 && report.totalTokensSaved >= this.assistantsSettings.janitorMinSavingsTokens) {
-          // Снапшот ДО скана уже посчитан в этом раунде — второй раз не считаем.
-          this.applyJanitorReport(messages, report, callbacks, roundSchemas, requestContext, contextCalibration, requestModel)
-        } else {
+        try {
+          const report = this.janitor.scan(messages as ChatMessage[], this.janitorRoundCounter, scanMode, tailOverride, contextCalibration)
+          log('[Agent] janitor scan round=%s mode=%s actions=%d saved=%d enabled=%s', this.janitorRoundCounter, scanMode, report.actions.length, report.totalTokensSaved, this.assistantsSettings.enabled)
+          // J2: не применяем микро-компакции — они инвалидируют кэш чаще, чем экономят.
+          if (report.actions.length > 0 && report.totalTokensSaved >= this.assistantsSettings.janitorMinSavingsTokens) {
+            // Снапшот ДО скана уже посчитан в этом раунде — второй раз не считаем.
+            this.applyJanitorReport(messages, report, callbacks, roundSchemas, requestContext, contextCalibration, requestModel)
+          } else {
+            this.onAssistantEvent?.({ kind: 'janitor_skip' })
+          }
+        } catch (err) {
+          // Failsafe: вспомогательное сжатие не должно ронять основной run.
+          log('[Agent] janitor scan failed, keeping original context: %s', err instanceof Error ? err.message : String(err))
+          this.forceJanitorMode = null
           this.onAssistantEvent?.({ kind: 'janitor_skip' })
         }
       }
@@ -2163,13 +2171,25 @@ export class Agent {
             result = { success: false, output: '', error: `Internal tool error in ${fn.name}: ${errMsg}` }
           }
           if (isMcpTool && callSignal?.aborted) return
-          if (!dryRunMode && !isHiddenTool && !callSignal?.aborted && planProgress.items.length
-            && this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled) {
+          if (!dryRunMode && !isHiddenTool && !callSignal?.aborted && planProgress.items.length) {
             const command = fn.name === 'run_command' && (this.toolDispatcher.commandsRun?.length ?? 0) > commandCount
               ? this.toolDispatcher.commandsRun.at(-1) : undefined
             const actualCwd = command?.cwd ?? commandCwd
             const sameProject = this.workdir && actualCwd && resolve(actualCwd) === resolve(this.workdir)
-            planProgress.observe(sameProject ? command?.command.trim() : undefined, command?.success === true && result.success)
+            const verifiedCommand = planProgress.observe(
+              sameProject ? command?.command.trim() : undefined,
+              command?.success === true && result.success,
+            )
+            if (verifiedCommand) {
+              const completed = planProgress.check(true)
+              if (completed.length) {
+                runCallbacks.onTodoUpdate?.(planProgress.items.map(({ text, status }) => ({ text, status })))
+                const items = completed.slice(0, 4).map(({ text }) => this.toolDispatcher.maskSecretValuesInText(text).slice(0, 100))
+                const advice: AgentMessage = { role: 'user', content: 'Checklist items confirmed by successful commands: ' + JSON.stringify(items) }
+                messages.push(advice)
+                injectedAdvice.add(advice)
+              }
+            }
           }
 
           // Fix 3: сброс loop-guard при успешном выполнении. Модель вышла
@@ -2462,7 +2482,7 @@ export class Agent {
           })
         }
 
-        if (!signal?.aborted && this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled) {
+        if (!signal?.aborted && planProgress.items.length > 0) {
           const completed = planProgress.check()
           if (completed.length) {
             runCallbacks.onTodoUpdate?.(planProgress.items.map(({ text, status }) => ({ text, status })))

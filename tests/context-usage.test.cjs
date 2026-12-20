@@ -168,6 +168,7 @@ test('per-provider context limits do not mix same-model IDs across assignments o
     '../tokens/ModelContextLimits': { getContextLimit: () => 128_000 },
     '../../shared/data/builtinModels': { BUILTIN_MODELS: [] },
     '../../shared/constants': { DEFAULT_SETTINGS: { mainModel: 'legacy-default' } },
+    '../../shared/contextSettings': { DEFAULT_CONTEXT_SETTINGS: {} },
     '../tokens/gatewayModelsCache': {
       GATEWAY_PROVIDER_ID: 'syntee-gateway',
       getGatewayModelsCache: () => [{ id: 'routed', contextWindow: 1_048_576 }],
@@ -179,4 +180,7 @@ test('per-provider context limits do not mix same-model IDs across assignments o
   }
   assert.equal(getModelContextWindow(store), 1_048_576)
   assert.equal(getModelContextWindow(store, 'main', { modelId: 'routed', providerId: 'custom' }), 32_000)
+  assert.equal(getModelContextWindow(store, 'main', { modelId: 'routed', providerId: 'custom', contextWindow: 64_000 }), 64_000)
+  assert.equal(getModelContextWindow(store, 'main', { modelId: 'routed', providerId: 'custom', metadata: { contextWindow: 96_000 } }), 96_000)
+  assert.equal(getModelContextWindow({}, 'main', { modelId: 'legacy' }), 128_000, 'models without context metadata keep the safe default')
 })

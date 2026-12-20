@@ -23,11 +23,25 @@ import { DEFAULT_SETTINGS } from '../../shared/constants'
 import { getGatewayModelsCache, GATEWAY_PROVIDER_ID } from '../tokens/gatewayModelsCache'
 import type { ModelMeta, ModelAssignment } from '../../shared/types'
 
+type ModelContextWindowSource = {
+  contextWindow?: unknown
+  metadata?: { contextWindow?: unknown }
+}
+
+function readModelContextWindow(model?: ModelContextWindowSource): number | undefined {
+  for (const value of [model?.contextWindow, model?.metadata?.contextWindow]) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value
+  }
+  return undefined
+}
+
 export function getModelContextWindow(
   storeData: Record<string, unknown>,
   role: 'main' | 'subagent' = 'main',
-  requested?: { modelId: string; providerId?: string },
+  requested?: { modelId: string; providerId?: string; contextWindow?: unknown; metadata?: { contextWindow?: unknown } },
 ): number {
+  const requestedContextWindow = readModelContextWindow(requested)
+  if (requestedContextWindow) return requestedContextWindow
   const assignments = storeData.modelAssignments as ModelAssignment[] | undefined
   // Суб-агент может иметь свою модель — если она не назначена, поведение
   // совпадает с AIClient.chatWithTools (fallback на 'main').
@@ -43,13 +57,15 @@ export function getModelContextWindow(
   // 1. Кастомные модели — пользователь мог задать явно
   const customModels = storeData.customModels as ModelMeta[] | undefined
   const custom = customModels?.find(m => m.id === modelId && m.providerId === providerId)
-  if (custom?.contextWindow && Number.isFinite(custom.contextWindow) && custom.contextWindow > 0) return custom.contextWindow
+  const customContextWindow = readModelContextWindow(custom)
+  if (customContextWindow) return customContextWindow
 
   // A proxy or a loaded local model may expose a smaller window than the
   // original vendor's model. Respect the exact connection's discovered limit.
   const cachedModels = storeData.cachedModels as ModelMeta[] | undefined
   const cached = cachedModels?.find(m => m.id === modelId && m.providerId === providerId)
-  if (cached?.contextWindow && Number.isFinite(cached.contextWindow) && cached.contextWindow > 0) return cached.contextWindow
+  const cachedContextWindow = readModelContextWindow(cached)
+  if (cachedContextWindow) return cachedContextWindow
 
   // 2. Модели Syntee-Gateway + каталог models.dev — берём МАКСИМУМ.
   // Gateway отдаёт max_tokens (часто это output-лимит, а не контекстное окно),

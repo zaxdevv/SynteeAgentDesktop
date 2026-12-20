@@ -87,7 +87,7 @@ import { registerCheckpointIPC } from './chatCheckpoint.ipc'
 import { registerForkIPC } from './chatFork.ipc'
 import {} from './mentions.ipc'
 import { initializeDelegatedChats } from '../services/delegatedChats'
-import {} from '../../core/db/delegatedChats'
+import { getDelegatedRequest } from '../../core/db/delegatedChats'
 
 // Разбитые модули chat.ipc (рефакторинг — код перенесён как есть).
 import { registerTaskSummaryIPC } from './taskSummary.ipc'
@@ -96,7 +96,7 @@ import { processAttachmentsAndStream } from './chatAttachments'
 import { runChatSend, chatSendHandler } from './chatSendEngine'
 import { compactDividerCreatedAt, createCompactDivider, emitChatCompacted, getLiveMessages, persistTailToolTrim } from './chatCompaction'
 import {
-  broadcastGoal, buildFinalIters, buildLiveIters, cancelledDelegatedStarts,
+  broadcastGoal, buildFinalIters, buildLiveIters, cancelledDelegatedStarts, cancelledRegularStarts,
   
   dismissPendingQuestions, drainQueue, emitQueueUpdate, failRunCleanup,
   
@@ -592,6 +592,10 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     if (queue && index >= 0) {
       queue.splice(index, 1)
       if (!queue.length) chatQueues.delete(chatId)
+      // Mark it cancelled even after removing from FIFO: drainQueue may already
+      // have shifted this request and be inside async preparation.
+      if (getDelegatedRequest(chatId, requestId)) cancelledDelegatedStarts.add(requestId)
+      else cancelledRegularStarts.add(requestId)
       emitQueueUpdate(win, chatId)
       // Do not emit a chat-wide terminal event: another request may still run.
       return true
@@ -599,7 +603,13 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     const run = activeRuns.get(chatId)
     if (run?.msgId !== requestId) {
       if (activeRunMeta.get(chatId)?.msgId !== requestId) return false
-      cancelledDelegatedStarts.add(requestId)
+      // Mark request as cancelled before worker is created
+      const isDelegated = getDelegatedRequest(chatId, requestId) !== undefined
+      if (isDelegated) {
+        cancelledDelegatedStarts.add(requestId)
+      } else {
+        cancelledRegularStarts.add(requestId)
+      }
       // Keep the slot reserved until preparation observes cancellation.
       emitRunStatus(win, chatId, 'cancelled', requestId)
       return true
@@ -620,19 +630,18 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
         activeRunMeta.delete(chatId)
         emitQueueUpdate(win, chatId)
       } else {
-        // Активного запуска нет — но могла быть очередь. Чистим её целиком.
-        // ПЛЮС: чистим застрявший activeRunMeta (ран упал до создания
-        // run-объекта — failRunCleanup обычно чистит сам, но stop должен
-        // гарантированно освобождать слот) и шлём terminal 'cancelled',
-        // чтобы renderer сбросил live-state (defensive liveClear в
-        // терминальной ветке CHAT_RUN_STATUS). Без этого UI для
-        // queued/зависшего запроса никогда не получал терминального
-        // события и live-пузырь зависал — «Стоп не работает».
-        const hadQueue = chatQueues.has(chatId)
-        const hadMeta = activeRunMeta.has(chatId)
-        if (hadQueue) chatQueues.delete(chatId)
-        if (hadMeta) activeRunMeta.delete(chatId)
-        if (hadQueue || hadMeta) {
+        // Прекращаем подготовку конкретного запроса. Meta оставляем до того,
+        // как runChatSend увидит marker и выполнит общий cleanup; иначе
+        // параллельный старт в этом чате мог бы занять тот же слот.
+        const meta = activeRunMeta.get(chatId)
+        if (meta) {
+          const isDelegated = getDelegatedRequest(chatId, meta.msgId) !== undefined
+          if (isDelegated) cancelledDelegatedStarts.add(meta.msgId)
+          else cancelledRegularStarts.add(meta.msgId)
+          emitQueueUpdate(win, chatId)
+          emitRunStatus(win, chatId, 'cancelled', meta.msgId)
+        } else if (chatQueues.has(chatId)) {
+          chatQueues.delete(chatId)
           emitQueueUpdate(win, chatId)
           emitRunStatus(win, chatId, 'cancelled')
         }

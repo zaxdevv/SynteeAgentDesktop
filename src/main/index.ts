@@ -94,7 +94,7 @@ import { installPendingOnQuit, startUpdatePolling, stopUpdatePolling } from './u
 import { initModelCatalog, refreshCatalog } from '../core/tokens/modelCatalog'
 import { initSkillManager } from '../core/skills/skillManager'
 import { initCommandManager } from '../core/commands/commandManager'
-import { initMcpManager } from '../core/mcp/McpManager'
+import { initMcpManager, getMcpManager } from '../core/mcp/McpManager'
 import { initPluginManager, getPluginManager } from '../core/plugins/pluginManager'
 import { migrateGlobalMcpToFile } from '../core/mcp/mcpConfig'
 import { ptyManager } from './managers/PtyManager'
@@ -640,7 +640,15 @@ process.on('uncaughtException', (err) => {
   // прогресс в БД каждые 3с. before-quit/will-quit — окончательный флеш.
 })
 
-app.on('before-quit', () => {
+// Одна shutdown-операция разделяется всеми повторными quit-событиями.
+let quitCleanup: Promise<void> | null = null
+let quitReady = false
+
+app.on('before-quit', (event) => {
+  if (quitReady) return
+  event.preventDefault()
+  if (quitCleanup) return
+
   mainWindow?.allowCloseOnQuit()
   // Флешим все активные стримящиеся ответы в БД — ПЕРВЫМ, до любых cleanup,
   // чтобы частичный ответ ассистента не потерялся при резком выходе.
@@ -669,6 +677,18 @@ app.on('before-quit', () => {
   // Optional Rust sidecar: ask it to exit cleanly before Electron
   // tears down stdio; an absent/crashed sidecar is harmless.
   void shutdownSidecar()
+
+  // Останавливаем MCP серверы — ждём graceful shutdown дочерних процессов
+  // (до SHUTDOWN_TIMEOUT_MS). Только после этого разрешаем Electron выйти.
+  quitCleanup = getMcpManager().disconnectAll()
+    .catch((err) => {
+      log('[main] MCP disconnectAll failed: %s', err instanceof Error ? err.message : String(err))
+    })
+    .then(() => {
+      // Разрешаем только один финальный app.quit после graceful shutdown.
+      quitReady = true
+      app.quit()
+    })
 })
 
 app.on('will-quit', () => {

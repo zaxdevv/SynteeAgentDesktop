@@ -28,9 +28,9 @@ import {
 // ─── SAVE (с dedup) ──────────────────────────────────────────────────────────
 
 /**
- * Сохраняет запись в память с дедупликацией:
- *   1. Если есть key и найдена запись с тем же (scope, key) → update
- *   2. Иначе если cosine(новое, существующее same-scope+kind) > 0.92 → merge
+ * Дедупликация только внутри одного (scope, project_id, chat_id):
+ *   1. Если есть key и найдена запись с тем же key → update
+ *   2. Иначе если cosine с записью того же kind > 0.92 → merge
  *   3. Иначе insert новой записи
  *
  * Embedding считается всегда (TF-IDF мгновенно). При update/merge embedding
@@ -62,11 +62,15 @@ export async function saveMemoryItem(input: SaveMemoryInput): Promise<MemoryItem
   const confidence = input.confidence ?? 1.0
   const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null
 
+  // chat_id встречается и у global/project. SQLite IS сопоставляет NULL только с NULL.
+  const identity = [scope, input.projectId ?? null, input.chatId ?? null] as const
+  const sameContext = `scope = ? AND project_id IS ? AND chat_id IS ?`
+
   // ── 1. Dedup по key ──
   if (input.key) {
     const existing = db.prepare(
-      `SELECT * FROM memory_items WHERE scope = ? AND key = ?`
-    ).get(scope, input.key) as Record<string, unknown> | undefined
+      `SELECT * FROM memory_items WHERE ${sameContext} AND key = ?`
+    ).get(...identity, input.key) as Record<string, unknown> | undefined
 
     if (existing) {
       const emb = await embedText(input.content)
@@ -96,8 +100,8 @@ export async function saveMemoryItem(input: SaveMemoryInput): Promise<MemoryItem
   // ── 2. Semantic dedup (cosine > 0.92) ──
   const emb = await embedText(input.content)
   const candidates = db.prepare(
-    `SELECT * FROM memory_items WHERE scope = ? AND kind = ? AND embedding IS NOT NULL`
-  ).all(scope, input.kind) as Record<string, unknown>[]
+    `SELECT * FROM memory_items WHERE ${sameContext} AND kind = ? AND embedding IS NOT NULL`
+  ).all(...identity, input.kind) as Record<string, unknown>[]
 
   let bestMatch: { id: string; cosine: number; row: Record<string, unknown> } | null = null
   for (const c of candidates) {
@@ -135,9 +139,7 @@ export async function saveMemoryItem(input: SaveMemoryInput): Promise<MemoryItem
   ).run(
     id,
     input.title,
-    scope,
-    input.projectId ?? null,
-    input.chatId ?? null,
+    ...identity,
     input.kind,
     input.category ?? null,
     input.key ?? null,

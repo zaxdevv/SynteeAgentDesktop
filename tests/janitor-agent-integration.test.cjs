@@ -20,7 +20,8 @@ function anyStub() {
     apply: () => undefined, construct: () => ({}),
   })
 }
-const assistants = load('src/shared/assistants.ts')
+const decision = load('src/shared/decision.ts')
+const assistants = load('src/shared/assistants.ts', { './decision': decision })
 // estimateTokensCalibrated — та же шкала, что у кольца контекста (в тестах
 // калибровки нет, поэтому совпадает с estimateTokens).
 const tokens = {

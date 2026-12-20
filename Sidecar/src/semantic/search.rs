@@ -13,7 +13,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params_from_iter, Connection};
 use serde::Deserialize;
 
-use super::embed::{self, EmbedPrefix, E5Embedder, E5_MODEL_TAG};
+use super::embed::{self, E5Embedder, EmbedPrefix, E5_MODEL_TAG};
 use super::store;
 use super::types::{scan_cap, truncate_content, SemanticHit, SemanticSource};
 use crate::common::error::Result;
@@ -100,10 +100,7 @@ fn memory_scope_where(options: &SearchOptions) -> Filter {
         if clauses.is_empty() {
             return Filter::none();
         }
-        return Filter {
-            sql: format!("({})", clauses.join(" OR ")),
-            args,
-        };
+        return Filter { sql: format!("({})", clauses.join(" OR ")), args };
     }
     if options.cross_project {
         let mut allowed: Vec<&str> = Vec::new();
@@ -135,11 +132,8 @@ fn memory_scope_where(options: &SearchOptions) -> Filter {
             let Some(project_id) = options.project_id.clone() else {
                 return default_memory_filter(options);
             };
-            let enabled = if scope == "project" {
-                options.memory_project
-            } else {
-                options.memory_chat
-            };
+            let enabled =
+                if scope == "project" { options.memory_project } else { options.memory_chat };
             if enabled {
                 Filter {
                     sql: "mi.scope = 'project' AND mi.project_id = ?".to_owned(),
@@ -169,10 +163,7 @@ fn default_memory_filter(options: &SearchOptions) -> Filter {
         return Filter::none();
     }
     Filter {
-        sql: format!(
-            "({}) AND (mi.project_id = ? OR mi.scope = 'global')",
-            allowed.join(" OR ")
-        ),
+        sql: format!("({}) AND (mi.project_id = ? OR mi.scope = 'global')", allowed.join(" OR ")),
         args: vec![SqlValue::Text(
             options.project_id.clone().unwrap_or_else(|| "__none__".to_owned()),
         )],
@@ -185,10 +176,9 @@ fn chat_scope_where(options: &SearchOptions) -> Filter {
         return Filter { sql: "1=1".to_owned(), args: Vec::new() };
     }
     match options.project_id.clone() {
-        Some(project_id) => Filter {
-            sql: "c.project_id = ?".to_owned(),
-            args: vec![SqlValue::Text(project_id)],
-        },
+        Some(project_id) => {
+            Filter { sql: "c.project_id = ?".to_owned(), args: vec![SqlValue::Text(project_id)] }
+        }
         None => Filter { sql: "c.project_id IS NULL".to_owned(), args: Vec::new() },
     }
 }
@@ -411,18 +401,14 @@ fn build_hit(
 
     match source {
         SemanticSource::Memory => {
-            let mut statement = connection
-                .prepare_cached("SELECT * FROM memory_items WHERE id = ?")
-                .ok()?;
+            let mut statement =
+                connection.prepare_cached("SELECT * FROM memory_items WHERE id = ?").ok()?;
             let mut rows = statement.query([&candidate.source_id]).ok()?;
             let row = rows.next().ok()??;
             let json = store::row_to_json(row).ok()?;
             // memory content не усекаем — searchMemory тоже возвращает полный content
-            let content = json
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_owned();
+            let content =
+                json.get("content").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
             Some(SemanticHit { content, memory_row: Some(json), ..base })
         }
         SemanticSource::Messages => {

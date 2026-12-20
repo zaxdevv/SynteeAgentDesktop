@@ -32,9 +32,8 @@ pub fn open(db_path: &Path) -> Result<Connection> {
     connection.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
     // journal_mode уже WAL у приложения; выставляем идемпотентно, чтобы
     // sidecar не зависел от того, кто открыл файл первым.
-    let _: String = connection
-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-        .unwrap_or_default();
+    let _: String =
+        connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)).unwrap_or_default();
     connection.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(connection)
 }
@@ -51,9 +50,7 @@ pub fn row_to_json(row: &rusqlite::Row<'_>) -> Result<Value> {
             ValueRef::Null => Value::Null,
             ValueRef::Integer(number) => Value::from(number),
             ValueRef::Real(number) => Value::from(number),
-            ValueRef::Text(bytes) => {
-                Value::from(String::from_utf8_lossy(bytes).into_owned())
-            }
+            ValueRef::Text(bytes) => Value::from(String::from_utf8_lossy(bytes).into_owned()),
             // BLOB (например, старый TF-IDF `mi.embedding`) в JSON не тащим.
             ValueRef::Blob(_) => Value::Null,
         };
@@ -72,14 +69,11 @@ mod tests {
         connection
             .execute_batch("CREATE TABLE t (id TEXT, n INTEGER, r REAL, b BLOB);")
             .expect("schema");
-        connection
-            .execute("INSERT INTO t VALUES ('a', 7, 1.5, x'0102')", [])
-            .expect("insert");
+        connection.execute("INSERT INTO t VALUES ('a', 7, 1.5, x'0102')", []).expect("insert");
         let value: Value = connection
             .query_row("SELECT id, n, r, b FROM t", [], |row| {
-                row_to_json(row).map_err(|error| {
-                    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                })
+                row_to_json(row)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
             })
             .expect("row");
         assert_eq!(value["id"], Value::from("a"));

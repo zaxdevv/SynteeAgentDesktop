@@ -37,6 +37,7 @@ export default function ProjectMapSettingsTab() {
   const [deviceActive, setDeviceActive] = useState<string | null>(null)
   const [rebuilds, setRebuilds] = useState<Record<string, number | null>>({})
   const [rebuildError, setRebuildError] = useState<string | null>(null)
+  const [rebuildNotices, setRebuildNotices] = useState<Record<string, string>>({})
   const lastStatsReload = useRef(0)
 
   const loadStats = useCallback(() => {
@@ -100,9 +101,21 @@ export default function ProjectMapSettingsTab() {
       }
       if (!isCodeMapPhaseTerminal(p.phase)) {
         setRebuilds(prev => ({ ...prev, [p.projectId]: p.percent }))
+        setRebuildNotices(prev => {
+          if (!(p.projectId in prev)) return prev
+          const next = { ...prev }
+          delete next[p.projectId]
+          return next
+        })
         return
       }
       setRebuilds(prev => {
+        const next = { ...prev }
+        delete next[p.projectId]
+        return next
+      })
+      setRebuildNotices(prev => {
+        if (!(p.projectId in prev)) return prev
         const next = { ...prev }
         delete next[p.projectId]
         return next
@@ -116,9 +129,25 @@ export default function ProjectMapSettingsTab() {
 
   const rebuild = async (projectId: string) => {
     setRebuildError(null)
+    setRebuildNotices(prev => {
+      const next = { ...prev }
+      delete next[projectId]
+      return next
+    })
     setRebuilds(prev => ({ ...prev, [projectId]: null }))
     try {
-      await window.syntee.projectMap.rebuild(projectId)
+      const result = await window.syntee.projectMap.rebuild(projectId)
+      if (result?.status === 'already-running' || result?.status === 'already-queued') {
+        setRebuildNotices(prev => ({
+          ...prev,
+          [projectId]: result.status === 'already-running'
+            ? 'Пересборка уже выполняется.'
+            : 'Пересборка уже в очереди.',
+        }))
+        if (result.status === 'already-queued') {
+          setRebuilds(prev => ({ ...prev, [projectId]: null }))
+        }
+      }
     } catch (error) {
       setRebuilds(prev => {
         const next = { ...prev }
@@ -230,7 +259,7 @@ export default function ProjectMapSettingsTab() {
             return (
               <div key={s.projectId} className="pmap-settings-row">
                 <span className="pmap-settings-name" title={s.workdir}>{s.name}</span>
-                <span className={`pmap-settings-state pmap-settings-state--${s.state}`} title={s.state === 'partial' ? codeMapPartialNote(s) : s.error ?? undefined}>{stateLabel}</span>
+                <span className={`pmap-settings-state pmap-settings-state--${s.state}`} title={s.state === 'partial' ? codeMapPartialNote(s) : s.error ?? undefined}>{rebuildNotices[s.projectId] ?? stateLabel}</span>
                 <span className="pmap-settings-num">{s.indexedFiles}/{s.totalFiles}</span>
                 <span className="pmap-settings-num">{s.totalNodes}</span>
                 <span className="pmap-settings-num">{s.totalEdges}</span>

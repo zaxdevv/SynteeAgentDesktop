@@ -130,10 +130,7 @@ pub fn unload_embedder() -> bool {
 
 /// Есть ли сейчас загруженная модель (для статуса/диагностики).
 pub fn embedder_loaded() -> bool {
-    embedder_slot()
-        .lock()
-        .map(|slot| slot.is_some())
-        .unwrap_or(false)
+    embedder_slot().lock().map(|slot| slot.is_some()).unwrap_or(false)
 }
 
 /// Запускает фоновый сторож, выгружающий модель после [`IDLE_UNLOAD_MS`].
@@ -145,32 +142,30 @@ pub fn start_idle_unloader() {
     if STARTED.set(()).is_err() {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("sidecar-idle-unload".to_owned())
-        .spawn(|| {
-            let idle_ms = idle_unload_ms();
-            // Проверяем чаще окна, но не чаще раза в секунду — иначе короткое
-            // окно (в тестах) не успевало бы сработать.
-            let check_ms = IDLE_CHECK_MS.min(idle_ms.max(1_000) / 4).max(200);
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(check_ms));
-                let last = LAST_USE_MS.load(Ordering::Relaxed);
-                if last == 0 {
-                    continue;
-                }
-                // Не выгружаем то, что прямо сейчас считается: инференс держит
-                // Arc на эмбеддер, но окно простоя всё равно должно пройти.
-                if now_ms().saturating_sub(last) < idle_ms {
-                    continue;
-                }
-                if unload_embedder() {
-                    eprintln!(
-                        "[semantic] model unloaded after {}s idle (freed ~365 MB)",
-                        idle_ms / 1000
-                    );
-                }
+    let _ = std::thread::Builder::new().name("sidecar-idle-unload".to_owned()).spawn(|| {
+        let idle_ms = idle_unload_ms();
+        // Проверяем чаще окна, но не чаще раза в секунду — иначе короткое
+        // окно (в тестах) не успевало бы сработать.
+        let check_ms = IDLE_CHECK_MS.min(idle_ms.max(1_000) / 4).max(200);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(check_ms));
+            let last = LAST_USE_MS.load(Ordering::Relaxed);
+            if last == 0 {
+                continue;
             }
-        });
+            // Не выгружаем то, что прямо сейчас считается: инференс держит
+            // Arc на эмбеддер, но окно простоя всё равно должно пройти.
+            if now_ms().saturating_sub(last) < idle_ms {
+                continue;
+            }
+            if unload_embedder() {
+                eprintln!(
+                    "[semantic] model unloaded after {}s idle (freed ~365 MB)",
+                    idle_ms / 1000
+                );
+            }
+        }
+    });
 }
 
 #[cfg(test)]

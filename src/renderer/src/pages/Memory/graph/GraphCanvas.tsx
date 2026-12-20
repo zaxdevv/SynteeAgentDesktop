@@ -9,7 +9,7 @@
  *  - Imperative handle: zoomIn, zoomOut, fit, reheat
  */
 
-import { useRef, useEffect, useImperativeHandle, forwardRef, useCallback } from 'react'
+import { useRef, useEffect, useImperativeHandle, forwardRef, useCallback, useLayoutEffect } from 'react'
 import type { IconName } from '../../../components/ui/AppIcon/AppIcon'
 import {
   type PhysicsNode,
@@ -119,9 +119,11 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, GraphCanvasProps>(function Gra
   const dirtyRef = useRef(false)
   const hasPinnedRef = useRef(false)
 
-  // Keep refs in sync with props
-  selectedIdRef.current = selectedNodeId
-  searchRef.current = searchMatchIds
+  // Keep refs in sync with props - moved to useLayoutEffect to avoid refs during render
+  useLayoutEffect(() => {
+    selectedIdRef.current = selectedNodeId
+    searchRef.current = searchMatchIds
+  }, [selectedNodeId, searchMatchIds])
 
   // ── Build physics nodes/links from raw data ──
   const buildPhysics = useCallback((rawNodes: GraphNode[], rawEdges: GraphEdge[]) => {

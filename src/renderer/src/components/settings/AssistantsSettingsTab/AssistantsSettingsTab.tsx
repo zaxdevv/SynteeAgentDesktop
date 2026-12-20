@@ -131,23 +131,37 @@ export default function AssistantsSettingsTab() {
   }, [])
 
   useEffect(() => {
+    let cancelled = false
+    const unsubscribe = window.syntee.assistants.onSetupProgress(progress => {
+      if (cancelled) return
+      setSetup(progress.phase === 'ready' || progress.phase === 'error' ? null : progress)
+      if (progress.phase === 'ready' || progress.phase === 'error') refreshRuntime()
+    })
     window.syntee.assistants.getSettings().then(settings => {
+      if (cancelled) return
       setS(settings)
       setLoaded(true)
-    }).catch(() => addToast('Не удалось загрузить настройки мини-агентов', 'error'))
-    window.syntee.assistants.getHardware().then(setHardware).catch(() => setHardware(null)).finally(() => setChecking(false))
-    refreshRuntime()
-    const unsubscribe = window.syntee.assistants.onSetupProgress(progress => {
-      if (progress.phase === 'ready' || progress.phase === 'error') {
-        setSetup(null)
-        refreshRuntime()
-      } else {
-        setSetup(progress)
-      }
+    }).catch(() => {
+      if (cancelled) return
+      addToast('Не удалось загрузить настройки мини-агентов', 'error')
+    })
+    window.syntee.assistants.getHardware().then(hw => {
+      if (cancelled) return
+      setHardware(hw)
+    }).catch(() => {
+      if (cancelled) return
+      setHardware(null)
+    }).finally(() => {
+      if (cancelled) return
+      setChecking(false)
     })
     const interval = setInterval(() => { if (!document.hidden) refreshRuntime() }, 12_000)
-    return () => { unsubscribe(); clearInterval(interval) }
-  }, [checkHardware, refreshRuntime, addToast])
+    return () => {
+      cancelled = true
+      unsubscribe()
+      clearInterval(interval)
+    }
+  }, [refreshRuntime, addToast])
 
   const upd = async (patch: Partial<AssistantsSettings>, successMessage?: string) => {
     if (!loaded || savingRef.current) return

@@ -191,6 +191,7 @@ export interface ProgrammaticChatSendParams {
 }
 // Request-scoped cancellation during async preparation, before a Worker exists.
 export const cancelledDelegatedStarts = new Set<string>()
+export const cancelledRegularStarts = new Set<string>()
 export let chatStopImpl: ((chatId: string, requestId: string) => boolean) | null = null
 export let chatSendImpl: ((params: ProgrammaticChatSendParams) => Promise<{ userMsg: Message; assistantMsgId: string; queued?: boolean }>) | null = null
 
@@ -288,7 +289,9 @@ export function failRunCleanup(
       broadcastTaskSummary?.(chatId, next)
     } catch (summaryError) { log('[task-summary] terminal update failed: %s', (summaryError as Error).message) }
   }
-  if (cancelledDelegatedStarts.delete(assistantMsgId)) {
+  const wasDelegatedCancellation = cancelledDelegatedStarts.delete(assistantMsgId)
+  const wasRegularCancellation = cancelledRegularStarts.delete(assistantMsgId)
+  if (wasDelegatedCancellation || wasRegularCancellation) {
     const cancelledRun = activeRuns.get(chatId)
     if (cancelledRun?.msgId === assistantMsgId) {
       cancelledRun.doneSent = true // worker exit must not finalize a cancelled preparation as error
@@ -304,7 +307,7 @@ export function failRunCleanup(
     updateForegroundBusy()
     closeSummary('cancelled', 'Работа остановлена до запуска агента')
     emitRunStatus(win, chatId, 'cancelled', assistantMsgId)
-    drainQueue(win, chatId)
+    if (!activeRuns.has(chatId) && !activeRunMeta.has(chatId) && !compactRuns.has(chatId)) drainQueue(win, chatId)
     return
   }
   const message = e instanceof Error ? e.message : String(e)

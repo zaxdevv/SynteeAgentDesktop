@@ -92,7 +92,7 @@ import { processAttachmentsAndStream } from './chatAttachments'
 import { createCompactDivider, emitChatCompacted, getLiveMessages, persistTailToolTrim } from './chatCompaction'
 import { autoNameChat, isChatTitleDefault } from './chatAutoTitle'
 import {
-  broadcastGoal, broadcastTaskSummary, cancelledDelegatedStarts, chatStopImpl, drainQueue,
+  broadcastGoal, broadcastTaskSummary, cancelledDelegatedStarts, cancelledRegularStarts, chatStopImpl, drainQueue,
   emitQueueUpdate, ensureToolResults, failRunCleanup, flushRunIter, buildFinalIters,
   refreshDelegationSummary, sendChatMessageProgrammatic, updateForegroundBusy, type IpcMainWindow,
 } from './chatRunSupport'
@@ -657,6 +657,9 @@ async function runChatSendScoped(
     ) => {
       if (run.doneSent) return
       run.doneSent = true
+      // Clean up request-scoped cancellation markers
+      cancelledRegularStarts.delete(assistantMsgId)
+      cancelledDelegatedStarts.delete(assistantMsgId)
       agentManager.cancelRunningInChat(params.chatId, assistantMsgId)
       // Останавливаем периодический checkpoint-таймер — финальный save
       // ниже перезапишет любую частичную запись полностью.
@@ -1042,7 +1045,9 @@ async function runChatSendScoped(
     // построения истории — для маскировки tool-результатов) и переиспользуется
     // здесь для workerData.
 
-    if (cancelledDelegatedStarts.has(assistantMsgId)) throw new Error('Delegated request cancelled during preparation')
+    const wasDelegatedCancelled = cancelledDelegatedStarts.delete(assistantMsgId)
+    const wasRegularCancelled = cancelledRegularStarts.delete(assistantMsgId)
+    if (wasDelegatedCancelled || wasRegularCancelled) throw new Error('Request cancelled during preparation')
     // ── Мини-агенты: снапшот настроек и briefing-continuity на старте воркера ──
     // Настройки передаём в workerData, чтобы глобальный Off действовал с ПЕРВОГО
     // раунда: attachAssistants() при выключенных мини-агентах вообще не шлёт
@@ -2622,6 +2627,9 @@ async function runChatSendScoped(
             }
             if (!params.incognito) saveMessage(errorAssistantMsg)
             run.doneSent = true
+            // Clean up request-scoped cancellation markers
+            cancelledRegularStarts.delete(assistantMsgId)
+            cancelledDelegatedStarts.delete(assistantMsgId)
             if (summaryTaskId) { const state=getTaskSummaryState(params.chatId); const task=state.tasks.find(t=>t.id===summaryTaskId); if(task){task.status='error';task.updatedAt=Date.now();task.summary='Запуск завершился ошибкой';const next=upsertTaskSummary(task);broadcastTaskSummary?.(params.chatId, next)} }
             // Сливаем накопленные UI-токены (могли остаться thinking-токены).
             flushUiTokens()
@@ -2753,10 +2761,12 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
 
     const systemPrompt = sideSystemPrompt ?? sendSystemPrompt ?? ''
 
-    if (cancelledDelegatedStarts.has(assistantMsgId) || run.doneSent) {
+    // Final check: cancellation or premature completion during async preparation
+    const wasCancelled = cancelledDelegatedStarts.delete(assistantMsgId) || cancelledRegularStarts.delete(assistantMsgId)
+    if (wasCancelled || run.doneSent) {
       disposeBrowserWorkerBroker(worker)
       void worker.terminate()
-      if (cancelledDelegatedStarts.has(assistantMsgId)) throw new Error('Delegated request cancelled during preparation')
+      if (wasCancelled) throw new Error('Request cancelled during preparation')
       return { userMsg, assistantMsgId }
     }
     // Goal runtime transport is scoped to this worker/run; no new UI send or IPC handler.

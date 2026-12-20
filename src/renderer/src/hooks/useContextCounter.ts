@@ -79,6 +79,10 @@ interface CounterSnapshot {
 }
 
 function mergeCosts(previous: Partial<CostFields>, update: Partial<ContextUsagePayload>): Partial<CostFields> {
+  // Ledger snapshots contain cumulative per-chat counters. Never let a late or
+  // legacy worker-local zero-request snapshot rewind the main-process ledger.
+  if (typeof previous.sessionRequests === 'number' && typeof update.sessionRequests === 'number'
+    && update.sessionRequests < previous.sessionRequests) return previous
   const fields = Object.fromEntries(COST_KEYS.filter(key => update[key] !== undefined).map(key => [key, update[key]]))
   return { ...previous, ...fields }
 }

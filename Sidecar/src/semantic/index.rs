@@ -19,9 +19,9 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::embed::{self, EmbedPrefix, E5Embedder, E5_MODEL_TAG};
+use super::embed::{self, E5Embedder, EmbedPrefix, E5_MODEL_TAG};
 use super::store;
-use super::types::{SourceReport, SourceRow, SourceStats, SemanticSource};
+use super::types::{SemanticSource, SourceReport, SourceRow, SourceStats};
 use super::FOREGROUND_BUSY;
 use crate::common::error::Result;
 
@@ -392,18 +392,11 @@ fn sleep_ms(ms: u64) {
 fn sha256_hex(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub(crate) fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 /// Усечение по символам (не по байтам — иначе рвётся UTF-8).

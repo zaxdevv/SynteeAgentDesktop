@@ -1416,7 +1416,9 @@ const synteeAPI = {
         imports: import('../shared/projectMap').CodeMapEdge[]
         importedBy: import('../shared/projectMap').CodeMapEdge[]
       }>,
-    rebuild: (projectId: string) => ipcRenderer.invoke('projectMap:rebuild', projectId) as Promise<boolean>,
+    rebuild: (projectId: string) => ipcRenderer.invoke('projectMap:rebuild', projectId) as Promise<{
+      status: 'queued' | 'already-running' | 'already-queued'
+    }>,
     ensure: (projectId: string) => ipcRenderer.invoke('projectMap:ensure', projectId) as Promise<boolean>,
     setActiveProject: (projectId: string | null) => ipcRenderer.invoke('projectMap:setActiveProject', projectId) as Promise<boolean>,
     onProgress: (cb: (p: import('../shared/projectMap').CodeMapProgress) => void) => {
