@@ -93,8 +93,7 @@ export function registerProjectMapIPC(): void {
   })
 
   ipcMain.handle('projectMap:rebuild', (_, projectId: string) => {
-    projectMapManager.rebuildProject(projectId)
-    return true
+    return { status: projectMapManager.rebuildProject(projectId) }
   })
 
   ipcMain.handle('projectMap:ensure', (_, projectId: string) => {

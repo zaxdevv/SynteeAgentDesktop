@@ -20,6 +20,32 @@ function load(file, dependencies, globals = {}) {
   })
   return loaded.exports
 }
+
+function hookRuntime() {
+  const state = []
+  let cursor = 0
+  return {
+    react: {
+      useState(initial) {
+        const index = cursor++
+        if (!(index in state)) state[index] = initial
+        return [state[index], next => { state[index] = typeof next === 'function' ? next(state[index]) : next }]
+      },
+      useRef(initial) {
+        const index = cursor++
+        if (!(index in state)) state[index] = { current: initial }
+        return state[index]
+      },
+      useMemo: create => create(),
+      useEffect: effect => effect(),
+    },
+    render(hook, options) {
+      cursor = 0
+      return hook(options)
+    },
+  }
+}
+
 // Единый контракт счётчика контекста (пороги/процент/overhead) — реальный
 // модуль, а не копия констант: иначе тесты закрепят устаревшие значения.
 const contextUsage = load('src/shared/contextUsage.ts', {})
@@ -142,11 +168,10 @@ test('incremental token count sends only unseen inputs to the sidecar and ignore
 
 test('the latest measurement wins and a foreign chat never leaks in', () => {
   const events = new Map()
+  const hooks = hookRuntime()
   const cleanup = []
-  let value
   const react = {
-    useState: () => [null, next => { value = next }],
-    useRef: current => ({ current }),
+    ...hooks.react,
     useEffect: effect => { const dispose = effect(); if (dispose) cleanup.push(dispose) },
   }
   const { useContextCounter } = load('src/renderer/src/hooks/useContextCounter.ts', {
@@ -160,30 +185,40 @@ test('the latest measurement wins and a foreign chat never leaks in', () => {
     } },
   })
   try {
-    useContextCounter({ chatId: 'a', currentInput: '', modelId: 'm', isRunning: true })
+    const render = () => hooks.render(useContextCounter, { chatId: 'a', currentInput: '', modelId: 'm', isRunning: true })
+    let value = render()
     const emit = events.get('usage')
     emit({ chatId: 'a', source: 'real', estimated: 800_000, limit: 1_000_000, breakdown: { history: 800_000, system: 0, tools: 0, current: 0 } })
     events.get('context:cost')({ chatId: 'a', sessionCostCents: 400, sessionRequests: 12, lastRequestCostCents: 30, sessionIncludesAuxiliary: true, sessionUnpricedRequests: 1 })
+    value = render()
     assert.equal(value.total, 800_000, 'auxiliary billing must not alter main model context')
     assert.equal(value.sessionCostCents, 400)
     assert.equal(value.sessionUnpricedRequests, 1)
     events.get('context:cost')({ chatId: 'b', sessionCostCents: 999, sessionRequests: 20 })
+    value = render()
     assert.equal(value.sessionCostCents, 400, 'another chat must not change this total')
     // Каждый раунд реально меняет prompt (tool-результаты, новый ответ), поэтому
     // последний замер побеждает — и estimate тоже. Точность оценки обеспечивает
     // калибровка по реальным prompt_tokens, а не «замороженный» первый real.
     emit({ chatId: 'a', source: 'estimate', estimated: 100_000, limit: 1_000_000, breakdown: { history: 100_000, system: 0, tools: 0, current: 0 } })
+    value = render()
     assert.equal(value.total, 100_000, 'a newer estimate describes the next request and wins')
     emit({ chatId: 'a', source: 'estimate', scope: 'request', estimated: 120_000, limit: 1_000_000, breakdown: { history: 120_000, system: 0, tools: 0, current: 0 } })
+    value = render()
     assert.equal(value.total, 120_000)
     assert.equal(value.source, 'estimate')
     assert.equal(value.sessionCostCents, 400, 'new context estimates must retain the persistent total')
     assert.equal(value.lastRequestCostCents, 30)
     emit({ chatId: 'a', source: 'real', estimated: 110_000, limit: 1_000_000, sessionCostCents: null, sessionRequests: 0, breakdown: { history: 110_000, system: 0, tools: 0, current: 0 } })
+    value = render()
     assert.equal(value.sessionRequests, 12, 'legacy worker-local cost must not reset the ledger')
     assert.equal(value.total, 110_000)
     emit({ chatId: 'b', source: 'real', estimated: 900_000, limit: 1_000_000 })
     assert.equal(value.total, 110_000, 'a foreign chat must never overwrite this ring')
+    events.get('usage')({ chatId: 'a', source: 'real', estimated: 105_000, limit: 1_000_000, sessionCostCents: 500, sessionRequests: 11, sessionReportedRequests: 11, sessionUnpricedRequests: 0, breakdown: { history: 105_000, system: 0, tools: 0, current: 0 } })
+    value = render()
+    assert.equal(value.sessionRequests, 12, 'stale cumulative totals must not overwrite newer ledger state')
+    assert.equal(value.sessionCostCents, 400)
   } finally {
     for (const dispose of cleanup) dispose()
   }
@@ -191,14 +226,9 @@ test('the latest measurement wins and a foreign chat never leaks in', () => {
 
 test('draft tokens only change the idle next-request estimate', () => {
   const events = new Map()
-  let value
-  const react = {
-    useState: () => [null, next => { value = next }],
-    useRef: current => ({ current }),
-    useEffect: effect => effect(),
-  }
+  const hooks = hookRuntime()
   const { useContextCounter } = load('src/renderer/src/hooks/useContextCounter.ts', {
-    react, '@shared/constants': { IPC_EVENTS: { CONTEXT_USAGE: 'usage' } },
+    react: hooks.react, '@shared/constants': { IPC_EVENTS: { CONTEXT_USAGE: 'usage' } },
     '@shared/contextUsage': contextUsage,
   }, {
     setTimeout: fn => { fn(); return 1 },
@@ -207,14 +237,21 @@ test('draft tokens only change the idle next-request estimate', () => {
       context: { calculate: async () => {} },
     } },
   })
-  useContextCounter({ chatId: 'a', currentInput: 'draft '.repeat(100), modelId: 'm' })
+  const options = { chatId: 'a', currentInput: 'draft '.repeat(100), modelId: 'm', isRunning: true }
+  const render = () => hooks.render(useContextCounter, options)
+  let value = render()
   const event = { chatId: 'a', estimated: 800, limit: 1000, breakdown: { history: 800, system: 0, tools: 0, current: 0 } }
   events.get('usage')({ ...event, source: 'real', scope: 'request', modelId: 'phase-model' })
+  value = render()
   assert.equal(value.total, 800)
   assert.equal(value.currentInput, 0)
   assert.equal(value.modelId, 'phase-model')
   events.get('usage')({ ...event, source: 'estimate', scope: 'request' })
+  value = render()
   assert.equal(value.total, 800)
+  options.isRunning = false
+  value = render()
   events.get('usage')({ ...event, source: 'estimate', scope: 'next_request' })
+  value = render()
   assert.equal(value.total, 800 + contextUsage.estimateDraftTokens('draft '.repeat(100)))
 })

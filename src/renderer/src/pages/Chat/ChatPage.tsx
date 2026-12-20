@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { Reply, Copy } from 'lucide-react'
 import { copyToClipboard } from '@renderer/utils/clipboard'
@@ -9,6 +9,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { v4 as uuid } from 'uuid'
 import { useContextCounter } from '../../hooks/useContextCounter'
 import { useChatAutoscroll } from '../../hooks/useChatAutoscroll'
+import { createCompactStream, followIfPinned, selectShowLiveBubble } from './chatFeed'
 import { useBackgroundLoadFullChat } from '../../hooks/useBackgroundLoadFullChat'
 import { initChatSend, hydrateFromMain, enqueuePendingUserMsg, appendPendingSteer, removePendingSteer } from '../../hooks/useChatRunSubscription'
 import TitleBar from '../../components/layout/TitleBar/TitleBar'
@@ -119,17 +120,24 @@ function isHeavyMessageWindow(msgs: readonly Message[]): boolean {
 // возвращают эти ссылки → Object.is → без ре-рендера по неизменным полям.
 // Пустые массивы/объекты — стабильные ссылки на случай undefined.
 const EMPTY_STEPS = EMPTY_LIVE.steps
-const EMPTY_ITERS = EMPTY_LIVE.iters
 const EMPTY_TODO = EMPTY_LIVE.todo
-const EMPTY_TOOL_PROGRESS = EMPTY_LIVE.toolProgress
+
+type CompactStream = ReturnType<typeof createCompactStream>
+
+function CompactingBubble({ msg, stream }: { msg: Message; stream: CompactStream }) {
+  const compactLiveSummary = useSyncExternalStore(stream.subscribe, () => stream.get(msg.chatId))
+  const message = { ...msg, compactLiveSummary }
+  return <MessageBubble message={message} />
+}
 
 const VirtualMessageItem = memo(function VirtualMessageItem({
-  msg, vItemStart, vItemIndex, measureRef,
+  msg, compactStream, vItemStart, vItemIndex, measureRef,
   toolOutputMode, onPin, onCopy, onReply, onRewind,
   searchQuery, liveThinking, isStreaming, isWaiting, rateLimitSec, shouldAnimate,
   workdir, editorAvailable, onOrchestrationContinue, orchestrationContinued,
 }: {
   msg: Message
+  compactStream?: CompactStream
   vItemStart: number
   vItemIndex: number
   measureRef: (el: Element | null) => void
@@ -156,7 +164,7 @@ const VirtualMessageItem = memo(function VirtualMessageItem({
       ref={measureRef}
       style={{ ...itemStyle, transform: `translateY(${vItemStart}px)` }}
     >
-      <MessageBubble
+      {compactStream ? <CompactingBubble msg={msg} stream={compactStream} /> : <MessageBubble
         message={msg}
         toolOutputMode={toolOutputMode}
         onPin={onPin}
@@ -173,11 +181,12 @@ const VirtualMessageItem = memo(function VirtualMessageItem({
         editorAvailable={editorAvailable}
         onOrchestrationContinue={onOrchestrationContinue}
         orchestrationContinued={orchestrationContinued}
-      />
+      />}
     </div>
   )
 }, (prev, next) =>
   prev.msg === next.msg &&
+  prev.compactStream === next.compactStream &&
   prev.vItemStart === next.vItemStart &&
   // vItemIndex обязателен: индекс ряда (data-index) — единственный канал, по
   // которому виртуализатор сопоставляет DOM-ноду со слотом измерений. Если
@@ -267,17 +276,11 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   const liveIsThinkingLive = useChatStore(s => s.currentChatId ? s.liveByChat[s.currentChatId]?.isThinkingLive : false) ?? false
   const liveThinkingMs = useChatStore(s => s.currentChatId ? s.liveByChat[s.currentChatId]?.thinkingMs : undefined)
   const liveSteps = useChatStore(s => s.currentChatId ? s.liveByChat[s.currentChatId]?.steps : undefined) ?? EMPTY_STEPS
-  const liveIters = useChatStore(s => s.currentChatId ? s.liveByChat[s.currentChatId]?.iters : undefined) ?? EMPTY_ITERS
   const liveTodo = useChatStore(s => s.currentChatId ? s.liveByChat[s.currentChatId]?.todo : undefined) ?? EMPTY_TODO
-  const liveMsgId = useChatStore(s => s.currentChatId ? s.liveByChat[s.currentChatId]?.msgId : undefined) ?? null
-  const liveToolProgress = useChatStore(s => s.currentChatId ? s.liveByChat[s.currentChatId]?.toolProgress : undefined) ?? EMPTY_TOOL_PROGRESS
+  const showLiveBubble = useChatStore(selectShowLiveBubble)
   const liveRateLimitSec = useChatStore(s => s.currentChatId ? s.liveByChat[s.currentChatId]?.rateLimitSec : 0) ?? 0
   // language — 'ru' (default) | 'en'. Нужен для текстов Git-инструментов в углу.
   const lang = useSettingsStore(s => (s.settings['language'] as 'ru' | 'en') ?? 'ru')
-  // hasLiveText — boolean: true пока live.text непустой. Примитив →
-  // Object.is → НЕ ре-рендерит когда текст растёт (true → true).
-  // Ре-рендер только при переходе empty→non-empty и обратно.
-  const hasLiveText = useChatStore(s => !!(s.currentChatId && s.liveByChat[s.currentChatId]?.text))
   const runStatus = useChatStore(s => s.currentChatId ? s.runStatusByChat[s.currentChatId] : undefined)
   // runStatus переживает переключение чатов и приходит раньше live-гидрации.
   // Используем его как быстрый источник истины для кнопки Send/Stop, чтобы
@@ -360,6 +363,7 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   const [showSearch, setShowSearch] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchMatchIds, setSearchMatchIds] = useState<string[]>([])
+  const searchMatches = useMemo(() => new Set(searchMatchIds), [searchMatchIds])
   const [replyTo, setReplyTo] = useState<Message[]>([])
   const [selectionPopup, setSelectionPopup] = useState<{ x: number; y: number; text: string } | null>(null)
   // ── Per-chat UI state (переживает перезапуск приложения) ──
@@ -532,14 +536,7 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   // compacting-индикатор НЕ должен утекать в чужую ленту (раньше
   // isCompacting:boolean рисовал блок внизу любого открытого чата).
   const [compactingChatId, setCompactingChatId] = useState<string | null>(null)
-  // Стрим резюме при manual /compact: AI пишет резюме контекста в реальном
-  // времени, токены приходят через IPC chat:compact-stream и показываются
-  // в compacting-индикаторе (внизу чата). Копим по chatId в ref-Map — без
-  // фильтра по текущему чату, чтобы при переключении и возврате резюме
-  // было целиком (раньше фильтр по currentChatId терял начало стрима).
-  // В state — текст только для текущего чата (для рендера).
-  const [compactingSummary, setCompactingSummary] = useState('')
-  const compactingSummariesRef = useRef<Map<string, string>>(new Map())
+  const [compactStream] = useState(createCompactStream)
   // Сжатие идёт ИМЕННО в открытом сейчас чате — для индикатора/инпута.
   const isCompactingHere = compactingChatId !== null && compactingChatId === currentChatId
 
@@ -699,10 +696,10 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
       // НЕ прыгаем в низ, если пользователь читает выше: раньше pin(true) на
       // каждом завершении прогона утаскивал его к последнему сообщению. Догон
       // низа остаётся только для тех, кто и так прилип к низу.
-      if (pinnedRef.current) requestAnimationFrame(() => pinAutoscroll(true))
+      followAfterLayout(currentChatId)
     }
     prevRunSoundStatusRef.current = { chatId: currentChatId, status }
-    // pinAutoscroll объявлен ниже по коду (const), включать в deps нельзя —
+    // followAfterLayout объявлен ниже по коду (const), включать в deps нельзя —
     // упадёт с TDZ. Ссылка внутри тела эффекта безопасна после рендера.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runStatus?.status, currentChatId])
@@ -721,12 +718,10 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
       // ПЕРЕД сохранённым tail'ом, а не в конце). НЕ дублируем getMessagesPage —
       // перезапись страницей последних 50 сообщений потеряла бы divider, если
       // сохранённый tail длиннее этой страницы. Guard пропускает
-      // setMessagesWindow. Скроллим в низ (свежие сообщения ниже divider'а)
-      // + пересчитываем контекст.
+      // setMessagesWindow. Догоняем низ, только если пользователь не отлип.
       if (manualCompactJustDoneRef.current) {
         manualCompactJustDoneRef.current = false
-        isInitialScrollRef.current = true
-        requestAnimationFrame(() => pinAutoscroll(true))
+        followAfterLayout(d.chatId)
         window.syntee.context.calculate(d.chatId).catch(() => {})
         return
       }
@@ -738,12 +733,8 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
         // Авто-компакция случается ПОСРЕДИ прогона: если пользователь читает
         // выше, не выдёргиваем его к низу — окно истории заменяется, но
         // scrollTop остаётся где был.
-        const wasPinned = pinnedRef.current
         setMessagesWindow(d.chatId, res.messages, res.hasMore)
-        if (wasPinned) {
-          isInitialScrollRef.current = true
-          requestAnimationFrame(() => pinAutoscroll(true))
-        }
+        followAfterLayout(d.chatId)
         if (d.trigger === 'auto') {
           toast('Контекст автоматически сжат', 'info')
         }
@@ -755,55 +746,22 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
       }).catch(() => {})
     })
     return () => { off() }
-    // pinAutoscroll объявлен ниже по коду (const), включать его в deps нельзя —
+    // followAfterLayout объявлен ниже по коду (const), включать его в deps нельзя —
     // deps вычисляется во время рендера и упал бы с TDZ (ReferenceError:
     // cannot access before initialization). Ссылка внутри тела эффекта
     // безопасна — оно выполняется после рендера.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentChatId, setMessagesWindow, toast])
 
-  // CHAT_COMPACT_STREAM — стрим резюме при manual /compact. AI пишет резюме
-  // контекста в реальном времени; токены аккумулируются по chatId в
-  // compactingSummariesRef и показываются в compacting-индикаторе (внизу
-  // чата) как live-markdown. При start-сигнале — сброс, при chunk —
-  // аккумуляция. Только для manual /compact (авто-компакция стрим не шлёт).
-  const compactingCurrentChatIdRef = useRef(currentChatId)
-  compactingCurrentChatIdRef.current = currentChatId
+  // Не отписываемся при смене чата: по возврате индикатор прочитает весь буфер.
   useEffect(() => {
-    // Coalesce chunks arriving within one display frame. Text stays in the
-    // per-chat Map immediately; only redundant React commits are deferred.
-    let frame = 0
-    const publish = () => {
-      frame = 0
-const chatId = compactingCurrentChatIdRef.current
-      setCompactingSummary(chatId ? compactingSummariesRef.current.get(chatId) ?? '' : '')
-    }
     const off = window.syntee.on('chat:compact-stream', (data: unknown) => {
-      const d = data as { chatId: string; chunk?: string; start?: boolean }
-      // Без фильтра по currentChatId: стрим может идти в чат, который
-      // пользователь сейчас не открыл — копим в Map, чтобы при возврате
-      // резюме показалось целиком.
-      if (d.start) {
-        compactingSummariesRef.current.delete(d.chatId)
-        if (d.chatId === currentChatId) {
-          if (frame) cancelAnimationFrame(frame)
-          frame = 0
-          setCompactingSummary('')
-        }
-        return
-      }
-      if (d.chunk) {
-        const next = (compactingSummariesRef.current.get(d.chatId) ?? '') + d.chunk
-        compactingSummariesRef.current.set(d.chatId, next)
-        if (compactingCurrentChatIdRef.current === d.chatId && !frame) frame = requestAnimationFrame(publish)
-      }
+      const { chatId, start, chunk } = data as { chatId: string; start?: boolean; chunk?: string }
+      if (start) compactStream.reset(chatId)
+      if (chunk) compactStream.append(chatId, chunk)
     })
-    return () => { off(); if (frame) cancelAnimationFrame(frame) }
-  }, [currentChatId])
-
-  // Смена чата — показываем накопленное резюме сжимаемого чата (если
-  // вернулись в него), иначе пусто. Сама Map чистится по завершении /compact.
-  useEffect(() => {     setCompactingSummary(currentChatId ? compactingSummariesRef.current.get(currentChatId) ?? '' : '') }, [currentChatId])
+    return () => { off() }
+  }, [compactStream])
 
   // Смена чата — очищаем множество анимированных id, чтобы сообщения нового
   // чата анимировались при появлении (как при полном перемонте раньше).
@@ -1319,16 +1277,28 @@ const handleMouseUp = () => {
     if (st.isLoadingOlder || !st.hasOlderMessages || !st.currentChatId) return
     const oldest = st.messages[0]
     if (!oldest) return
-    const el = scrollContainerRef.current
-    if (el) prependingRef.current = { oldScrollHeight: el.scrollHeight, oldScrollTop: el.scrollTop }
+    const targetChatId = st.currentChatId
     setIsLoadingOlder(true)
     try {
-      const res = await window.syntee.chat.getMessagesPage(st.currentChatId, 50, oldest.createdAt, oldest.id) as { messages: Message[]; hasMore: boolean }
-      // Пока грузили — пользователь мог сменить чат. Не пишем в чужое окно.
-      if (useChatStore.getState().currentChatId !== st.currentChatId) return
-      prependOlderMessages(st.currentChatId, res.messages, res.hasMore)
+      const res = await window.syntee.chat.getMessagesPage(targetChatId, 50, oldest.createdAt, oldest.id) as { messages: Message[]; hasMore: boolean }
+      // RACE GUARD: пока грузили — пользователь мог сменить чат. Не пишем в чужое окно.
+      const after = useChatStore.getState()
+      if (after.currentChatId !== targetChatId) {
+        setIsLoadingOlder(false)
+        return
+      }
+      // За время IPC мог сдвинуться скролл или вырасти ответ. Снимаем
+      // геометрию непосредственно перед prepend, не на старте запроса.
+      const el = scrollContainerRef.current
+      if (el && res.messages.length) {
+        prependingRef.current = { oldScrollHeight: el.scrollHeight, oldScrollTop: el.scrollTop }
+      }
+      prependOlderMessages(targetChatId, res.messages, res.hasMore)
     } catch {
-      setIsLoadingOlder(false)
+      // IPC error — сбрасываем флаг чтобы не заблокировать следующую попытку
+      if (useChatStore.getState().currentChatId === targetChatId) {
+        setIsLoadingOlder(false)
+      }
     }
   }, [prependOlderMessages, setIsLoadingOlder])
 
@@ -1362,6 +1332,10 @@ const handleMouseUp = () => {
       }
     },
   })
+
+  const followAfterLayout = useCallback((chatId: string | null) => {
+    followIfPinned(chatId, pinnedRef, () => useChatStore.getState().currentChatId, pinAutoscroll)
+  }, [pinnedRef, pinAutoscroll])
 
   // Мгновенный скролл вниз по клику на floating-кнопку + закрепление.
   // instant=true — прыжок без анимации даже во время стрима (иначе rAF-loop
@@ -1434,7 +1408,8 @@ const handleMouseUp = () => {
   useEffect(() => {
     if (isLoadingMessages || displayMessages.length === 0) return
     if (isInitialScrollRef.current) {
-      requestAnimationFrame(() => { pinAutoscroll(true); isInitialScrollRef.current = false })
+      isInitialScrollRef.current = false
+      followAfterLayout(currentChatId)
     }
     // currentChatId в deps обязателен: окно истории почти всегда ровно 50
     // сообщений (или вся короткая история), поэтому при переключении между
@@ -1443,7 +1418,7 @@ const handleMouseUp = () => {
     // предыдущего (середина ленты вместо низа).
     // В deps именно messages.length, а не displayMessages.length: displayMessages
     // объявлен НИЖЕ по коду, его чтение в массиве зависимостей — TDZ.
-  }, [messages.length, isTyping, isLoadingMessages, isCompactingHere, pinAutoscroll, currentChatId])
+  }, [messages.length, isTyping, isLoadingMessages, isCompactingHere, followAfterLayout, currentChatId])
 
   // ── Индикатор переключения чата: показать / убрать ──────────────────────
   // showVeil монтирует индикатор и сразу же отдаёт кадр браузеру: fade-in
@@ -1554,10 +1529,7 @@ const handleMouseUp = () => {
           const freshLastId = r.messages.length ? r.messages[r.messages.length - 1].id : null
           if (cachedLastId !== freshLastId) {
             setMessagesWindow(id, r.messages, r.hasMore)
-            if (isCurrent) {
-              isInitialScrollRef.current = true
-              requestAnimationFrame(() => pinAutoscroll(true))
-            }
+            if (isCurrent) followAfterLayout(id)
           } else if (isCurrent && st.hasOlderMessages !== r.hasMore) {
             setHasOlderMessages(r.hasMore)
           }
@@ -1596,15 +1568,18 @@ const handleMouseUp = () => {
       // getMessagesPage упал — оставляем пустой чат (или stale кэш если есть).
       // Не показываем ошибку: пользователь увидит empty-state и может повторить.
     } finally {
-      // Гарантированно сбрасываем loading-флаг и вуаль, даже при ошибке
-      // или race (пользователь кликнул другой чат). Без finally isLoadingMessages
-      // мог залипнуть → ломало автоскролл.
-      setIsLoadingMessages(false)
+      // Гарантированно сбрасываем loading-флаг и вуаль, но ТОЛЬКО если этот
+      // запрос не был перебит (seq === current). Иначе два параллельных
+      // selectChat() дрались бы за общий isLoadingMessages: поздний finally
+      // от чата A мог бы сбросить флаг уже работающего чата B.
+      if (seq === chatSwitchSeqRef.current) {
+        setIsLoadingMessages(false)
+      }
       await settleFrame()
       if (seq === chatSwitchSeqRef.current) hideVeil()
     }
     // Deps: все используемые значения — стабильные store-actions/useCallback'и.
-  }, [setCurrentChat, markChatRead, setMessagesWindow, setHasOlderMessages, pinAutoscroll, showVeil, hideVeil])
+  }, [setCurrentChat, markChatRead, setMessagesWindow, setHasOlderMessages, pinAutoscroll, followAfterLayout, showVeil, hideVeil])
 
   const createNewChat = useCallback(async (projectId?: string) => {
     let pid = projectId ?? activeProjectId
@@ -2025,8 +2000,7 @@ const handleMouseUp = () => {
       } finally {
         clearTimeout(compactGuardTimer)
         setCompactingChatId(null)
-        compactingSummariesRef.current.delete(compactChatId)
-        setCompactingSummary('')
+        compactStream.reset(compactChatId)
       }
       return
     }
@@ -2299,7 +2273,8 @@ const handleMouseUp = () => {
       // виртуализатор рендерит новый item с оценочным размером, второй кадр —
       // scrollHeight актуален, прыгаем к низу. Без двойного rAF виртуализатор
       // может ещё не отдать итоговую высоту → скролл к позиции «без сообщения».
-      requestAnimationFrame(() => requestAnimationFrame(() => pinAutoscroll(true)))
+      const sentChatId = chatId
+      requestAnimationFrame(() => followAfterLayout(sentChatId))
     }
 
     // ── Обновляем историю навигации по стрелкам ──
@@ -2333,7 +2308,7 @@ const handleMouseUp = () => {
       if (isGoalCommand) toast('Не удалось запустить цель: ' + String(e), 'error')
       else if (!orchestrationToSend) toast('Не удалось отправить сообщение. ' + String((e as Error)?.message ?? e), 'error')
     } finally { if (isGoalCommand) goalActionRef.current = false }
-  }, [customCommands, currentChatId, activeProjectId, isIncognito, activeMode, planningMode, askMode, imageMode, replyTo, toast, setMessages, setChats, setCurrentChat, setProjects, setActiveProject, addMessage, pinAutoscroll, applyGoal, stopChatRun, orchestration, handleOrchestrationActivate])
+  }, [customCommands, currentChatId, activeProjectId, isIncognito, activeMode, planningMode, askMode, imageMode, replyTo, toast, setMessages, setChats, setCurrentChat, setProjects, setActiveProject, addMessage, pinAutoscroll, followAfterLayout, compactStream, applyGoal, stopChatRun, orchestration, handleOrchestrationActivate])
 
   /**
    * «Продолжить» с карточки прерванного рана.
@@ -2595,14 +2570,6 @@ const handleMouseUp = () => {
     }
   }, [currentChatId, setMessages, toast])
 
-  // Собираем отображаемые сообщения (включая live-пузырь текущего чата)
-  // live.thinking НЕ читаем — ThinkingBlock подписан на store сам (storeChatId).
-  // isThinkingLive (boolean) вместо !!live.thinking (string) — стабилен
-  // весь стрим, не вызывает ре-рендер ChatPage на каждом 50мс-флаше.
-  const hasLiveContent = hasLiveText || liveIsThinkingLive || liveSteps.length > 0 ||
-    liveIters.length > 0 || Object.keys(liveToolProgress).length > 0
-  const showLiveBubble = (hasLiveContent || isTyping) && !!liveMsgId
-
   // ── Стабильный liveThinking для live-пузыря ──────────────────────────
   // БЕЗ text — ThinkingBlock читает thinking напрямую из store (useChatStore
   // селектор по storeChatId). Раньше { text: live.thinking, ... } — НОВЫЙ
@@ -2620,7 +2587,6 @@ const handleMouseUp = () => {
     liveIsThinkingLive || liveThinkingMs !== undefined
       ? { isLive: liveIsThinkingLive, ms: liveThinkingMs, storeChatId: currentChatId ?? undefined }
       : undefined
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   , [liveIsThinkingLive, liveThinkingMs, currentChatId])
 
   const currentWorkdir = useMemo(() => {
@@ -2730,7 +2696,6 @@ const handleMouseUp = () => {
       return unfinished ? m.todo : []
     }
     return []
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveTodo, messages])
 
   const overlayActive = isTyping || overlayTodo.length > 0
@@ -2796,8 +2761,7 @@ const handleMouseUp = () => {
       // несколько секунд). После завершения заменяется реальным compact-
       // разделителем из обновлённой ленты messages. Только в чате, где
       // идёт сжатие (compactingChatId === currentChatId) — не в чужом.
-      // compactLiveSummary — стримящееся резюме (токены приходят через
-      // chat:compact-stream), показывается как live-markdown под бейджем.
+      // Резюме читает CompactingBubble: сам ряд и ключи остаются стабильны.
       result = [...result, {
         id: 'compacting-indicator',
         chatId: currentChatId || '',
@@ -2806,12 +2770,10 @@ const handleMouseUp = () => {
         createdAt: Date.now(),
         isPinned: 0,
         slashCommand: { name: 'compact', args: 'pending' },
-        compactLiveSummary: compactingSummary,
-      } as Message & { compactLiveSummary?: string }]
+      } as Message]
     }
     return result
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, showLiveBubble, liveMsgId, isCompactingHere, planningMode, compactingSummary])
+  }, [messages, showLiveBubble, currentChatId, isCompactingHere, planningMode])
 
   // getItemKey: привязываем кэш высот к message.id (не к индексу позиции) —
   // иначе при замене массива (compact вставляет divider, окно сдвигается на 1)
@@ -2827,8 +2789,8 @@ const handleMouseUp = () => {
   // фоновая сверка хвоста в selectChat; boot-refresh) НЕ инвалидирует мемо:
   // ряды остаются на позициях ПРЕЖНИХ occupants → новые сообщения налезают
   // на старые. DOM-ноды при сдвиге переносятся (не remount) → RO/ref молчат
-  // → баг жил до перемонта чата (перезаход «чинил»). Лишний полный пересчёт
-  // на токен-флеш — O(count≈20-40), ничтожен (рендер на flush и так идёт).
+  // → баг жил до перемонта чата (перезаход «чинил»). Токены ответа и резюме
+  // теперь не меняют displayMessages и не запускают полный пересчёт.
   const getItemKey = useCallback(
     (index: number) => displayMessages[index]?.id ?? index,
     [displayMessages],
@@ -3103,29 +3065,18 @@ const handleMouseUp = () => {
               className="chat-messages"
               ref={scrollContainerRef}
               onScroll={handleScroll}
-              onWheel={handleWheel}
+              onWheel={event => {
+                handleWheel(event)
+                // Wheel приходит ДО изменения scrollTop. Не даём отложенному
+                // доскроллу поглотить первый жест вверх от самого низа.
+                if (!event.ctrlKey && event.deltaY < 0 && pinnedRef.current && event.currentTarget.scrollTop > 0) {
+                  unpinAutoscroll()
+                }
+              }}
               onMouseDown={handleMouseDown}
               onTouchStart={handleTouchStart}
               onTouchMove={handleTouchMove}
             >
-              {isLoadingOlder && isLargeChat && (
-                <div
-                  style={{
-                    position: 'absolute', top: 0, left: 0, right: 0,
-                    display: 'flex', justifyContent: 'center', alignItems: 'center',
-                    padding: '6px 0', zIndex: 2, pointerEvents: 'none',
-                  }}
-                >
-                  <div
-                    style={{
-                      width: 18, height: 18, borderRadius: '50%',
-                      border: '2px solid rgba(127,127,127,0.25)',
-                      borderTopColor: 'rgba(127,127,127,0.7)',
-                      animation: 'chat-older-spin 0.7s linear infinite',
-                    }}
-                  />
-                </div>
-              )}
               <ChatRemeasureContext.Provider value={requestRemeasure}>
                 <div
                   style={{
@@ -3150,6 +3101,7 @@ const handleMouseUp = () => {
                     <VirtualMessageItem
                       key={msg.id}
                       msg={msg}
+                      compactStream={msg.id === 'compacting-indicator' ? compactStream : undefined}
                       vItemStart={vItem.start}
                       vItemIndex={vItem.index}
                       measureRef={measureRef}
@@ -3158,7 +3110,7 @@ const handleMouseUp = () => {
                       onCopy={handleCopy}
                       onReply={handleReply}
                       onRewind={handleRewind}
-                      searchQuery={searchMatchIds.includes(msg.id) ? searchQuery : undefined}
+                      searchQuery={searchMatches.has(msg.id) ? searchQuery : undefined}
                       liveThinking={msgLiveThinking}
                       isStreaming={isLive && isTyping}
                       isWaiting={isLive && isTyping}
@@ -3173,6 +3125,27 @@ const handleMouseUp = () => {
                 })}
                 </div>
               </ChatRemeasureContext.Provider>
+              {/* Якорь чтения useChatAutoscroll ищет ряды в firstElementChild.
+                  Не подменяем контейнер рядов спиннером во время догрузки. */}
+              {isLoadingOlder && isLargeChat && (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute', top: 0, left: 0, right: 0,
+                    display: 'flex', justifyContent: 'center', alignItems: 'center',
+                    padding: '6px 0', zIndex: 2, pointerEvents: 'none',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: 18, height: 18, borderRadius: '50%',
+                      border: '2px solid rgba(127,127,127,0.25)',
+                      borderTopColor: 'rgba(127,127,127,0.7)',
+                      animation: 'chat-older-spin 0.7s linear infinite',
+                    }}
+                  />
+                </div>
+              )}
             </div>
           )}
 

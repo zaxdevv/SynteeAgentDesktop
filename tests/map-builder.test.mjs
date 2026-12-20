@@ -770,9 +770,12 @@ test('queue: запрос на проект, который сейчас стр�
   const mod = loadMapBuilder({ store, indexer, sidecar, semantic, projects: { [projectId]: { id: projectId, name: 'P1', workdir } } })
   const manager = bootManager(mod)
 
-  // Сборка идёт (как при сверке инвентаря посреди прохода) — enqueue обязан
-  // поставить ещё один проход, а не молча отказать.
+  // Сборка идёт (как при сверке инвентаря посреди прохода) — повторный
+  // ручной запрос получает явный статус, а не молча отбрасывается.
   manager.building = projectId
+  manager.explicitBuild = projectId
+  assert.equal(manager.rebuildProject(projectId), 'already-running')
+  manager.explicitBuild = null
   manager.enqueue(projectId)
   manager.enqueue(projectId)
   assert.deepEqual(manager.queue, [projectId], 'проект в очереди ровно один раз')
@@ -816,8 +819,17 @@ test('opening a watched map reuses it while explicit rebuild and inventory repla
   assert.equal(buildCount(), 1)
 
   fs.writeFileSync(path.join(workdir, 'added.ts'), 'export function added() {}\n')
-  manager.rebuildProject(projectId)
-  manager.rebuildProject(projectId)
+  // Зафиксируем окно между постановкой и стартом worker: повторный запрос
+  // должен наблюдать именно queued, а не зависеть от скорости event loop.
+  manager.loopActive = true
+  const firstRebuild = manager.rebuildProject(projectId)
+  const secondRebuild = manager.rebuildProject(projectId)
+  assert.equal(firstRebuild, 'queued', 'первый ручной rebuild ставится в очередь')
+  assert.equal(secondRebuild, 'already-queued', 'повторный rebuild явно дедуплицируется')
+  assert.deepEqual(manager.queue, [projectId], 'повторный rebuild не дублирует очередь')
+  assert.ok(store.files.has('a.ts'), 'старый граф остаётся доступным до завершения нового прохода')
+  manager.loopActive = false
+  manager.kick()
   assert.ok(await ready(2), 'rebuild remains available')
   assert.ok(store.files.has('added.ts'), 'manual rebuild picks up files missed by the old inventory')
 

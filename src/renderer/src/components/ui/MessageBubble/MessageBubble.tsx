@@ -29,6 +29,7 @@ import type { OrchestrationProgress } from '../../../utils/orchestrationProgress
 import ThinkingBlock from '../ThinkingBlock/ThinkingBlock'
 import { useUIStore, type AvatarStyle } from '../../../store/ui.store'
 import { useChatStore } from '../../../store/chat.store'
+import { useShallow } from 'zustand/react/shallow'
 import { tabActions } from '../../../store/tabs.store'
 import { remarkFilePaths, PATH_RE, isValidPathMatch } from '../../../utils/remarkFilePaths'
 import { openFilePath } from '../../../utils/openFilePath'
@@ -1535,74 +1536,34 @@ const MessageBubble = memo(function MessageBubble({
   // Есть несохранённые правки (кроме удаления) → акцентная подсветка пузыря.
   const editorDraftDirty = !!editorDraft && !editorDraft.deleted
 
-  // ── Live-текст из store: только для live-пузыря ──────────────────────
-  // ChatPage больше не кладёт streamingText в displayMessages → memo
-  // стабилен между 50мс-флашами → виртуализатор не инвалидирует кэш.
-  // MessageBubble сам подписывается на live.text по message.chatId.
-  // Для не-live: селектор возвращает undefined → '' → stable → 0 ре-рендеров.
-  // Для live: селектор возвращает live.text → меняется 20×/сек →
-  // MessageBubble ре-рендерится (только live-пузырь, остальные не затронуты).
-  // Условие isLiveBubble (без isStreaming): после завершения стрима
-  // live.text ещё не сброшен → текст виден до прихода реального сообщения.
+  // Один селектор вместо 11 подписок на каждый смонтированный ряд. Для
+  // истории даже не читаем liveByChat. Для live не берём весь объект:
+  // на thinking и outputSpeed подписаны дочерние компоненты. Проверяем id,
+  // не isStreaming: текст должен остаться до прихода сохранённого ответа.
   const isLiveBubble = message.id === 'live-streaming-bubble' || message.id === 'split-live-streaming-bubble'
-  const liveText = useChatStore(s =>
-    isLiveBubble && message.chatId
-      ? s.liveByChat[message.chatId]?.text
-      : undefined
-  ) ?? ''
-  // ── Live-state from store: only for live-bubble ─────────────────────
-  // Раньше эти поля паковались в live-bubble объект через displayMessages
-  // → displayMessages ре-вычислялся на каждый tool step / progress event →
-  // виртуализатор инвалидировал кэш, другие ряды затрагивались. Теперь
-  // MessageBubble сам подписывается на нужные поля store (как уже делал для
-  // live.text). displayMessages стабилен между tool-событиями.
-  const liveItersFromStore = useChatStore(s =>
-    isLiveBubble && message.chatId ? s.liveByChat[message.chatId]?.iters : undefined
-  )
-  const liveTodoFromStore = useChatStore(s =>
-    isLiveBubble && message.chatId ? s.liveByChat[message.chatId]?.todo : undefined
-  )
-  const agentStatusFromStore = useChatStore(s =>
-    isLiveBubble && message.chatId ? s.liveByChat[message.chatId]?.agentStatus : undefined
-  )
-  const toolProgressFromStore = useChatStore(s =>
-    isLiveBubble && message.chatId ? s.liveByChat[message.chatId]?.toolProgress : undefined
-  )
-  const spawnedAgentsFromStore = useChatStore(s =>
-    isLiveBubble && message.chatId ? s.liveByChat[message.chatId]?.spawnedAgents : undefined
-  )
-  // ── Прогресс оркестрации ────────────────────────────────────────────
-  // Live-пузырь читает массив напрямую из store (событие
-  // agent:orchestration_progress мержит фазы в буфер, см. useOrchestrationProgress).
-  // Сохранённое сообщение — из message.orchestration (persisted main'ом).
-  // Селекторы узкие: массив получает новую ссылку только при событиях
-  // оркестрации, поэтому чужие обновления live-state не пробивают memo.
-  const orchestrationFromStore = useChatStore(s =>
-    isLiveBubble && message.chatId ? s.liveByChat[message.chatId]?.orchestration : undefined
-  )
-  const runStatusFromStore = useChatStore(s =>
-    isLiveBubble && message.chatId ? s.runStatusByChat[message.chatId]?.status : undefined
-  )
+  const live = useChatStore(useShallow(s => {
+    if (!isLiveBubble || !message.chatId) return undefined
+    const data = s.liveByChat[message.chatId]
+    return {
+      text: data?.text, iters: data?.iters, todo: data?.todo, steps: data?.steps,
+      agentStatus: data?.agentStatus, toolProgress: data?.toolProgress,
+      spawnedAgents: data?.spawnedAgents, orchestration: data?.orchestration,
+      retry: data?.retry, lastError: data?.lastError,
+      status: s.runStatusByChat[message.chatId]?.status,
+    }
+  }))
+  const liveText = live?.text ?? ''
   const orchestration = isLiveBubble
-    ? orchestrationFromStore
+    ? live?.orchestration
     : (message as Message & { orchestration?: OrchestrationProgress[] }).orchestration
   // Различение «остановлено / упало / завершено без подтверждения»:
   // live — статус рана из store, история — message.finishReason.
   const orchestrationRunStatus: OrchestrationRunStatus = isLiveBubble
-    ? (runStatusFromStore === 'compacting' ? 'running' : runStatusFromStore)
+    ? (live?.status === 'compacting' ? 'running' : live?.status)
     : message.finishReason === 'stopped' ? 'cancelled'
       : message.finishReason === 'error' ? 'error'
         : message.finishReason === 'done' ? 'done'
           : undefined
-  const retryFromStore = useChatStore(s =>
-    isLiveBubble && message.chatId ? s.liveByChat[message.chatId]?.retry : undefined
-  )
-  const lastErrorFromStore = useChatStore(s =>
-    isLiveBubble && message.chatId ? s.liveByChat[message.chatId]?.lastError : undefined
-  )
-  const liveStepsFromStore = useChatStore(s =>
-    isLiveBubble && message.chatId ? s.liveByChat[message.chatId]?.steps : undefined
-  )
   // Служебные теги <final_answer> невидимы: срезаем их и из живого текста
   // (в т.ч. недописанный хвост тега, чтобы он не мигал при печати), и из
   // сохранённого content (на случай ответов вне agent-цикла). User-сообщения
@@ -1739,7 +1700,7 @@ const MessageBubble = memo(function MessageBubble({
             isUser={isUser}
             searchQuery={searchQuery}
             toolOutputMode={toolOutputMode}
-            toolSteps={isLiveBubble ? (liveStepsFromStore as Message['toolSteps']) : message.toolSteps}
+            toolSteps={isLiveBubble ? live?.steps : message.toolSteps}
             onPin={onPin}
             onCopy={handleCopy}
             onReadAloud={handleReadAloud}
@@ -1751,17 +1712,17 @@ const MessageBubble = memo(function MessageBubble({
             liveThinking={liveThinking}
             isStreaming={isStreaming}
             isWaiting={isWaiting}
-            liveIters={liveItersFromStore}
-            liveTodo={liveTodoFromStore}
+            liveIters={live?.iters}
+            liveTodo={live?.todo}
             liveTextAfter={effectiveLiveTextAfter}
             rateLimitSec={rateLimitSec}
             userMarkdown={isUser ? userMarkdown : true}
             timeEl={timeEl}
-            agentStatus={agentStatusFromStore}
-            retry={retryFromStore}
-            lastError={lastErrorFromStore}
-            toolProgress={toolProgressFromStore}
-            spawnedAgents={spawnedAgentsFromStore}
+            agentStatus={live?.agentStatus}
+            retry={live?.retry}
+            lastError={live?.lastError}
+            toolProgress={live?.toolProgress}
+            spawnedAgents={live?.spawnedAgents}
             orchestration={orchestration}
             orchestrationRunStatus={orchestrationRunStatus}
             onOrchestrationContinue={onOrchestrationContinue}
@@ -1777,29 +1738,29 @@ const MessageBubble = memo(function MessageBubble({
         isUser={isUser}
         searchQuery={searchQuery}
         toolOutputMode={toolOutputMode}
-        toolSteps={isLiveBubble ? (liveStepsFromStore as Message['toolSteps']) : message.toolSteps}
-        onPin={onPin}
-        onCopy={handleCopy}
-        onReadAloud={handleReadAloud}
-        onReply={handleReply}
-        onRewind={handleRewind}
-        message={message}
-        isPinned={message.isPinned as number}
-        createdAt={message.createdAt}
-        liveThinking={liveThinking}
-        isStreaming={isStreaming}
-        isWaiting={isWaiting}
-        liveIters={liveItersFromStore}
-        liveTodo={liveTodoFromStore}
-        liveTextAfter={effectiveLiveTextAfter}
-        rateLimitSec={rateLimitSec}
-        userMarkdown={isUser ? userMarkdown : true}
-        timeEl={timeEl}
-        agentStatus={agentStatusFromStore}
-        retry={retryFromStore}
-        lastError={lastErrorFromStore}
-        toolProgress={toolProgressFromStore}
-        spawnedAgents={spawnedAgentsFromStore}
+          toolSteps={isLiveBubble ? live?.steps : message.toolSteps}
+          onPin={onPin}
+          onCopy={handleCopy}
+          onReadAloud={handleReadAloud}
+          onReply={handleReply}
+          onRewind={handleRewind}
+          message={message}
+          isPinned={message.isPinned as number}
+          createdAt={message.createdAt}
+          liveThinking={liveThinking}
+          isStreaming={isStreaming}
+          isWaiting={isWaiting}
+          liveIters={live?.iters}
+          liveTodo={live?.todo}
+          liveTextAfter={effectiveLiveTextAfter}
+          rateLimitSec={rateLimitSec}
+          userMarkdown={isUser ? userMarkdown : true}
+          timeEl={timeEl}
+          agentStatus={live?.agentStatus}
+          retry={live?.retry}
+          lastError={live?.lastError}
+          toolProgress={live?.toolProgress}
+          spawnedAgents={live?.spawnedAgents}
         orchestration={orchestration}
         orchestrationRunStatus={orchestrationRunStatus}
         onOrchestrationContinue={onOrchestrationContinue}

@@ -361,13 +361,27 @@ class ProjectMapManager {
    *  Старый граф НЕ чистим: карта остаётся рабочей (и поиск по ней), пока
    *  новый проход не завершится успешно. Документы семантики тоже не
    *  удаляем — sync сохраняет векторы неизменённых текстов (hash-гейт), а
-   *  осиротевшие документы снимает pruneProjectDocs после успешного прохода. */
-  rebuildProject(projectId: string): void {
+   *  осиротевшие документы снимает pruneProjectDocs после успешного прохода.
+   *
+   *  Возвращаем состояние запроса, чтобы повторный клик не выглядел как
+   *  успешная новая постановка: он либо уже выполняется, либо уже стоит в
+   *  очереди. Это также оставляет один force-флаг и одну запись проекта в
+   *  очереди на любой момент времени. */
+  rebuildProject(projectId: string): 'queued' | 'already-running' | 'already-queued' {
     if (!this.enabled || !this.running || this.stopRequested) throw new Error('Включите карту проекта в настройках.')
     if (!getProjectById(projectId)) throw new Error('Проект не найден.')
-    if (this.forceRebuild.has(projectId) || this.explicitBuild === projectId) return
+
+    const running = this.explicitBuild === projectId
+    // Обычная фоновая запись в queue ещё не является ручной пересборкой:
+    // её нужно повысить до force, а второй ручной запрос уже дедуплицировать.
+    if (running) return 'already-running'
+    if (this.forceRebuild.has(projectId)) return 'already-queued'
+
     this.forceRebuild.add(projectId)
     const current = this.building
+    // Не прерываем другую явную пересборку: она уже выполняется и сама
+    // сохранит старый граф до успешного завершения. Наш запрос останется в
+    // очереди и будет выполнен следом.
     if (current && !this.explicitBuild) {
       this.cancelBuild.add(current)
       if (current !== projectId) this.enqueue(current)
@@ -375,6 +389,7 @@ class ProjectMapManager {
     semanticWorker.nudge()
     this.queue = [projectId, ...this.queue.filter(id => id !== projectId)]
     this.kick()
+    return 'queued'
   }
 
   /** Построить карту проекта, если её ещё нет (или устарела). */
