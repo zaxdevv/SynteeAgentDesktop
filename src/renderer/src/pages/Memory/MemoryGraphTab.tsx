@@ -96,6 +96,7 @@ function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: Me
   useEffect(() => {
     void load()
     return () => { graphLoad.current++ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load])
 
   // ─── Filtered data ─────────────────────────────────────────────────────────

@@ -94,7 +94,7 @@ import { installPendingOnQuit, startUpdatePolling, stopUpdatePolling } from './u
 import { initModelCatalog, refreshCatalog } from '../core/tokens/modelCatalog'
 import { initSkillManager } from '../core/skills/skillManager'
 import { initCommandManager } from '../core/commands/commandManager'
-import { initMcpManager } from '../core/mcp/McpManager'
+import { initMcpManager, getMcpManager } from '../core/mcp/McpManager'
 import { initPluginManager, getPluginManager } from '../core/plugins/pluginManager'
 import { migrateGlobalMcpToFile } from '../core/mcp/mcpConfig'
 import { ptyManager } from './managers/PtyManager'
@@ -648,6 +648,8 @@ app.on('before-quit', () => {
   mainWindow?.flushBounds()
   ptyManager.killAll()
   localModels.shutdown()
+  // Останавливаем MCP серверы — убиваем дочерние процессы.
+  try { getMcpManager().disconnectAll().catch(() => {}) } catch { /* ok — best-effort */ }
   // Останавливаем опрос обновлений и Git Sync Monitor.
   stopUpdatePolling()
   // Если обновление уже скачано и проверено — ставим его при выходе.

@@ -405,7 +405,7 @@ function ChatInput({
         .then((o: ProjectPermissionOverride | null) => setProjOverride(o))
         .catch(() => setProjOverride(null))
     } else {
-      setProjOverride(null)
+      setProjOverride(prev => prev === null ? prev : null)
     }
   }, [projectId])
 
@@ -803,7 +803,10 @@ function ChatInput({
     const text = liveText.trim()
     const ext = getPluginsExt()
     if (!ext.autocomplete) return
-    if (!text || text.startsWith('/') || argPickerCmd || text.length > PLUGIN_AUTO_MAX_CHARS) { setPluginAuto(null); return }
+    if (!text || text.startsWith('/') || argPickerCmd || text.length > PLUGIN_AUTO_MAX_CHARS) {
+      setPluginAuto(prev => prev === null ? prev : null)
+      return
+    }
     const reqId = ++pluginAutoReqRef.current
     const timer = setTimeout(async () => {
       try {
@@ -831,7 +834,7 @@ function ChatInput({
   // Смена чата/очистка поля — закрываем меню.
   useEffect(() => {
     pluginAutoReqRef.current++
-    setPluginAuto(null)
+    setPluginAuto(prev => prev === null ? prev : null)
   }, [chatId])
 
   // ── @mention: выбор элемента из дропдауна ──

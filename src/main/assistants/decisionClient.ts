@@ -41,8 +41,9 @@ async function responseJson(response: Response): Promise<unknown> {
 
 function readProbabilities(payload: unknown, count: number): Probabilities {
   if (!record(payload) || payload.error || !record(payload.answers)) throw new Error('В ответе нет решений System One.')
+  const answers = payload.answers as Record<string, unknown>
   return Array.from({ length: count }, (_, index) => {
-    const answer = payload.answers['hint' + index]
+    const answer = answers['hint' + index]
     if (!record(answer) || typeof answer.noul !== 'number' || !Number.isFinite(answer.noul)
       || answer.noul < 0 || answer.noul > 1) throw new Error('Сервер решений вернул неверную вероятность.')
     return answer.noul

@@ -228,7 +228,7 @@ export function PieChart({ spec }: { spec: ChartSpec }) {
   }
 
   let angle = -Math.PI / 2 // старт с 12 часов
-  const sectors = []
+  const sectors: Array<{ i: number; v: number; frac: number; x0: number; y0: number; x1: number; y1: number; xi0: number; yi0: number; xi1: number; yi1: number; large: number; lx: number; ly: number }> = []
   for (const [i, v] of data.entries()) {
     const frac = v / total
     const a0 = angle

@@ -92,7 +92,7 @@ import { processAttachmentsAndStream } from './chatAttachments'
 import { createCompactDivider, emitChatCompacted, getLiveMessages, persistTailToolTrim } from './chatCompaction'
 import { autoNameChat, isChatTitleDefault } from './chatAutoTitle'
 import {
-  broadcastGoal, broadcastTaskSummary, cancelledDelegatedStarts, chatStopImpl, drainQueue,
+  broadcastGoal, broadcastTaskSummary, cancelledDelegatedStarts, cancelledRegularStarts, chatStopImpl, drainQueue,
   emitQueueUpdate, ensureToolResults, failRunCleanup, flushRunIter, buildFinalIters,
   refreshDelegationSummary, sendChatMessageProgrammatic, updateForegroundBusy, type IpcMainWindow,
 } from './chatRunSupport'
@@ -1043,6 +1043,10 @@ async function runChatSendScoped(
     // здесь для workerData.
 
     if (cancelledDelegatedStarts.has(assistantMsgId)) throw new Error('Delegated request cancelled during preparation')
+    if (cancelledRegularStarts.has(assistantMsgId)) {
+      cancelledRegularStarts.delete(assistantMsgId)
+      throw new Error('Request cancelled during preparation')
+    }
     // ── Мини-агенты: снапшот настроек и briefing-continuity на старте воркера ──
     // Настройки передаём в workerData, чтобы глобальный Off действовал с ПЕРВОГО
     // раунда: attachAssistants() при выключенных мини-агентах вообще не шлёт

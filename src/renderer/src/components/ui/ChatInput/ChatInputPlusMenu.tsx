@@ -272,7 +272,7 @@ export function ChatInputPlusMenu({
   useEffect(() => {
     if (!open || !sections.files) return
     const q = fileQuery.trim()
-    if (!q) { setFileResults([]); setFileLoading(false); return }
+    if (!q) { setFileResults(prev => prev.length === 0 ? prev : []); setFileLoading(false); return }
     setFileLoading(true)
     const token = ++fileToken.current
     const timer = window.setTimeout(() => {

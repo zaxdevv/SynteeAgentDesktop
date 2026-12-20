@@ -35,8 +35,9 @@ export class PlanProgress {
     }
   }
 
-  check(): PlanItem[] {
-    if (this.calls < PLAN_PROGRESS_INTERVAL) return []
+  /** Returns completed items. Pass force=true to check even before interval threshold. */
+  check(force = false): PlanItem[] {
+    if (!force && this.calls < PLAN_PROGRESS_INTERVAL) return []
     this.calls %= PLAN_PROGRESS_INTERVAL
     const completed: PlanItem[] = []
     this.items = this.items.map(item => {

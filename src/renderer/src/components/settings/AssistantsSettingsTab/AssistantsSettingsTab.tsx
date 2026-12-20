@@ -139,7 +139,7 @@ export default function AssistantsSettingsTab() {
     refreshRuntime()
     const unsubscribe = window.syntee.assistants.onSetupProgress(progress => {
       if (progress.phase === 'ready' || progress.phase === 'error') {
-        setSetup(null)
+        setSetup(prev => prev === null ? prev : null)
         refreshRuntime()
       } else {
         setSetup(progress)

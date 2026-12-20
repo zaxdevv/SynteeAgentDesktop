@@ -104,7 +104,7 @@ export default function ApprovalModeSelector({
       setScope(overrideActive ? 'project' : 'global')
       setAutoPanelOpen(false)
     }
-  }, [open])
+  }, [open, overrideActive])
 
   useEffect(() => {
     if (!open) return

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
 import { Settings as SettingsIcon, SlidersHorizontal, Gauge, Bell, ScrollText, ArrowRight, FlaskConical, MessageSquare, Database } from 'lucide-react'
@@ -47,6 +47,9 @@ export default function Settings() {
   const toast = useToast()
   const { confirm, dialog: confirmDialog } = useConfirm()
 
+  const thresholdsInitialized = useRef(false)
+  const notifConfigInitialized = useRef(false)
+
   const [notifConfig, setNotifConfig] = useState({
     webhook_url: '',
     email: '',
@@ -64,28 +67,28 @@ export default function Settings() {
     maxAttempts: '12',
   })
 
-  const configMap = new Map((configQ.data ?? []).map((c) => [c.key, c.value]))
+  const configMap = useMemo(() => new Map((configQ.data ?? []).map((c) => [c.key, c.value])), [configQ.data])
 
   // Sync thresholds from server config once loaded
   useEffect(() => {
-    if (!configQ.data) return
+    if (!configQ.data || thresholdsInitialized.current) return
     const stored = configMap.get('thresholds') as Record<string, number | string> | undefined
     if (stored) {
       setThresholds({
-        maxLatency: stored.maxLatency != null ? String(stored.maxLatency) : thresholds.maxLatency,
-        errorRate: stored.errorRate != null ? String(stored.errorRate) : thresholds.errorRate,
-        cooldown: stored.cooldown != null ? String(stored.cooldown) : thresholds.cooldown,
-        blockDuration: stored.blockDuration != null ? String(stored.blockDuration) : thresholds.blockDuration,
-        maxKeysPer429: stored.maxKeysPer429 != null ? String(stored.maxKeysPer429) : thresholds.maxKeysPer429,
-        maxAttempts: stored.maxAttempts != null ? String(stored.maxAttempts) : thresholds.maxAttempts,
+        maxLatency: stored.maxLatency != null ? String(stored.maxLatency) : '5000',
+        errorRate: stored.errorRate != null ? String(stored.errorRate) : '5',
+        cooldown: stored.cooldown != null ? String(stored.cooldown) : '60',
+        blockDuration: stored.blockDuration != null ? String(stored.blockDuration) : '600',
+        maxKeysPer429: stored.maxKeysPer429 != null ? String(stored.maxKeysPer429) : '6',
+        maxAttempts: stored.maxAttempts != null ? String(stored.maxAttempts) : '12',
       })
+      thresholdsInitialized.current = true
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [configQ.data])
+  }, [configQ.data, configMap])
 
   // Sync notification config from server once loaded
   useEffect(() => {
-    if (!notifConfigQ.data) return
+    if (!notifConfigQ.data || notifConfigInitialized.current) return
     const cfg = notifConfigQ.data
     setNotifConfig({
       webhook_url: cfg.webhook_url ?? '',
@@ -94,6 +97,7 @@ export default function Settings() {
       alert_latency: cfg.alert_thresholds?.latency != null ? String(cfg.alert_thresholds.latency) : '5000',
       alert_key_failures: cfg.alert_thresholds?.key_failures != null ? String(cfg.alert_thresholds.key_failures) : '3',
     })
+    notifConfigInitialized.current = true
   }, [notifConfigQ.data])
 
   const handleSaveThresholds = () => {
@@ -438,10 +442,14 @@ function RateLimitRow({
   const updateMut = useUpdateRateLimitMutation()
   const [rpm, setRpm] = useState(rl.rpm)
   const [tpm, setTpm] = useState(rl.tpm)
+  const syncedRef = useRef({ rpm: rl.rpm, tpm: rl.tpm })
 
   useEffect(() => {
-    setRpm(rl.rpm)
-    setTpm(rl.tpm)
+    if (syncedRef.current.rpm !== rl.rpm || syncedRef.current.tpm !== rl.tpm) {
+      setRpm(rl.rpm)
+      setTpm(rl.tpm)
+      syncedRef.current = { rpm: rl.rpm, tpm: rl.tpm }
+    }
   }, [rl.rpm, rl.tpm])
 
   const commit = (nextRpm: number, nextTpm: number) => {

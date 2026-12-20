@@ -96,7 +96,7 @@ import { processAttachmentsAndStream } from './chatAttachments'
 import { runChatSend, chatSendHandler } from './chatSendEngine'
 import { compactDividerCreatedAt, createCompactDivider, emitChatCompacted, getLiveMessages, persistTailToolTrim } from './chatCompaction'
 import {
-  broadcastGoal, buildFinalIters, buildLiveIters, cancelledDelegatedStarts,
+  broadcastGoal, buildFinalIters, buildLiveIters, cancelledDelegatedStarts, cancelledRegularStarts,
   
   dismissPendingQuestions, drainQueue, emitQueueUpdate, failRunCleanup,
   
@@ -599,7 +599,12 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     const run = activeRuns.get(chatId)
     if (run?.msgId !== requestId) {
       if (activeRunMeta.get(chatId)?.msgId !== requestId) return false
-      cancelledDelegatedStarts.add(requestId)
+      // Mark request as cancelled before worker is created
+      if (cancelledDelegatedStarts.has(requestId)) {
+        cancelledDelegatedStarts.add(requestId)
+      } else {
+        cancelledRegularStarts.add(requestId)
+      }
       // Keep the slot reserved until preparation observes cancellation.
       emitRunStatus(win, chatId, 'cancelled', requestId)
       return true

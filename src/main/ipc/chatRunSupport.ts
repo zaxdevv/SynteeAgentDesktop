@@ -191,6 +191,7 @@ export interface ProgrammaticChatSendParams {
 }
 // Request-scoped cancellation during async preparation, before a Worker exists.
 export const cancelledDelegatedStarts = new Set<string>()
+export const cancelledRegularStarts = new Set<string>()
 export let chatStopImpl: ((chatId: string, requestId: string) => boolean) | null = null
 export let chatSendImpl: ((params: ProgrammaticChatSendParams) => Promise<{ userMsg: Message; assistantMsgId: string; queued?: boolean }>) | null = null
 

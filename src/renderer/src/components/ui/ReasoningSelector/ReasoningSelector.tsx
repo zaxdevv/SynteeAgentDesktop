@@ -144,11 +144,14 @@ export default function ReasoningSelector({ modelId, value, onChange }: Reasonin
   // модель не принадлежит gateway.
   const [catalogMeta, setCatalogMeta] = useState<ModelMeta | null>(null)
   useEffect(() => {
-    if (!needCatalog) return
+    if (!needCatalog) {
+      setCatalogMeta(prev => prev === null ? prev : null)
+      return
+    }
     let cancelled = false
     // Сброс от предыдущей модели: пока летит новый запрос, не показываем
     // спеку старой (при сбое IPC она бы осталась навсегда).
-    setCatalogMeta(null)
+    setCatalogMeta(prev => prev === null ? prev : null)
     ;(window.syntee.models.getAll() as Promise<ModelMeta[]>)
       .then(all => {
         if (cancelled) return

@@ -408,6 +408,19 @@ export class McpManager {
     }
   }
 
+  /** Отключение всех серверов (shutdown при выходе из приложения). */
+  async disconnectAll(): Promise<void> {
+    const promises: Promise<void>[] = []
+    for (const [serverId, client] of this.clients) {
+      promises.push(client.disconnect().catch(err => {
+        log('[McpManager] disconnectAll: failed to disconnect %s: %s', serverId, err instanceof Error ? err.message : String(err))
+      }))
+    }
+    await Promise.allSettled(promises)
+    this.clients.clear()
+    this.lastConnectAttempt.clear()
+  }
+
   /** Lazy-подключение: создаёт клиент если нет, подключает. */
   private async ensureConnected(config: McpServerConfig): Promise<McpClient | null> {
     if (this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) return null

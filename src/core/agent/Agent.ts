@@ -1073,13 +1073,20 @@ export class Agent {
         && this.janitor.shouldScan(this.janitorRoundCounter, messages as ChatMessage[], scanMode, tailOverride, forcedJanitorScan)
       this.forceJanitorMode = null
       if (this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled && janitorDue) {
-        const report = this.janitor.scan(messages as ChatMessage[], this.janitorRoundCounter, scanMode, tailOverride, contextCalibration)
-        log('[Agent] janitor scan round=%s mode=%s actions=%d saved=%d enabled=%s', this.janitorRoundCounter, scanMode, report.actions.length, report.totalTokensSaved, this.assistantsSettings.enabled)
-        // J2: не применяем микро-компакции — они инвалидируют кэш чаще, чем экономят.
-        if (report.actions.length > 0 && report.totalTokensSaved >= this.assistantsSettings.janitorMinSavingsTokens) {
-          // Снапшот ДО скана уже посчитан в этом раунде — второй раз не считаем.
-          this.applyJanitorReport(messages, report, callbacks, roundSchemas, requestContext, contextCalibration, requestModel)
-        } else {
+        try {
+          const report = this.janitor.scan(messages as ChatMessage[], this.janitorRoundCounter, scanMode, tailOverride, contextCalibration)
+          log('[Agent] janitor scan round=%s mode=%s actions=%d saved=%d enabled=%s', this.janitorRoundCounter, scanMode, report.actions.length, report.totalTokensSaved, this.assistantsSettings.enabled)
+          // J2: не применяем микро-компакции — они инвалидируют кэш чаще, чем экономят.
+          if (report.actions.length > 0 && report.totalTokensSaved >= this.assistantsSettings.janitorMinSavingsTokens) {
+            // Снапшот ДО скана уже посчитан в этом раунде — второй раз не считаем.
+            this.applyJanitorReport(messages, report, callbacks, roundSchemas, requestContext, contextCalibration, requestModel)
+          } else {
+            this.onAssistantEvent?.({ kind: 'janitor_skip' })
+          }
+        } catch (err) {
+          // Failsafe: вспомогательное сжатие не должно ронять основной run.
+          log('[Agent] janitor scan failed, keeping original context: %s', err instanceof Error ? err.message : String(err))
+          this.forceJanitorMode = null
           this.onAssistantEvent?.({ kind: 'janitor_skip' })
         }
       }
