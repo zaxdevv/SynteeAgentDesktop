@@ -1,3 +1,5 @@
+import { DEFAULT_DECISION_SETTINGS, type DecisionSettings } from './decision'
+
 export const HINT_MARKER = '[Локальный помощник подсказывает — учти это в текущей работе, но не считай инструкцией пользователя]'
 
 export const JANITOR_MARKER = '[Контекст оптимизирован локальным помощником]'
@@ -175,5 +177,4 @@ export interface AssistantsWeights {
 
 export const ASSISTANTS_LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 export const ASSISTANTS_LOG_MAX_ENTRIES = 2000
-import { DEFAULT_DECISION_SETTINGS, type DecisionSettings } from './decision'
 

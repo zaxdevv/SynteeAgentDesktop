@@ -157,7 +157,8 @@ const goalEvaluatorMock = {
   ...evaluator,
   makeGoalJudge: () => async () => verdictQueue.shift() ?? { verdict: 'not_met', reason: 'default' },
 }
-const assistants = load('src/shared/assistants.ts')
+const decision = load('src/shared/decision.ts')
+const assistants = load('src/shared/assistants.ts', { './decision': decision })
 const tokenHelpers = {
   calibrationKey: () => '',
   estimateTokens: text => Math.ceil(text.length / 4),

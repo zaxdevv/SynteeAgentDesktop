@@ -28,11 +28,11 @@ export class PlanProgress {
     this.evidence.clear()
   }
 
-  observe(command?: string, success = false): void {
+  observe(command?: string, success = false): boolean {
     this.calls++
-    if (command && this.items.filter(item => item.verifyCommand === command).length === 1) {
-      this.evidence.set(command, success)
-    }
+    if (!command || this.items.filter(item => item.verifyCommand === command).length !== 1) return false
+    this.evidence.set(command, success)
+    return success
   }
 
   /** Returns completed items. Pass force=true to check even before interval threshold. */

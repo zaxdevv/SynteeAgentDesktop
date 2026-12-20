@@ -131,13 +131,10 @@ fn response_result_and_params_are_wire_compatible() {
 #[test]
 fn removed_fast_context_methods_are_unsupported() {
     for method in ["index", "search", "clear", "startWatching", "stopWatching", "status"] {
-        let error = dispatch(Request {
-            id: json!(1),
-            method: method.to_owned(),
-            params: json!({}),
-        })
-        .err()
-        .expect("removed method must fail");
+        let error =
+            dispatch(Request { id: json!(1), method: method.to_owned(), params: json!({}) })
+                .err()
+                .expect("removed method must fail");
         assert!(matches!(error, syntee_sidecar::common::error::SidecarError::UnsupportedMethod(_)));
     }
 }

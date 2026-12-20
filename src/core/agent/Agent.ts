@@ -804,6 +804,7 @@ export class Agent {
     const contextStore = {
       modelAssignments,
       customModels: this.store.get('customModels'),
+      cachedModels: this.store.get('cachedModels'),
       mainModel: this.store.get('mainModel'),
       subagentModel: this.store.get('subagentModel'),
     }
@@ -2170,13 +2171,25 @@ export class Agent {
             result = { success: false, output: '', error: `Internal tool error in ${fn.name}: ${errMsg}` }
           }
           if (isMcpTool && callSignal?.aborted) return
-          if (!dryRunMode && !isHiddenTool && !callSignal?.aborted && planProgress.items.length
-            && this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled) {
+          if (!dryRunMode && !isHiddenTool && !callSignal?.aborted && planProgress.items.length) {
             const command = fn.name === 'run_command' && (this.toolDispatcher.commandsRun?.length ?? 0) > commandCount
               ? this.toolDispatcher.commandsRun.at(-1) : undefined
             const actualCwd = command?.cwd ?? commandCwd
             const sameProject = this.workdir && actualCwd && resolve(actualCwd) === resolve(this.workdir)
-            planProgress.observe(sameProject ? command?.command.trim() : undefined, command?.success === true && result.success)
+            const verifiedCommand = planProgress.observe(
+              sameProject ? command?.command.trim() : undefined,
+              command?.success === true && result.success,
+            )
+            if (verifiedCommand) {
+              const completed = planProgress.check(true)
+              if (completed.length) {
+                runCallbacks.onTodoUpdate?.(planProgress.items.map(({ text, status }) => ({ text, status })))
+                const items = completed.slice(0, 4).map(({ text }) => this.toolDispatcher.maskSecretValuesInText(text).slice(0, 100))
+                const advice: AgentMessage = { role: 'user', content: 'Checklist items confirmed by successful commands: ' + JSON.stringify(items) }
+                messages.push(advice)
+                injectedAdvice.add(advice)
+              }
+            }
           }
 
           // Fix 3: сброс loop-guard при успешном выполнении. Модель вышла
@@ -2469,7 +2482,7 @@ export class Agent {
           })
         }
 
-        if (!signal?.aborted && this.assistantsSettings.enabled && this.assistantsSettings.janitorEnabled) {
+        if (!signal?.aborted && planProgress.items.length > 0) {
           const completed = planProgress.check()
           if (completed.length) {
             runCallbacks.onTodoUpdate?.(planProgress.items.map(({ text, status }) => ({ text, status })))

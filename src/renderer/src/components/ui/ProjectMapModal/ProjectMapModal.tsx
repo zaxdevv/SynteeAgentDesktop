@@ -33,8 +33,6 @@ const KIND_LABELS: Record<string, string> = {
 
 const FILTER_KINDS: CodeNodeKind[] = ['function', 'class', 'variable', 'interface', 'enum', 'field']
 const EMPTY_GRAPH: CodeMapGraph = { nodes: [], edges: [] }
-type RebuildRequestResult = { status: 'queued' | 'already-running' | 'already-queued' }
-
 function basename(p: string): string {
   return p.split('/').pop() ?? p
 }
@@ -232,9 +230,7 @@ function ProjectMapDialog({ onClose, projectId, projectName, workdir }: Omit<Pro
     setRebuildError(null)
     setRebuildNotice(null)
     try {
-      // preload сохраняет обратную совместимость с boolean, а IPC сейчас
-      // возвращает статус запроса — не считаем already-* новой постановкой.
-      const result = await window.syntee.projectMap.rebuild(projectId) as unknown as RebuildRequestResult
+      const result = await window.syntee.projectMap.rebuild(projectId)
       if (result?.status === 'already-running') {
         setRebuildNotice('Пересборка уже выполняется.')
       } else if (result?.status === 'already-queued') {

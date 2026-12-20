@@ -201,7 +201,11 @@ function ChatInput({
   // Глобальные настройки авто-режима (agentPermissions.autoMode) и проектный
   // override — для панели настроек защиты в ApprovalModeSelector.
   const [globalAuto, setGlobalAuto] = useState<Partial<AutoModeSettings>>({})
-  const [projOverride, setProjOverride] = useState<ProjectPermissionOverride | null>(null)
+  const [projectOverrideState, setProjectOverrideState] = useState<{ projectId: string; value: ProjectPermissionOverride | null } | null>(null)
+  const projOverride = projectOverrideState && projectOverrideState.projectId === projectId ? projectOverrideState.value : null
+  const setProjOverride = useCallback((value: ProjectPermissionOverride | null) => {
+    if (projectId) setProjectOverrideState({ projectId, value })
+  }, [projectId])
   const [slashCmds, setSlashCmds] = useState<SlashCommand[]>([])
   const [slashIdx, setSlashIdx] = useState(0)
   // Превью вложения из чипов инпут-бара (модалка-лайтбокс)
@@ -248,8 +252,7 @@ function ChatInput({
   // заново собирал списки скиллов/команд + читал SQLite).
   const mentionDebounceRef = useRef<number | null>(null)
   // ── Autocomplete-провайдеры плагинов (registerAutocomplete) ──
-  // pluginAuto — открытое меню: ответ провайдера + выбранный индекс.
-  const [pluginAuto, setPluginAuto] = useState<{ data: PluginAutoResult; idx: number } | null>(null)
+  const [pluginAutoState, setPluginAutoState] = useState<{ key: string; value: { data: PluginAutoResult; idx: number } | null } | null>(null)
   const pluginAutoReqRef = useRef(0)
   const [sendBurst, setSendBurst] = useState(false)
   const uiSounds = useUIStore(s => s.uiSounds)
@@ -274,6 +277,12 @@ function ChatInput({
   // затереть более свежий текст и прыгнуть кареткой. Исключение — смена chatId:
   // там value применяется безусловно (см. ниже).
   const [liveText, setLiveText] = useState(value)
+  const pluginAutoKey = `${chatId}\u0000${liveText}`
+  const pluginAuto = pluginAutoState?.key === pluginAutoKey ? pluginAutoState.value : null
+  const setPluginAuto = (next: { data: PluginAutoResult; idx: number } | null) => setPluginAutoState({ key: pluginAutoKey, value: next })
+  const updatePluginAuto = (update: (current: { data: PluginAutoResult; idx: number }) => { data: PluginAutoResult; idx: number }) => {
+    if (pluginAuto) setPluginAuto(update(pluginAuto))
+  }
   const liveTextRef = useRef(value)
   const lastEmittedRef = useRef<string | null>(null)
   const prevValuePropRef = useRef(value)
@@ -398,16 +407,16 @@ function ChatInput({
     refreshSecrets()
   }, [refreshSecrets])
 
-  // Проектный override разрешений — перезагружается при смене проекта чата
+  // Проектный override keyed in state, so no effect-side reset is needed when
+  // the selected chat has no project or switches to a different project.
   useEffect(() => {
-    if (projectId) {
-      window.syntee.agent.getProjectPermissions(projectId)
-        .then((o: ProjectPermissionOverride | null) => setProjOverride(o))
-        .catch(() => setProjOverride(null))
-    } else {
-      setProjOverride(prev => prev === null ? prev : null)
-    }
-  }, [projectId])
+    if (!projectId) return
+    let active = true
+    window.syntee.agent.getProjectPermissions(projectId)
+      .then((value: ProjectPermissionOverride | null) => { if (active) setProjOverride(value) })
+      .catch(() => { if (active) setProjOverride(null) })
+    return () => { active = false }
+  }, [projectId, setProjOverride])
 
   /** Выбор режима: project-scope → override проекта, иначе глобально. */
   const handleApprovalChange = (mode: ApprovalMode | null, scope: 'global' | 'project') => {
@@ -802,40 +811,24 @@ function ChatInput({
   useEffect(() => {
     const text = liveText.trim()
     const ext = getPluginsExt()
-    if (!ext.autocomplete) return
-    if (!text || text.startsWith('/') || argPickerCmd || text.length > PLUGIN_AUTO_MAX_CHARS) {
-      setPluginAuto(prev => prev === null ? prev : null)
-      return
-    }
+    if (!ext.autocomplete || !text || text.startsWith('/') || argPickerCmd || text.length > PLUGIN_AUTO_MAX_CHARS) return
     const reqId = ++pluginAutoReqRef.current
     const timer = setTimeout(async () => {
       try {
         const res = await ext.autocomplete?.({ text })
         if (reqId !== pluginAutoReqRef.current) return
-        if (!res || !Array.isArray(res.suggestions) || res.suggestions.length === 0) {
-          setPluginAuto(null)
-          return
-        }
+        if (!res || !Array.isArray(res.suggestions) || res.suggestions.length === 0) return
         const firstWord = text.split(/\s+/)[0]?.toLowerCase() ?? ''
         const trigger = (res.trigger || '').toLowerCase()
-        if (!trigger || firstWord !== trigger || !text.includes(' ')) {
-          setPluginAuto(null)
-          return
-        }
+        if (!trigger || firstWord !== trigger || !text.includes(' ')) return
         setPluginAuto({ data: res, idx: 0 })
-      } catch {
-        if (reqId === pluginAutoReqRef.current) setPluginAuto(null)
+      } catch (error) {
+        console.error('[chat input autocomplete] provider failed', error)
       }
     }, 250)
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveText])
-
-  // Смена чата/очистка поля — закрываем меню.
-  useEffect(() => {
-    pluginAutoReqRef.current++
-    setPluginAuto(prev => prev === null ? prev : null)
-  }, [chatId])
+  }, [liveText, chatId])
 
   // ── @mention: выбор элемента из дропдауна ──
   // Заменяем @токен в тексте на ЧИП с токеном [[attach:id]] — как все
@@ -968,12 +961,12 @@ function ChatInput({
       const n = pluginAuto.data.suggestions.length
       if (e.key === 'ArrowUp') {
         e.preventDefault()
-        setPluginAuto(st => (st ? { ...st, idx: (st.idx - 1 + n) % n } : st))
+        updatePluginAuto(st => ({ ...st, idx: (st.idx - 1 + n) % n }))
         return
       }
       if (e.key === 'ArrowDown') {
         e.preventDefault()
-        setPluginAuto(st => (st ? { ...st, idx: (st.idx + 1) % n } : st))
+        updatePluginAuto(st => ({ ...st, idx: (st.idx + 1) % n }))
         return
       }
       if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {

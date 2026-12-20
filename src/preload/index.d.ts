@@ -1,5 +1,6 @@
 import type { SkillFolderUpdate } from '../shared/types';
 import type { SubagentOverviewItem } from '../shared/types/subagentOverview';
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- declaration shape is exported below as SynteeAPI.
 declare const synteeAPI: {
     window: {
         hide: () => Promise<any>;
@@ -1385,7 +1386,7 @@ declare const synteeAPI: {
             imports: import("../shared/projectMap").CodeMapEdge[];
             importedBy: import("../shared/projectMap").CodeMapEdge[];
         }>;
-        rebuild: (projectId: string) => Promise<boolean>;
+        rebuild: (projectId: string) => Promise<{ status: 'queued' | 'already-running' | 'already-queued' }>;
         ensure: (projectId: string) => Promise<boolean>;
         setActiveProject: (projectId: string | null) => Promise<boolean>;
         onProgress: (cb: (p: import("../shared/projectMap").CodeMapProgress) => void) => () => void;

@@ -23,8 +23,6 @@ const SEMANTIC_LABELS: Record<string, string> = {
   error: 'ошибка',
 }
 
-type RebuildRequestResult = { status: 'queued' | 'already-running' | 'already-queued' }
-
 /** Живой статус семантики из прогресс-событий (между перезагрузками listStats). */
 type SemanticLive = Record<string, CodeMapSemanticStatus>
 
@@ -138,7 +136,7 @@ export default function ProjectMapSettingsTab() {
     })
     setRebuilds(prev => ({ ...prev, [projectId]: null }))
     try {
-      const result = await window.syntee.projectMap.rebuild(projectId) as unknown as RebuildRequestResult
+      const result = await window.syntee.projectMap.rebuild(projectId)
       if (result?.status === 'already-running' || result?.status === 'already-queued') {
         setRebuildNotices(prev => ({
           ...prev,

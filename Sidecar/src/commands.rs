@@ -152,10 +152,7 @@ pub fn dispatch(request: Request) -> Result<CommandOutcome> {
             let params: BusyParams = parse_params(request.params)?;
             // Semantic-индексатор памяти уступает фореграунду, пока флаг поднят.
             crate::semantic::set_foreground_busy(params.busy);
-            Ok(CommandOutcome {
-                result: json!({ "foregroundBusy": params.busy }),
-                shutdown: false,
-            })
+            Ok(CommandOutcome { result: json!({ "foregroundBusy": params.busy }), shutdown: false })
         }
         "tokensCount" => {
             let params: TokensCountParams = parse_params(request.params)?;
@@ -241,9 +238,7 @@ pub fn dispatch(request: Request) -> Result<CommandOutcome> {
                 "query" => crate::semantic::embed::EmbedPrefix::Query,
                 "passage" => crate::semantic::embed::EmbedPrefix::Passage,
                 other => {
-                    return Err(SidecarError::InvalidRequest(format!(
-                        "unknown prefix: {other}"
-                    )))
+                    return Err(SidecarError::InvalidRequest(format!("unknown prefix: {other}")))
                 }
             };
             let vectors = embedder.embed_batch(&params.texts, prefix)?;

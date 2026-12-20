@@ -264,6 +264,9 @@ export class McpClient {
 
   /** Отключение и очистка. Безопасно вызывать многократно. */
   async disconnect(): Promise<void> {
+    // Защита от повторных вызовов во время disconnect
+    if (this._status === 'disconnected' && !this.client) return
+
     this.addLog('info', 'Отключение (по запросу)')
     try { await this.client?.close() } catch { /* ignore */ }
     this.client = null

@@ -138,9 +138,7 @@ fn shared_environment() -> Result<&'static Environment> {
         .map_err(|error| SidecarError::Model(format!("onnx environment: {error}")))?;
     // Гонка двух первых загрузок: проигравший отбрасывает своё окружение.
     let _ = ENVIRONMENT.set(environment);
-    ENVIRONMENT
-        .get()
-        .ok_or_else(|| SidecarError::Model("onnx environment unavailable".to_owned()))
+    ENVIRONMENT.get().ok_or_else(|| SidecarError::Model("onnx environment unavailable".to_owned()))
 }
 
 /// Поднимает ONNX-сессию под выбранный провайдер.
@@ -158,9 +156,7 @@ fn build_session(
         match build_session_inner(environment, model_path, true) {
             Ok(session) => return Ok((session, true)),
             Err(error) => {
-                eprintln!(
-                    "[semantic] DirectML недоступен ({error}); откат на CPU"
-                );
+                eprintln!("[semantic] DirectML недоступен ({error}); откат на CPU");
             }
         }
     }
@@ -168,11 +164,7 @@ fn build_session(
     Ok((session, false))
 }
 
-fn build_session_inner(
-    environment: &Environment,
-    model_path: &Path,
-    dml: bool,
-) -> Result<Session> {
+fn build_session_inner(environment: &Environment, model_path: &Path, dml: bool) -> Result<Session> {
     let mut builder = Session::builder(environment)
         .map_err(|error| SidecarError::Model(format!("session builder: {error}")))?
         .with_intra_threads(semantic_intra_threads())
@@ -278,11 +270,8 @@ impl E5Embedder {
                 .encode(prompt, true)
                 .map_err(|error| SidecarError::Model(format!("tokenize: {error}")))?;
             let mut ids: Vec<i64> = encoding.get_ids().iter().map(|v| i64::from(*v)).collect();
-            let mut mask: Vec<i64> = encoding
-                .get_attention_mask()
-                .iter()
-                .map(|v| i64::from(*v))
-                .collect();
+            let mut mask: Vec<i64> =
+                encoding.get_attention_mask().iter().map(|v| i64::from(*v)).collect();
             if ids.len() > MAX_TOKENS {
                 ids.truncate(MAX_TOKENS);
                 mask.truncate(MAX_TOKENS);

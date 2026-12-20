@@ -14,7 +14,8 @@ function load(file, dependencies) {
   }).outputText, { module, exports: module.exports, require: name => name in dependencies ? dependencies[name] : require(name), TextEncoder })
   return module.exports
 }
-const assistants = load('src/shared/assistants.ts', {})
+const decision = load('src/shared/decision.ts', {})
+const assistants = load('src/shared/assistants.ts', { './decision': decision })
 const contextUsage = load('src/shared/contextUsage.ts', {})
 const usage = load('src/core/tokens/usageTracker.ts', {
   './modelCatalog': {}, './gatewayModelsCache': {}, '../../shared/data/builtinModels': {},

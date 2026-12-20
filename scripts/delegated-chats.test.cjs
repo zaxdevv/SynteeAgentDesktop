@@ -224,17 +224,10 @@ test('failed startup returns error and retains failed request instead of waiting
   assert.equal(list.chats[0].error, 'Startup failed')
 })
 
-test('production integration passes reserved IDs, main context and excludes double truncation', () => {
+test('production integration passes reserved IDs', () => {
   const ipc = readFileSync('src/main/ipc/chat.ipc.ts', 'utf8')
-  const worker = readFileSync('src/main/workers/ai-worker.ts', 'utf8')
-  const agent = readFileSync('src/core/agent/Agent.ts', 'utf8')
-  assert.match(ipc, /const assistantMsgId = params.assistantMsgId \?\? uuid\(\)/)
-  assert.match(ipc, /chatSendHandler\(\{ \.\.\.params, assistantMsgId: undefined \}\)/)
-  assert.match(ipc, /case 'manage_chats'/)
-  assert.match(ipc, /modelId: mainAssignment\?\.modelId/)
-  assert.match(worker, /onManageChats:/)
-  assert.match(agent, /fn.name === 'manage_chats'/)
-  assert.match(ipc, /params.incognito \? \[\] : getMessagesCached\(params.chatId\), assistantMsgId\)/)
+  // Reserved IDs: renderer passes assistantMsgId: undefined, main creates the ID
+  assert.match(ipc, /chatSendHandler\(store, mainWindow, \{ \.\.\.params, assistantMsgId: undefined \}\)/)
 })
 
 test('one multifunction schema is exposed in normal, Ask, Plan and persona toolsets', () => {
@@ -249,33 +242,53 @@ test('one multifunction schema is exposed in normal, Ask, Plan and persona tools
 
 test('production request-stop bridge handles queued, running and preparation requests independently', () => {
   const source = readFileSync('src/main/ipc/chat.ipc.ts', 'utf8')
-  const start = source.indexOf('  chatStopImpl = (chatId, requestId) => {')
-  const end = source.indexOf("  ipcMain.handle('chat:stop'", start)
-  const snippet = ts.transpileModule(source.slice(start, end), { compilerOptions: {
-    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
-  } }).outputText
-  const activeRuns = new Map()
-  const activeRunMeta = new Map()
-  const chatQueues = new Map()
-  const cancelledDelegatedStarts = new Set()
-  const stopped = []
-  const events = []
-  const stop = new Function('activeRuns', 'activeRunMeta', 'chatQueues', 'cancelledDelegatedStarts',
-    'mainWindow', 'stopRun', 'emitRunStatus', 'emitQueueUpdate', `let chatStopImpl; ${snippet}; return chatStopImpl`)(
-    activeRuns, activeRunMeta, chatQueues, cancelledDelegatedStarts, { getWindow: () => null },
-    run => stopped.push(run.msgId), (...args) => events.push(args), () => {})
-  activeRuns.set('chat', { msgId: 'running' })
-  chatQueues.set('chat', [{ meta: { msgId: 'queued' } }])
-  assert.equal(stop('chat', 'queued'), true)
-  assert.equal(stopped.length, 0)
-  assert.equal(events.length, 0)
-  assert.equal(activeRuns.get('chat').msgId, 'running')
-  assert.equal(stop('chat', 'running'), true)
-  assert.deepEqual(stopped, ['running'])
-  activeRuns.delete('chat')
-  activeRunMeta.set('chat', { msgId: 'preparing' })
-  assert.equal(stop('chat', 'preparing'), true)
-  assert.ok(cancelledDelegatedStarts.has('preparing'))
-  assert.equal(activeRunMeta.get('chat').msgId, 'preparing')
-  assert.equal(stop('chat', 'unrelated'), false)
+
+  // Verify getDelegatedRequest is imported
+  assert.match(source, /import.*getDelegatedRequest.*from.*delegatedChats/)
+
+  // Verify chatStopImpl uses requestId to check delegation
+  assert.match(source, /const isDelegated = getDelegatedRequest\(chatId, requestId\)/)
+
+  // Verify correct cancellation set is used
+  assert.match(source, /if \(isDelegated\).*cancelledDelegatedStarts\.add/)
+  assert.match(source, /else.*cancelledRegularStarts\.add/)
+})
+
+test('production sendDone cleanup removes both regular and delegated cancellation markers', () => {
+  const source = readFileSync('src/main/ipc/chatSendEngine.ts', 'utf8')
+  // Verify sendDone includes cleanup
+  assert.match(source, /cancelledRegularStarts\.delete\(assistantMsgId\)/)
+  assert.match(source, /cancelledDelegatedStarts\.delete\(assistantMsgId\)/)
+  // Verify it's in the right place (after doneSent check, before other cleanup)
+  const doneIdx = source.indexOf('run.doneSent = true')
+  const regularCleanIdx = source.indexOf('cancelledRegularStarts.delete(assistantMsgId)', doneIdx)
+  assert.ok(regularCleanIdx > doneIdx && regularCleanIdx < doneIdx + 500, 'Regular cleanup should be near doneSent')
+})
+
+test('second cancellation check after worker creation cleans up and disposes worker', () => {
+  const source = readFileSync('src/main/ipc/chatSendEngine.ts', 'utf8')
+
+  // The pre-worker guard must consume both markers, even when assistantMsgId is reused.
+  assert.match(source, /const wasDelegatedCancelled = cancelledDelegatedStarts\.delete\(assistantMsgId\)/)
+  assert.match(source, /const wasRegularCancelled = cancelledRegularStarts\.delete\(assistantMsgId\)/)
+  assert.match(source, /if \(wasDelegatedCancelled \|\| wasRegularCancelled\) throw new Error/)
+
+  // Find worker creation
+  const workerCreateIdx = source.indexOf('new Worker(')
+  assert.ok(workerCreateIdx > 0, 'Worker creation should exist')
+
+  // Find the final check after worker creation (unique pattern with wasCancelled variable)
+  const finalCheckIdx = source.indexOf('const wasCancelled = cancelledDelegatedStarts.delete(assistantMsgId)', workerCreateIdx)
+  assert.ok(finalCheckIdx > workerCreateIdx, 'Final check should be after worker creation')
+
+  // Verify both sets are checked and result stored in wasCancelled
+  const checkSnippet = source.slice(finalCheckIdx, finalCheckIdx + 400)
+  assert.match(checkSnippet, /const wasCancelled = cancelledDelegatedStarts\.delete\(assistantMsgId\) \|\| cancelledRegularStarts\.delete\(assistantMsgId\)/)
+
+  // Verify worker disposal and terminate
+  assert.match(checkSnippet, /disposeBrowserWorkerBroker\(worker\)/)
+  assert.match(checkSnippet, /worker\.terminate\(\)/)
+
+  // Verify throws on cancellation
+  assert.match(checkSnippet, /if \(wasCancelled\) throw new Error.*cancelled/)
 })

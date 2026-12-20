@@ -36,21 +36,12 @@ export function useChatInputVoice({ value, onChangeValue, textareaRef }: UseChat
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [voice.state])
 
-  // При cancel/error — восстанавливаем исходный value.
-  useEffect(() => {
-    if (voice.state === 'error') {
-      onChangeValue(preVoiceValueRef.current)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [voice.state])
-
   // Анимированная «печать» распознанного текста по словам. Таймер хранится в
   // ref чтобы survive re-render'ы; ref на callback для доступа к свежему value.
   const voiceTypingRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const voiceWordsQueueRef = useRef<string[]>([])
-  const valueRef = useRef(value)
-  valueRef.current = value
   const [isVoiceTyping, setIsVoiceTyping] = useState(false)
+  const latestValue = value
 
   // Стоп анимации печати (и финальный flush текста).
   const stopVoiceTyping = useCallback(() => {
@@ -69,9 +60,10 @@ export function useChatInputVoice({ value, onChangeValue, textareaRef }: UseChat
     if (words.length === 0) return
     voiceWordsQueueRef.current = words
     setIsVoiceTyping(true)
-    // Если в поле уже есть текст — добавляем пробел перед голосовым фрагментом.
-    const sep = valueRef.current && !valueRef.current.endsWith(' ') && !valueRef.current.endsWith('\n') ? ' ' : ''
-    let acc = valueRef.current + sep
+    // value is captured from the current render; interval owns the local buffer.
+    const currentValue = latestValue
+    const sep = currentValue && !currentValue.endsWith(' ') && !currentValue.endsWith('\n') ? ' ' : ''
+    let acc = currentValue + sep
     voiceTypingRef.current = setInterval(() => {
       const w = voiceWordsQueueRef.current.shift()
       if (!w) { stopVoiceTyping(); return }
@@ -83,17 +75,7 @@ export function useChatInputVoice({ value, onChangeValue, textareaRef }: UseChat
         if (el) { el.scrollTop = el.scrollHeight }
       })
     }, 55)
-  }, [stopVoiceTyping, onChangeValue, textareaRef])
-
-  // При ошибке/прерывании — останавливаем анимацию.
-  useEffect(() => {
-    if (voice.state === 'error' || voice.state === 'idle') {
-      // если таймер ещё активен и очередь не пуста — продолжаем печатать (idle
-      // после успешного stop() — анимация должна докрутиться). Прерываем только
-      // при явной ошибке.
-      if (voice.state === 'error') stopVoiceTyping()
-    }
-  }, [voice.state, stopVoiceTyping])
+  }, [stopVoiceTyping, onChangeValue, textareaRef, latestValue])
 
   // Cleanup при unmount.
   useEffect(() => {
@@ -104,20 +86,26 @@ export function useChatInputVoice({ value, onChangeValue, textareaRef }: UseChat
   // idle/error → start(); recording → stop() → восстановить базу + анимация
   //   печати финального текста по словам.
   const handleMicClick = useCallback(() => {
-    if (voice.state === 'idle' || voice.state === 'error') {
+    if (voice.state === 'error') {
+      stopVoiceTyping()
+      onChangeValue(preVoiceValueRef.current)
+      void voice.start()
+    } else if (voice.state === 'idle') {
       void voice.start()
     } else if (voice.state === 'recording') {
       void voice.stop().then(text => {
-        if (!text) return
+        if (!text) {
+          stopVoiceTyping()
+          onChangeValue(preVoiceValueRef.current)
+          return
+        }
         // Восстанавливаем базу (pre-voice value) и анимированно печатаем финал.
-        const base = preVoiceValueRef.current
-        onChangeValue(base)
-        valueRef.current = base
+        onChangeValue(preVoiceValueRef.current)
         startVoiceTyping(text)
       })
     }
     // transcribing — игнорируем (идёт распознавание, дождитесь)
-  }, [voice, startVoiceTyping, onChangeValue])
+  }, [voice, startVoiceTyping, stopVoiceTyping, onChangeValue])
 
   return { voice, isVoiceTyping, handleMicClick }
 }

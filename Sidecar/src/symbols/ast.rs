@@ -318,7 +318,12 @@ enum Scope {
     Function,
 }
 
-fn walk(tree: &tree_sitter::Tree, source: &str, language_name: &str, skip_references: bool) -> FileSymbols {
+fn walk(
+    tree: &tree_sitter::Tree,
+    source: &str,
+    language_name: &str,
+    skip_references: bool,
+) -> FileSymbols {
     let mut definitions: Vec<SymbolDef> = Vec::new();
     let mut imports: Vec<String> = Vec::new();
     let mut references: Vec<String> = Vec::new();
@@ -519,12 +524,7 @@ fn call_site(node: Node<'_>, source: &str, parent: Option<String>) -> Option<Cal
             .map(|t| t.trim().to_owned())
             .filter(|t| is_name_like(t));
     }
-    Some(CallSite {
-        name,
-        line: node.start_position().row + 1,
-        parent_name: parent,
-        receiver,
-    })
+    Some(CallSite { name, line: node.start_position().row + 1, parent_name: parent, receiver })
 }
 
 /// Callee text → (last segment, first segment). `store.load` → ("load",
@@ -573,7 +573,8 @@ fn import_details_from_node(node: Node<'_>, source: &str) -> Vec<ImportDetail> {
             return specs
                 .iter()
                 .filter_map(|spec| {
-                    let path = spec.child_by_field_name("path").and_then(|n| node_text(n, source))?;
+                    let path =
+                        spec.child_by_field_name("path").and_then(|n| node_text(n, source))?;
                     let module = unquote(path);
                     if module.is_empty() {
                         return None;
@@ -720,8 +721,22 @@ fn collect_nodes<'tree>(node: Node<'tree>, kind: &str) -> Vec<Node<'tree>> {
 
 fn collect_binding_identifiers(node: Node<'_>, source: &str) -> Vec<String> {
     const IMPORT_KEYWORDS: &[&str] = &[
-        "import", "from", "as", "use", "type", "require", "include", "pub", "mod",
-        "crate", "extern", "package", "namespace", "using", "default", "static",
+        "import",
+        "from",
+        "as",
+        "use",
+        "type",
+        "require",
+        "include",
+        "pub",
+        "mod",
+        "crate",
+        "extern",
+        "package",
+        "namespace",
+        "using",
+        "default",
+        "static",
     ];
     let mut names = Vec::new();
     let mut seen = HashSet::new();
@@ -769,8 +784,21 @@ fn unquote(text: &str) -> String {
 
 fn strip_import_keywords(text: &str) -> String {
     const KEYWORDS: &[&str] = &[
-        "import", "from", "use", "using", "require", "require_once", "include",
-        "include_once", "extern", "crate", "mod", "package", "namespace", "pub", "static",
+        "import",
+        "from",
+        "use",
+        "using",
+        "require",
+        "require_once",
+        "include",
+        "include_once",
+        "extern",
+        "crate",
+        "mod",
+        "package",
+        "namespace",
+        "pub",
+        "static",
     ];
     let mut rest = text.trim().trim_end_matches(';').trim();
     loop {
@@ -792,11 +820,7 @@ fn strip_import_keywords(text: &str) -> String {
 
 fn last_path_segment(path: &str) -> Option<String> {
     let normalized = path.replace("::", ".").replace('\\', ".");
-    normalized
-        .rsplit('.')
-        .next()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && s != "*")
+    normalized.rsplit('.').next().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty() && s != "*")
 }
 
 /// Definition name: the reliable `name` field first, then a declarator chain,
@@ -889,14 +913,13 @@ fn doc_comment_text(line: &str, language_name: &str) -> Option<String> {
         return Some(line[2..].trim().to_string());
     }
     if line.starts_with("/*") || line.starts_with('*') {
-        let t = line
-            .trim_start_matches("/*")
-            .trim_start_matches('*')
-            .trim_end_matches("*/")
-            .trim();
+        let t = line.trim_start_matches("/*").trim_start_matches('*').trim_end_matches("*/").trim();
         return Some(t.to_string());
     }
-    if line.starts_with('#') && !line.starts_with("#[") && crate::symbols::lexical::hash_starts_comment(language_name) {
+    if line.starts_with('#')
+        && !line.starts_with("#[")
+        && crate::symbols::lexical::hash_starts_comment(language_name)
+    {
         return Some(line.trim_start_matches('#').trim().to_string());
     }
     None
@@ -911,10 +934,8 @@ fn python_docstring(node: Node<'_>, source: &str) -> Option<String> {
         return None;
     }
     let text = node_text(stmt, source)?.trim().to_string();
-    let stripped = text
-        .strip_prefix("\"\"\"")
-        .or_else(|| text.strip_prefix("'''"))
-        .unwrap_or(&text);
+    let stripped =
+        text.strip_prefix("\"\"\"").or_else(|| text.strip_prefix("'''")).unwrap_or(&text);
     let stripped = stripped
         .strip_suffix("\"\"\"")
         .or_else(|| stripped.strip_suffix("'''"))
@@ -930,7 +951,12 @@ fn python_docstring(node: Node<'_>, source: &str) -> Option<String> {
 /// Собрать doc-контекст: комментарии-документация и декораторы подряд над
 /// определением (до пустой строки или кода) + docstring для Python.
 /// Порядок — как в исходнике: комментарии, декораторы, docstring.
-fn capture_doc(node: Node<'_>, source: &str, language_name: &str, lines: &[&str]) -> Option<String> {
+fn capture_doc(
+    node: Node<'_>,
+    source: &str,
+    language_name: &str,
+    lines: &[&str],
+) -> Option<String> {
     let mut decorators: Vec<String> = Vec::new();
     let mut comments: Vec<String> = Vec::new();
     let mut row = node.start_position().row;
@@ -1090,7 +1116,8 @@ mod tests {
     fn python_calls_and_imports() {
         let source = "from pkg.store import load, save as persist\nimport os.path\n\ndef alpha():\n    load(1)\n    os.path.join('a')\n";
         let symbols = extract(source, "python", false).expect("python grammar");
-        let from = symbols.import_details.iter().find(|i| i.source == "pkg.store").expect("from import");
+        let from =
+            symbols.import_details.iter().find(|i| i.source == "pkg.store").expect("from import");
         assert!(from.names.contains(&"load".to_owned()));
         assert!(from.names.contains(&"persist".to_owned()));
         assert!(symbols.import_details.iter().any(|i| i.source == "os.path"));
@@ -1109,36 +1136,56 @@ mod tests {
         assert!(fs.names.contains(&"wf".to_owned()));
         let path = symbols.import_details.iter().find(|i| i.source == "path").expect("path import");
         assert!(path.names.contains(&"path".to_owned()));
-        let utils = symbols.import_details.iter().find(|i| i.source == "./utils").expect("utils import");
+        let utils =
+            symbols.import_details.iter().find(|i| i.source == "./utils").expect("utils import");
         assert!(utils.names.contains(&"utils".to_owned()));
-        let side = symbols.import_details.iter().find(|i| i.source == "./side-effect").expect("side-effect import");
+        let side = symbols
+            .import_details
+            .iter()
+            .find(|i| i.source == "./side-effect")
+            .expect("side-effect import");
         assert!(side.names.is_empty());
     }
 
     #[test]
     fn rust_go_c_import_details() {
-        let rust = extract("use std::collections::HashMap;\nuse crate::store::{Store, load};\nmod helpers;\n", "rust", true)
-            .expect("rust grammar");
-        let std = rust.import_details.iter().find(|i| i.source.contains("std::collections")).expect("std import");
+        let rust = extract(
+            "use std::collections::HashMap;\nuse crate::store::{Store, load};\nmod helpers;\n",
+            "rust",
+            true,
+        )
+        .expect("rust grammar");
+        let std = rust
+            .import_details
+            .iter()
+            .find(|i| i.source.contains("std::collections"))
+            .expect("std import");
         assert!(std.names.contains(&"HashMap".to_owned()));
-        let crate_import = rust.import_details.iter().find(|i| i.source.contains("crate::store")).expect("crate import");
+        let crate_import = rust
+            .import_details
+            .iter()
+            .find(|i| i.source.contains("crate::store"))
+            .expect("crate import");
         assert!(crate_import.names.contains(&"Store".to_owned()));
         assert!(crate_import.names.contains(&"load".to_owned()));
         assert!(rust.import_details.iter().any(|i| i.source == "helpers"));
 
-        let go = extract("package main\n\nimport (\n  \"fmt\"\n  f \"os\"\n)\n", "go", true).expect("go grammar");
+        let go = extract("package main\n\nimport (\n  \"fmt\"\n  f \"os\"\n)\n", "go", true)
+            .expect("go grammar");
         assert!(go.import_details.iter().any(|i| i.source == "fmt"));
         let os = go.import_details.iter().find(|i| i.source == "os").expect("os import");
         assert!(os.names.contains(&"f".to_owned()));
 
-        let c = extract("#include <stdio.h>\n#include \"local.h\"\n", "c", true).expect("c grammar");
+        let c =
+            extract("#include <stdio.h>\n#include \"local.h\"\n", "c", true).expect("c grammar");
         assert!(c.import_details.iter().any(|i| i.source == "stdio.h"));
         assert!(c.import_details.iter().any(|i| i.source == "local.h"));
     }
 
     #[test]
     fn bash_source_is_an_import() {
-        let symbols = extract("source ./lib.sh\n. ./other.sh\necho hi\n", "bash", false).expect("bash grammar");
+        let symbols = extract("source ./lib.sh\n. ./other.sh\necho hi\n", "bash", false)
+            .expect("bash grammar");
         assert!(symbols.import_details.iter().any(|i| i.source == "./lib.sh"));
         assert!(symbols.import_details.iter().any(|i| i.source == "./other.sh"));
     }

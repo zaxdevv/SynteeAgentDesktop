@@ -142,22 +142,22 @@ export default function ReasoningSelector({ modelId, value, onChange }: Reasonin
 
   // Каталог моделей (для фоллбека) — ленивый IPC-запрос только когда
   // модель не принадлежит gateway.
-  const [catalogMeta, setCatalogMeta] = useState<ModelMeta | null>(null)
+  const [catalogState, setCatalogState] = useState<{ key: string; model: ModelMeta | null } | null>(null)
+  const catalogKey = needCatalog ? modelId : ''
+  const catalogMeta = catalogState?.key === catalogKey ? catalogState.model : null
   useEffect(() => {
-    if (!needCatalog) {
-      setCatalogMeta(prev => prev === null ? prev : null)
-      return
-    }
+    if (!needCatalog) return
     let cancelled = false
-    // Сброс от предыдущей модели: пока летит новый запрос, не показываем
-    // спеку старой (при сбое IPC она бы осталась навсегда).
-    setCatalogMeta(prev => prev === null ? prev : null)
     ;(window.syntee.models.getAll() as Promise<ModelMeta[]>)
       .then(all => {
         if (cancelled) return
-        setCatalogMeta(all.find(m => m.id === modelId) ?? null)
+        setCatalogState({ key: modelId, model: all.find(m => m.id === modelId) ?? null })
       })
-      .catch(() => {})
+      .catch(error => {
+        if (cancelled) return
+        console.error('[reasoning selector] model catalog load failed', error)
+        setCatalogState({ key: modelId, model: null })
+      })
     return () => { cancelled = true }
   }, [needCatalog, modelId])
 

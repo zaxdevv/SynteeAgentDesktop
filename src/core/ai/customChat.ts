@@ -24,7 +24,16 @@ async function readReply(response: Response, maxBytes: number): Promise<string> 
  * stream/usage path instead of consuming it as an empty SSE and paying twice. */
 async function asStream(response: Response): Promise<Response> {
   const raw = await readReply(response, MAX_REPLY_BYTES)
-  if (/^\s*data:/.test(raw)) return new Response(raw, { headers: { 'Content-Type': 'text/event-stream' } })
+  // Check if already SSE format (data: lines, allowing leading comments/whitespace)
+  // Skip comment lines starting with ':' when detecting SSE
+  const lines = raw.split('\n')
+  const hasDataLine = lines.some(line => {
+    const trimmed = line.trim()
+    return trimmed.startsWith('data:') || trimmed.startsWith('event:') ||
+           trimmed.startsWith('id:') || trimmed.startsWith('retry:')
+  })
+  if (hasDataLine) return new Response(raw, { headers: { 'Content-Type': 'text/event-stream' } })
+
   let item
   try { item = JSON.parse(raw) } catch { return badReply('Не удалось прочитать ответ чата в формате JSON.') }
   if (item?.error) return Response.json({ error: item.error }, { status: 422 })

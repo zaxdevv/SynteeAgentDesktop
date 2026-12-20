@@ -70,18 +70,17 @@ export default function ApprovalModeSelector({
   globalMode, globalAuto, projectOverride,
   onAutoChange,
 }: ApprovalModeSelectorProps) {
+  const hasProject = !!projectId
+  const overrideActive = hasProject && !!projectOverride
+    && (projectOverride.approvalMode !== undefined || !!projectOverride.auto)
   const [open, setOpen] = useState(false)
   const [pos, setPos] = useState<{ top: number; left: number; openUp: boolean } | null>(null)
   const [maxH, setMaxH] = useState(480)
-  const [scope, setScope] = useState<PermissionScope>('global')
+  const [scope, setScope] = useState<PermissionScope>(overrideActive ? 'project' : 'global')
   const [autoPanelOpen, setAutoPanelOpen] = useState(false)
   const btnRef = useRef<HTMLButtonElement>(null)
   const dropRef = useRef<HTMLDivElement>(null)
   const current = MODES.find(m => m.value === value) || MODES[0]
-
-  const hasProject = !!projectId
-  const overrideActive = hasProject && !!projectOverride
-    && (projectOverride.approvalMode !== undefined || !!projectOverride.auto)
 
   const handleOpen = (e: React.MouseEvent) => {
     e.stopPropagation()
@@ -96,15 +95,13 @@ export default function ApprovalModeSelector({
       left,
       openUp,
     })
-    setOpen(o => !o)
-  }
-
-  useEffect(() => {
-    if (open) {
+    const nextOpen = !open
+    if (nextOpen) {
       setScope(overrideActive ? 'project' : 'global')
       setAutoPanelOpen(false)
     }
-  }, [open, overrideActive])
+    setOpen(nextOpen)
+  }
 
   useEffect(() => {
     if (!open) return

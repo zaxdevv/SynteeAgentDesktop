@@ -20,7 +20,8 @@ function load(file, dependencies = {}) {
   return module.exports
 }
 
-const assistants = load('src/shared/assistants.ts')
+const decision = load('src/shared/decision.ts')
+const assistants = load('src/shared/assistants.ts', { './decision': decision })
 const { Constitution } = load('src/core/context/constitution.ts', { '../../shared/assistants': assistants })
 const state = load('src/core/context/assistantState.ts')
 
