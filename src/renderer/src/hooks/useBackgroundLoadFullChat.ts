@@ -27,23 +27,32 @@ export interface BackgroundLoadOptions {
   /** true для больших чатов (> LARGE_CHAT_THRESHOLD) — фон не запускается. */
   isLargeChat: boolean
   /** ref на prepending-снапшот скролла (общий со скролл-триггером). */
-  prependingRef: React.MutableRefObject<{ oldScrollHeight: number; oldScrollTop: number } | null>
+  prependingRef: React.MutableRefObject<{ oldScrollHeight: number; oldScrollTop: number; chatId?: string } | null>
   /** ref на скролл-контейнер (.chat-messages) — для замера scrollHeight. */
   scrollContainerRef: React.RefObject<HTMLDivElement | null>
   /** Размер страницы догрузки. */
   pageSize?: number
   /** Свежий read-флаг «идёт загрузка» (без stale-closure: getState или ref). */
   isBusy: () => boolean
-  /** Установить флаг «идёт загрузка». */
+  /** Установить флаг «идёт загрузка» для локального fallback-режима. */
   setBusy: (v: boolean) => void
+  /** Атомарно занять слот загрузки. Возвращает владельца запроса. */
+  beginBusy?: (chatId: string, session: number | null) => symbol | null
+  /** Освободить слот только владельцу, который его занял. */
+  finishBusy?: (owner: symbol) => void
+  /** История первого окна уже показана; фон не конкурирует с cache-miss IPC. */
+  isHistoryReady?: () => boolean
   /** true — пользователь только что печатал. Догрузку откладываем: паузы между
-   *  нажатиями выглядят как idle, и страница истории грузилась ровно во время
-   *  набора (prepend → новый массив messages → полный пересчёт измерений
-   *  виртуализатора поверх ввода). */
+   * нажатиями выглядят как idle, и страница истории грузилась ровно во время
+   * набора (prepend → новый массив messages → полный пересчёт измерений
+   * виртуализатора поверх ввода). */
   isUserTyping?: () => boolean
 }
 
 const DEFAULT_PAGE_SIZE = 50
+// SplitChatPane uses the legacy setBusy callback without an owner token. Keep
+// the lease outside the effect so an old A request cannot clear B's busy flag.
+const fallbackBusyOwners = new WeakMap<(value: boolean) => void, symbol>()
 
 export function useBackgroundLoadFullChat({
   chatId,
@@ -53,6 +62,9 @@ export function useBackgroundLoadFullChat({
   pageSize = DEFAULT_PAGE_SIZE,
   isBusy,
   setBusy,
+  beginBusy,
+  finishBusy,
+  isHistoryReady,
   isUserTyping,
 }: BackgroundLoadOptions) {
   useEffect(() => {
@@ -76,6 +88,9 @@ export function useBackgroundLoadFullChat({
     const run = async () => {
       await idleYield()
       await idleYield()
+      while (!cancelled && isHistoryReady && !isHistoryReady()) {
+        await sleep(60)
+      }
       if (cancelled) return
       while (!cancelled) {
         const st = useChatStore.getState()
@@ -96,31 +111,58 @@ export function useBackgroundLoadFullChat({
         const windowMessages: Message[] = entry?.messages ?? (st.currentChatId === chatId ? st.messages : [])
         const oldest = windowMessages[0]
         if (!oldest) return
+        const session = st.currentChatId === chatId ? st.historySession : null
+        const revision = st.currentChatId === chatId ? st.historyRevision : null
+        const cursorId = oldest.id
 
-        // Скролл-компенсация: снапаем геометрию ДО догрузки. useLayoutEffect
-        // в компоненте отработает после prepend и восстановит scrollTop.
-        const el = scrollContainerRef.current
-        if (el) prependingRef.current = { oldScrollHeight: el.scrollHeight, oldScrollTop: el.scrollTop }
-
-        setBusy(true) // заняли дедуп-слот
+        // В ChatPage слот занимает store-операция с владельцем. В split-панели
+        // остаётся локальный ref, потому что её busy независим от основного чата.
+        const owner = beginBusy
+          ? beginBusy(chatId, session)
+          : (() => {
+              if (isBusy()) return null
+              const next = Symbol(chatId)
+              fallbackBusyOwners.set(setBusy, next)
+              setBusy(true)
+              return next
+            })()
+        if (!owner) {
+          await sleep(60)
+          continue
+        }
         try {
           const res = await window.syntee.chat.getMessagesPage(chatId, pageSize, oldest.createdAt, oldest.id) as { messages: Message[]; hasMore: boolean }
           // Пока грузили — свитч/удаление. Слот освободит finally.
           if (cancelled) return
           const after = useChatStore.getState()
-          if (after.currentChatId !== chatId && after.splitChatId !== chatId) return
-          // prependOlderMessages обновит кеш (и стор-флаг для current чата).
-          st.prependOlderMessages(chatId, res.messages, res.hasMore)
-        } catch {
-          // Ошибка IPC — молча, слот освободит finally.
+          if ((after.currentChatId !== chatId && after.splitChatId !== chatId)
+            || (session !== null && after.historySession !== session)
+            || (revision !== null && after.historyRevision !== revision)) return
+          const existing = after.messagesByChat[chatId]?.messages
+            ?? (after.currentChatId === chatId ? after.messages : [])
+          if (existing[0]?.id !== cursorId) return
+          const existingIds = new Set(existing.map(message => message.id))
+          const hasNewOlderMessages = res.messages.some(message => !existingIds.has(message.id))
+          // Снимаем геометрию только если действительно будет prepend и
+          // непосредственно перед ним: рост DOM во время IPC не попадает в delta.
+          const el = scrollContainerRef.current
+          if (el && hasNewOlderMessages) {
+            prependingRef.current = { oldScrollHeight: el.scrollHeight, oldScrollTop: el.scrollTop, chatId }
+          }
+          // prependOlderMessages обновит кеш и остановит курсор при ответе
+          // без прогресса.
+          useChatStore.getState().prependOlderMessages(chatId, res.messages, res.hasMore)
+        } catch (error: unknown) {
+          // Ошибка IPC — освобождаем слот и оставляем ручную повторную попытку.
+          console.warn(`[chat-history] background load failed for ${chatId}`, error)
+          return
         } finally {
-          // Сбрасываем busy безусловно: даже при cancel/switch — иначе флаг
-          // останется true и заблокирует scroll-триггер / следующий запуск
-          // (при смене chatId старый busy=true душит новый run на том же флаге).
-          // Для ChatPage стор-флаг уже мог быть сброшен prependOlderMessages —
-          // повторный setBusy(false) идемпотентен. Для SplitChatPane setState
-          // на размонтированном компоненте в React 18 не warns.
-          setBusy(false)
+          if (finishBusy) {
+            finishBusy(owner)
+          } else if (fallbackBusyOwners.get(setBusy) === owner) {
+            fallbackBusyOwners.delete(setBusy)
+            setBusy(false)
+          }
         }
 
         // Отдаём кадр браузеру: автоскролл/отрисовка/компенсация успевают.

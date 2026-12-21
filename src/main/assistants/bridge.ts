@@ -1,5 +1,5 @@
 import { Watcher, type WatcherTrigger, hashContext, watcherQuery } from '../../core/agent/watcher'
-import { DEFAULT_ASSISTANTS_SETTINGS, type AssistantsSettings, type AssistantsWeights, type HintCandidate, type AssistantLogEntry, type AgentStatsMap, ASSISTANTS_LOG_MAX_ENTRIES, ASSISTANTS_LOG_RETENTION_MS } from '../../shared/assistants'
+import { DEFAULT_ASSISTANTS_SETTINGS, normalizePersistenceModeSettings, type AssistantsSettings, type AssistantsWeights, type HintCandidate, type AssistantLogEntry, type AgentStatsMap, ASSISTANTS_LOG_MAX_ENTRIES, ASSISTANTS_LOG_RETENTION_MS } from '../../shared/assistants'
 import { log, isPrivateLogContext, withLogPrivacy } from '../../core/logger'
 import { judgeDrift, distillSession } from './llmClient'
 import { saveMemoryItem, decayAutoFacts } from '../../core/memory/MemoryStore'
@@ -194,6 +194,7 @@ export function getAgentStats(): AgentStatsMap { return agentStats }
 export function initAssistants(opts: { load: () => Partial<AssistantsSettings> | undefined; persist: (s: AssistantsSettings) => void; dbPath: () => string; loadStats?: () => AgentStatsMap | undefined; persistStats?: (s: AgentStatsMap) => void; loadWeights?: () => AssistantsWeights | undefined; persistWeights?: (w: AssistantsWeights) => void; loadLog?: () => unknown; persistLog?: (entries: AssistantLogEntry[]) => void; chatAlive?: (chatId: string) => boolean | undefined; getDecisionProvider?: (id: string) => Provider | undefined }): void {
   const saved = opts.load()
   if (saved) globalSettings = { ...DEFAULT_ASSISTANTS_SETTINGS, ...saved }
+  globalSettings.persistenceMode = normalizePersistenceModeSettings(saved?.persistenceMode)
   globalSettings.decision = normalizeDecisionSettings(saved?.decision)
   decisionProviderResolver = opts.getDecisionProvider
   decisionClient.configure(globalSettings.decision, decisionProviderResolver)
@@ -235,6 +236,7 @@ export function updateAssistantsSettings(patch: Partial<AssistantsSettings>): As
   const previous = globalSettings
   const wasEnabled = globalSettings.enabled
   globalSettings = { ...globalSettings, ...patch }
+  globalSettings.persistenceMode = normalizePersistenceModeSettings(patch.persistenceMode ?? globalSettings.persistenceMode)
   globalSettings.decision = normalizeDecisionSettings(globalSettings.decision)
   decisionClient.configure(globalSettings.decision, decisionProviderResolver)
   // Retire pending advisory work even if a role/source is re-enabled before it finishes.

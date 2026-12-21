@@ -237,14 +237,34 @@ test('Agent keeps only the static prefix in system and sends context before the 
   assert.ok(sanitizeAt !== -1 && sanitizeAt < splitAt, 'sanitize runs on the full prompt, split afterwards')
 })
 
-test('Agent moves the Anthropic cache anchor on every round', () => {
-  const src = readSource('src/core/agent/Agent.ts')
-  const callAt = src.indexOf('this.client.chatWithTools(')
-  const anchorAt = src.lastIndexOf('this.markCacheAnchor(messages)', callAt)
-  assert.ok(callAt !== -1, 'round loop calls the model')
-  assert.ok(anchorAt !== -1, 'round loop must set the anchor')
-  assert.ok(anchorAt < callAt, 'anchor must be set before the model call')
-  assert.ok(callAt - anchorAt < 800, 'anchor sits directly before the call, not somewhere else in the file')
+test('Agent sets the Anthropic anchor on the messages used by each main round request', () => {
+  const file = ts.createSourceFile('Agent.ts', readSource('src/core/agent/Agent.ts'), ts.ScriptTarget.Latest, true)
+  const agent = file.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'Agent')
+  const run = agent?.members.find(node => ts.isMethodDeclaration(node) && node.name.getText(file) === 'runInternal')
+  assert.ok(run?.body, 'main agent round implementation exists')
+  const requests = []
+  const visit = node => {
+    if (ts.isCallExpression(node) && node.expression.getText(file) === 'this.client.chatWithTools') requests.push(node)
+    ts.forEachChild(node, visit)
+  }
+  visit(run.body)
+  assert.ok(requests.length > 0, 'main round calls the model')
+  for (const call of requests) {
+    assert.equal(call.arguments[0]?.getText(file), 'messages')
+    let requestScope = call.parent
+    while (requestScope && !ts.isTryStatement(requestScope)) requestScope = requestScope.parent
+    assert.ok(requestScope && ts.isBlock(requestScope.parent), 'main request belongs to a round block')
+    const statements = requestScope.parent.statements
+    const ahead = statements.slice(0, statements.indexOf(requestScope))
+    assert.ok(ahead.some(node => ts.isExpressionStatement(node)
+      && ts.isCallExpression(node.expression)
+      && node.expression.expression.getText(file) === 'this.markCacheAnchor'
+      && node.expression.arguments[0]?.getText(file) === 'messages'
+    ), 'the same round sets the anchor before entering model dispatch')
+    let loop = requestScope.parent
+    while (loop && loop !== run && !ts.isForStatement(loop) && !ts.isWhileStatement(loop)) loop = loop.parent
+    assert.ok(loop && loop !== run, 'the anchor and request belong to the repeated round loop')
+  }
 })
 
 test('AIClient strips the internal anchor before OpenAI-compatible dispatch', () => {

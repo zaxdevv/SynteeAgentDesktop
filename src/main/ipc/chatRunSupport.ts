@@ -192,6 +192,26 @@ export interface ProgrammaticChatSendParams {
 // Request-scoped cancellation during async preparation, before a Worker exists.
 export const cancelledDelegatedStarts = new Set<string>()
 export const cancelledRegularStarts = new Set<string>()
+export function hasRunCancellation(requestId: string): boolean {
+  return cancelledDelegatedStarts.has(requestId) || cancelledRegularStarts.has(requestId)
+}
+export function consumeRunCancellation(requestId: string): boolean {
+  const delegated = cancelledDelegatedStarts.delete(requestId)
+  const regular = cancelledRegularStarts.delete(requestId)
+  return delegated || regular
+}
+
+/** Reads the electron-store file once and projects only worker-facing keys. */
+export function snapshotStoreKeys(store: { store: Record<string, unknown> }, keys: readonly string[]): Record<string, unknown> {
+  const values = store.store
+  const snapshot: Record<string, unknown> = {}
+  for (const key of keys) {
+    const value = values[key]
+    if (value !== undefined) snapshot[key] = value
+  }
+  return snapshot
+}
+
 export let chatStopImpl: ((chatId: string, requestId: string) => boolean) | null = null
 export let chatSendImpl: ((params: ProgrammaticChatSendParams) => Promise<{ userMsg: Message; assistantMsgId: string; queued?: boolean }>) | null = null
 
@@ -311,6 +331,25 @@ export function failRunCleanup(
     return
   }
   const message = e instanceof Error ? e.message : String(e)
+  const currentRun = activeRuns.get(chatId)
+  const currentMeta = activeRunMeta.get(chatId)
+  if ((currentRun && currentRun.msgId !== assistantMsgId)
+    || (!currentRun && currentMeta && currentMeta.msgId !== assistantMsgId)) {
+    // A later run owns this chat slot. Do not let a stale rejection tear it down.
+    const activeMsgId = currentRun?.msgId ?? currentMeta?.msgId
+    log('[chat:send] stale cleanup ignored chatId=%s msgId=%s activeMsgId=%s', chatId, assistantMsgId, activeMsgId)
+    return
+  }
+  if (currentRun?.doneSent) {
+    log('[chat:send] duplicate cleanup ignored for completed run chatId=%s msgId=%s', chatId, assistantMsgId)
+    return
+  }
+  if (!currentRun && !currentMeta) {
+    // The terminal path already released this request. A late rejection must
+    // not emit a second error or drain a queue belonging to another request.
+    log('[chat:send] duplicate cleanup ignored chatId=%s msgId=%s', chatId, assistantMsgId)
+    return
+  }
   log('[chat:send] runChatSend CRASHED chatId=%s: %s', chatId, message)
   console.error('[chat:send] runChatSend CRASHED:', e)
   closeSummary('error', message)
@@ -324,15 +363,16 @@ export function failRunCleanup(
     clearTimeout(run.uiFlushTimer)
     run.uiFlushTimer = null
   }
+  if (run) run.doneSent = true
   if (run?.worker) {
     ;(run.worker as unknown as { _terminated?: boolean })._terminated = true
     disposeBrowserWorkerBroker(run.worker)
     try { run.worker.terminate() } catch { /* уже мёртв */ }
   }
   if (run) dismissPendingQuestions(win, run)
-  activeRuns.delete(chatId)
+  if (activeRuns.get(chatId) === run) activeRuns.delete(chatId)
   detachAssistants(chatId)
-  activeRunMeta.delete(chatId)
+  if (activeRunMeta.get(chatId)?.msgId === assistantMsgId) activeRunMeta.delete(chatId)
   updateForegroundBusy()
   emitRunStatus(win, chatId, 'error', assistantMsgId, message)
   try {
@@ -353,6 +393,7 @@ export function drainQueue(win: BrowserWindow | null, chatId: string) {
     return
   }
   const next = q.shift()!
+  if (q.length === 0) chatQueues.delete(chatId)
   // Переносим meta из очереди в activeRunMeta — запрос стартовал.
   // Добавляем startedAt для UI (отображение длительности выполнения).
   activeRunMeta.set(chatId, { ...next.meta, startedAt: Date.now() })

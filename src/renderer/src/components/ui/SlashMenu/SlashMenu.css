@@ -1,14 +1,15 @@
 ﻿.slash-menu {
   position: fixed;
   z-index: 9999;
-  border-radius: 14px;
+  border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--glass-bg, rgba(18,18,28,0.97));
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
   padding: 6px;
-  max-height: 300px;
+  max-height: min(360px, calc(100vh - 16px));
   overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow: 0 8px 32px rgba(var(--shadow-rgb), 0.5);
   font-size: 12px;
   visibility: hidden;

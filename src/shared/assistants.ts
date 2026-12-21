@@ -65,6 +65,59 @@ export interface AssistantRuntimeStatus {
 
 export type HintSource = 'memory' | 'skill' | 'capability' | 'briefing' | 'navigator' | 'archivist' | 'economist' | 'constitution'
 
+export const AUTO_REVIEW_MAX_PASSES = 5
+export interface AutoReviewSettings {
+  enabled: boolean
+  maxPasses: number
+}
+
+export interface PersistenceModeSettings {
+  enabled: boolean
+  mode: 'simple' | 'advanced'
+  maxPasses: number
+  maxDurationMs: number
+  maxTokens: number
+}
+
+/** Opaque binding for the user's explicit recovery action. No task text crosses this IPC. */
+export interface PersistenceResumeRequest {
+  checkpointId: string
+  taskGeneration: string
+}
+
+export interface PersistenceCheckpointStatus {
+  status: 'ready' | 'running' | 'completed' | 'failed' | 'cancelled' | 'exhausted' | 'approval_required' | 'blocked'
+  pass: number
+  passLimit: number
+  deadlineAt: number
+  resume: PersistenceResumeRequest | null
+  reason: string | null
+}
+
+/** Older profiles have no Persistence Mode; IPC/storage values are not necessarily typed. */
+export function normalizePersistenceModeSettings(value?: Partial<PersistenceModeSettings> | null): PersistenceModeSettings {
+  const advanced = value?.mode === 'advanced'
+  const clamp = (raw: unknown, fallback: number, min: number, max: number) =>
+    typeof raw === 'number' && Number.isFinite(raw) ? Math.max(min, Math.min(max, Math.floor(raw))) : fallback
+  return advanced
+    ? {
+        enabled: value?.enabled === true, mode: 'advanced',
+        maxPasses: clamp(value?.maxPasses, 3, 1, 5),
+        maxDurationMs: clamp(value?.maxDurationMs, 60_000, 5_000, 120_000),
+        maxTokens: clamp(value?.maxTokens, 40_000, 1_000, 240_000),
+      }
+    : { enabled: value?.enabled === true, mode: 'simple', maxPasses: 3, maxDurationMs: 60_000, maxTokens: 40_000 }
+}
+
+export function normalizeAutoReviewSettings(value?: Partial<AutoReviewSettings> | null): AutoReviewSettings {
+  const count = value?.maxPasses
+  return {
+    enabled: value?.enabled === true,
+    maxPasses: typeof count === 'number' && Number.isFinite(count)
+      ? Math.min(AUTO_REVIEW_MAX_PASSES, Math.max(1, Math.floor(count))) : 2,
+  }
+}
+
 export interface AssistantsSettings {
   decision?: DecisionSettings
   enabled: boolean
@@ -95,6 +148,9 @@ export interface AssistantsSettings {
   janitorMinSavingsTokens: number
   navigatorInterval: number
   relevanceThreshold: number
+  autoReview: AutoReviewSettings
+  /** User opt-in; persistence is deliberately disabled unless explicitly enabled. */
+  persistenceMode: PersistenceModeSettings
   sources: { memory: boolean; skills: boolean }
 }
 
@@ -118,6 +174,8 @@ export const DEFAULT_ASSISTANTS_SETTINGS: AssistantsSettings = {
   janitorMinSavingsTokens: 300,
   navigatorInterval: 6,
   relevanceThreshold: 0.6,
+  autoReview: normalizeAutoReviewSettings(),
+  persistenceMode: normalizePersistenceModeSettings(),
   sources: { memory: true, skills: true },
 }
 

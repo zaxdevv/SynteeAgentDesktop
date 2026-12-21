@@ -1,4 +1,4 @@
-import { ipcMain } from 'electron'
+import { app, ipcMain } from 'electron'
 import {
   getAssistantsSettings, updateAssistantsSettings,
   getAssistantLog, pruneAssistantLog,
@@ -6,14 +6,21 @@ import {
 } from '../assistants/bridge'
 import { localModels } from '../localModels/LocalModelManager'
 import { assessAssistantHardware } from '../assistants/hardware'
-import type { AssistantRuntimeStatus, AssistantsSettings } from '../../shared/assistants'
+import type { AssistantRuntimeStatus, AssistantsSettings, PersistenceCheckpointStatus } from '../../shared/assistants'
 import { decisionClient } from '../assistants/decisionClient'
+import { getPersistenceRecovery } from './persistenceRecovery'
 
 export function registerAssistantsIPC(): void {
   ipcMain.handle('assistants:getDecisionStatus', () => decisionClient.getStatus())
   ipcMain.handle('assistants:testDecision', (_, settings?: unknown) =>
     decisionClient.test(settings ?? getAssistantsSettings().decision))
   ipcMain.handle('assistants:getSettings', () => getAssistantsSettings())
+  ipcMain.handle('assistants:getPersistenceCheckpoint', async (_, chatId: unknown): Promise<PersistenceCheckpointStatus | null> => {
+    if (typeof chatId !== 'string' || !chatId || chatId.length > 200) return null
+    const settings = getAssistantsSettings()
+    if (!settings.enabled || !settings.persistenceMode?.enabled) return null
+    return (await getPersistenceRecovery(app.getPath('userData'), chatId, settings.persistenceMode))?.info ?? null
+  })
 
   ipcMain.handle('assistants:updateSettings', (_, patch: Partial<AssistantsSettings>) => {
     return updateAssistantsSettings(patch)

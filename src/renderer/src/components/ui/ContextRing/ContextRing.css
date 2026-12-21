@@ -19,6 +19,10 @@
   flex-shrink: 0;
 }
 .ctx-ring-btn:hover { opacity: 0.8; }
+.ctx-ring-btn:focus-visible, .ctx-panel:focus-visible, .ctx-panel button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 /* Тултип */
 .ctx-tooltip {
@@ -45,7 +49,10 @@
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 14px 16px;
-  width: 300px;
+  width: min(300px, calc(100vw - 16px));
+  box-sizing: border-box;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   backdrop-filter: blur(20px);
   box-shadow: 0 8px 32px rgba(var(--shadow-rgb), 0.5);
   font-size: 12px;
@@ -122,7 +129,8 @@
 .ctx-row-label { color: var(--text-secondary); }
 .ctx-row-val { color: var(--text-primary); font-variant-numeric: tabular-nums; }
 .ctx-row-sub { color: var(--text-secondary); font-size: 10px; }
-.ctx-row-reserved { opacity: 0.6; }
+.ctx-row-reserved { font-size: 11px; }
+.ctx-row-reserved .ctx-row-val { color: var(--text-secondary); }
 .ctx-row-indent { padding-left: 14px; opacity: 0.8; }
 .ctx-row-total {
   border-top: 1px solid var(--border);

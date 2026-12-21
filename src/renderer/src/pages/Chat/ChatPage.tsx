@@ -9,7 +9,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { v4 as uuid } from 'uuid'
 import { useContextCounter } from '../../hooks/useContextCounter'
 import { useChatAutoscroll } from '../../hooks/useChatAutoscroll'
-import { createCompactStream, followIfPinned, selectShowLiveBubble } from './chatFeed'
+import { createCompactStream, createHistoryLoader, followIfPinned, forkWindow, isHistoryRequestCurrent, restorePrependScroll, selectShowLiveBubble } from './chatFeed'
 import { useBackgroundLoadFullChat } from '../../hooks/useBackgroundLoadFullChat'
 import { initChatSend, hydrateFromMain, enqueuePendingUserMsg, appendPendingSteer, removePendingSteer } from '../../hooks/useChatRunSubscription'
 import TitleBar from '../../components/layout/TitleBar/TitleBar'
@@ -248,6 +248,7 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   const messages = useChatStore(s => s.messages)
   const hasOlderMessages = useChatStore(s => s.hasOlderMessages)
   const isLoadingOlder = useChatStore(s => s.isLoadingOlder)
+  const isLoadingOlderBackground = useChatStore(s => s.isLoadingOlderBackground)
   const chats = useChatStore(s => s.chats)
   // isLargeChat — по messageCount из списка chats (БД COUNT(*)). Большие чаты
   // (> LARGE_CHAT_THRESHOLD) не догружаются фоном целиком — для них остаётся
@@ -294,11 +295,11 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   const badgeChanges = lastTurnChanges ?? (liveIsAgentRunning ? liveChanges : null)
   const badgeLive = liveIsAgentRunning && !!liveChanges && !lastTurnChanges
   const { setChats, setCurrentChat, setMessages, setMessagesWindow, prependOlderMessages,
-    setIsLoadingOlder, setHasOlderMessages, addMessage, pinMessage,
+    beginOlderRequest, finishOlderRequest, addMessage, pinMessage,
     setProjects, setActiveProject, markChatRead } = useChatStore(useShallow(s => ({
     setChats: s.setChats, setCurrentChat: s.setCurrentChat, setMessages: s.setMessages,
     setMessagesWindow: s.setMessagesWindow, prependOlderMessages: s.prependOlderMessages,
-    setIsLoadingOlder: s.setIsLoadingOlder, setHasOlderMessages: s.setHasOlderMessages,
+    beginOlderRequest: s.beginOlderRequest, finishOlderRequest: s.finishOlderRequest,
     addMessage: s.addMessage, pinMessage: s.pinMessage, setProjects: s.setProjects,
     setActiveProject: s.setActiveProject, markChatRead: s.markChatRead,
   })))
@@ -330,6 +331,11 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   const chatInputWrapRef = useRef<HTMLDivElement>(null)
   const [toolOutputMode, setToolOutputMode] = useState<ToolOutputMode>('normal')
   const [isLoadingMessages, setIsLoadingMessages] = useState(false)
+  const foregroundLoadChatIdRef = useRef<string | null>(null)
+  const historyReadySequenceRef = useRef(0)
+  // Фоновая пагинация стартует только после первого окна текущего чата.
+  // Иначе cache-miss и prepend могли одновременно использовать общий курсор.
+  const historyReadyRef = useRef<boolean>(!currentChatId)
   // ── Индикатор переключения чата (см. selectChat + .chat-switch-veil в CSS,
   //    имя класса осталось от первой версии с затемнением) ──
   // off   — не смонтирован;
@@ -344,6 +350,11 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
   // selectChat проверяет, что её не перебили, — иначе поздний await
   // вернул бы UI на уже покинутый чат и снял вуаль поверх чужого контента.
   const chatSwitchSeqRef = useRef(0)
+  const historyLoader = useMemo(() => createHistoryLoader(
+    useChatStore.getState,
+    (chatId, limit, beforeCreatedAt, beforeId) =>
+      window.syntee.chat.getMessagesPage(chatId, limit, beforeCreatedAt, beforeId),
+  ), [])
   const isInitialScrollRef = useRef(true)
   // Guard: при manual /compact мы сами вызываем setMessages(result.messages)
   // с синхронным возвратом IPC. Но main также эмитит CHAT_COMPACTED, и
@@ -728,22 +739,16 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
       // Compact меняет историю (удаляет старые сообщения, добавляет divider
       // у хвоста). Сбрасываем окно к свежей последней странице — это корректно
       // отражает пост-compact состояние и авто-скроллит к низу.
-      window.syntee.chat.getMessagesPage(d.chatId, 50).then((res: { messages: Message[]; hasMore: boolean }) => {
-        if (useChatStore.getState().currentChatId !== d.chatId) return
-        // Авто-компакция случается ПОСРЕДИ прогона: если пользователь читает
-        // выше, не выдёргиваем его к низу — окно истории заменяется, но
-        // scrollTop остаётся где был.
-        setMessagesWindow(d.chatId, res.messages, res.hasMore)
-        followAfterLayout(d.chatId)
-        if (d.trigger === 'auto') {
-          toast('Контекст автоматически сжат', 'info')
+      void historyLoader.load(d.chatId, true).then(changed => {
+        if (changed && useChatStore.getState().currentChatId === d.chatId) {
+          // Авто-компакция не уводит пользователя, который читает выше.
+          followAfterLayout(d.chatId)
+          if (d.trigger === 'auto') toast('Контекст автоматически сжат', 'info')
+          window.syntee.context.calculate(d.chatId).catch(() => {})
         }
-        // Двойная страховка: main уже эмитит CONTEXT_USAGE с source:'real'
-        // после compaction, но если push не дошёл — попросим свежий расчёт.
-        // lastRealRef в useContextCounter уже сброшен по этому же событию,
-        // так что context:calculate (даже с source:'estimate') будет принят.
-        window.syntee.context.calculate(d.chatId).catch(() => {})
-      }).catch(() => {})
+      }).catch((error: unknown) => {
+        console.warn(`[ChatPage] compact history refresh failed for ${d.chatId}`, error)
+      })
     })
     return () => { off() }
     // followAfterLayout объявлен ниже по коду (const), включать его в deps нельзя —
@@ -1217,6 +1222,7 @@ const handleMouseUp = () => {
       // Чат удалён/архивирован пока пользователя не было — сброс.
       const curExists = curId && all.some(c => c.id === curId)
       if (!curExists) {
+        if (curId) useChatStore.getState().dropChatState(curId)
         if (all.length > 0) selectChat(all[0].id)
         return
       }
@@ -1225,33 +1231,20 @@ const handleMouseUp = () => {
         if (all.length > 0) selectChat(all[0].id)
         return
       }
-      // Remount: тихий фоновый refresh хвоста сообщений для текущего чата.
-      // С пагинацией: если окно полное (hasOlder=false) — сверяем хвост с
-      // свежей последней страницей и при расхождении заменяем окно. Если
-      // hasOlder=true (пользователь догрузил старые страницы) — НЕ трогаем
-      // messages, чтобы не сбросить позицию прокрутки; лишь правим флаг hasMore.
-      window.syntee.chat.getMessagesPage(curId, 50).then((res: { messages: Message[]; hasMore: boolean }) => {
-        const st = useChatStore.getState()
-        const isCurrent = st.currentChatId === curId
-        // НЕ отменяем сверку при свитче — обновляем кеш silently.
-        if (isCurrent && st.hasOlderMessages) {
-          if (st.hasOlderMessages !== res.hasMore) setHasOlderMessages(res.hasMore)
-          return
+      // Remount: тихо сверяем хвост, но выпускаем background prepend только
+      // после этой сверки. Loader проверяет chat id, session и revision.
+      const historyReadySequence = ++historyReadySequenceRef.current
+      historyReadyRef.current = false
+      const session = store.historySession
+      void historyLoader.load(curId).catch((error: unknown) => {
+        console.warn(`[ChatPage] history refresh failed for ${curId}`, error)
+      }).finally(() => {
+        const latest = useChatStore.getState()
+        if (historyReadySequence === historyReadySequenceRef.current
+          && latest.currentChatId === curId && latest.historySession === session) {
+          historyReadyRef.current = true
         }
-        // RACE GUARD: пока стрим активен, checkpoint-таймер main сохраняет
-        // partial-сообщение в БД каждые 3с. getMessagesPage может вернуть
-        // partial (незаконченный ответ) → попадёт в кэш → раздвоение с
-        // live-пузырём. Не трогаем кэш пока liveByChat[chatId].isTyping.
-        if (st.liveByChat[curId]?.isTyping) return
-        const cached = st.messagesByChat[curId]
-        const curLastId = cached?.messages.length ? cached.messages[cached.messages.length - 1].id : null
-        const freshLastId = res.messages.length ? res.messages[res.messages.length - 1].id : null
-        if (curLastId !== freshLastId) {
-          setMessagesWindow(curId, res.messages, res.hasMore)
-        } else if (isCurrent && st.hasOlderMessages !== res.hasMore) {
-          setHasOlderMessages(res.hasMore)
-        }
-      }).catch(() => { /* ok — оставляем stale, не критично */ })
+      })
     })
     // Намеренно mount-once: selectChat объявлен ниже по коду (const), включать
     // его в deps нельзя — deps вычисляется во время рендера и упал бы с TDZ
@@ -1270,37 +1263,35 @@ const handleMouseUp = () => {
   // prependingRef хранит scroll-геометрию ДО догрузки; useLayoutEffect после
   // рендера компенсирует прирост высоты, выставляя scrollTop так, чтобы
   // визуальная позиция чтения не прыгнула (иначе prepend «уезжает» к низу).
-  const prependingRef = useRef<{ oldScrollHeight: number; oldScrollTop: number } | null>(null)
+  const prependingRef = useRef<{ oldScrollHeight: number; oldScrollTop: number; chatId: string } | null>(null)
 
   const loadOlderMessages = useCallback(async () => {
-    const st = useChatStore.getState()
-    if (st.isLoadingOlder || !st.hasOlderMessages || !st.currentChatId) return
-    const oldest = st.messages[0]
-    if (!oldest) return
-    const targetChatId = st.currentChatId
-    setIsLoadingOlder(true)
+    const before = useChatStore.getState()
+    const targetChatId = before.currentChatId
+    const oldest = before.messages[0]
+    if (!historyReadyRef.current || !targetChatId || !oldest) return
+    const session = before.historySession
+    const owner = beginOlderRequest(targetChatId, session, 'foreground')
+    if (!owner) return
     try {
       const res = await window.syntee.chat.getMessagesPage(targetChatId, 50, oldest.createdAt, oldest.id) as { messages: Message[]; hasMore: boolean }
-      // RACE GUARD: пока грузили — пользователь мог сменить чат. Не пишем в чужое окно.
       const after = useChatStore.getState()
-      if (after.currentChatId !== targetChatId) {
-        setIsLoadingOlder(false)
-        return
-      }
-      // За время IPC мог сдвинуться скролл или вырасти ответ. Снимаем
-      // геометрию непосредственно перед prepend, не на старте запроса.
+      // Более новое окно, свитч или другой загрузчик отменяет этот ответ.
+      if (!isHistoryRequestCurrent({ chatId: targetChatId, session, owner }, after)) return
+      const existingIds = new Set(after.messages.map(message => message.id))
+      const hasNewOlderMessages = res.messages.some(message => !existingIds.has(message.id))
       const el = scrollContainerRef.current
-      if (el && res.messages.length) {
-        prependingRef.current = { oldScrollHeight: el.scrollHeight, oldScrollTop: el.scrollTop }
+      if (el && hasNewOlderMessages) {
+        prependingRef.current = { oldScrollHeight: el.scrollHeight, oldScrollTop: el.scrollTop, chatId: targetChatId }
       }
       prependOlderMessages(targetChatId, res.messages, res.hasMore)
-    } catch {
-      // IPC error — сбрасываем флаг чтобы не заблокировать следующую попытку
-      if (useChatStore.getState().currentChatId === targetChatId) {
-        setIsLoadingOlder(false)
-      }
+    } catch (error: unknown) {
+      console.warn(`[ChatPage] older history load failed for ${targetChatId}`, error)
+    } finally {
+      // Only the owner may clear busy. A late A request cannot clear B's flag.
+      finishOlderRequest(owner)
     }
-  }, [prependOlderMessages, setIsLoadingOlder])
+  }, [beginOlderRequest, finishOlderRequest, prependOlderMessages])
 
   // Стабильный ref для handleScroll (чтобы не плодить её ре-рендеры).
   const loadOlderMessagesRef = useRef(loadOlderMessages)
@@ -1327,7 +1318,7 @@ const handleMouseUp = () => {
       const el = scrollContainerRef.current
       if (!el) return
       // Reverse-infinite scroll: близко к верху и есть ещё старые → грузим.
-      if (el.scrollTop < 200 && hasOlderMessages && !isLoadingOlder && currentChatId) {
+      if (el.scrollTop < 200 && hasOlderMessages && !isLoadingOlder && !isLoadingOlderBackground && currentChatId) {
         loadOlderMessagesRef.current()
       }
     },
@@ -1349,14 +1340,11 @@ const handleMouseUp = () => {
     if (!snap) return
     const el = scrollContainerRef.current
     prependingRef.current = null
-    if (!el) return
-    const delta = el.scrollHeight - snap.oldScrollHeight
-    if (delta > 0) {
-      el.scrollTop = snap.oldScrollTop + delta
+    if (restorePrependScroll(snap, el, currentChatId)) {
       // Внешняя запись scrollTop — синхронизируем refs движка автоскролла.
       syncScrollState()
     }
-  }, [messages.length, syncScrollState])
+  }, [messages.length, syncScrollState, currentChatId])
 
   // ── Тихая фоновая догрузка всей истории (для чатов ≤ LARGE_CHAT_THRESHOLD)
   // Переиспользует prependingRef для скролл-компенсации (тот же useLayoutEffect
@@ -1368,8 +1356,19 @@ const handleMouseUp = () => {
     isLargeChat,
     prependingRef,
     scrollContainerRef,
-    isBusy: () => useChatStore.getState().isLoadingOlder,
-    setBusy: (v) => useChatStore.getState().setIsLoadingOlder(v),
+    isBusy: () => {
+      const store = useChatStore.getState()
+      return store.isLoadingOlder || store.isLoadingOlderBackground
+    },
+    setBusy: () => {},
+    beginBusy: (chatId, session) => {
+      const store = useChatStore.getState()
+      return session !== null && store.currentChatId === chatId
+        ? store.beginOlderRequest(chatId, session, 'background')
+        : null
+    },
+    finishBusy: owner => useChatStore.getState().finishOlderRequest(owner),
+    isHistoryReady: () => historyReadyRef.current,
     // Не догружаем историю, пока в инпуте была активность за последние 1.2с.
     isUserTyping: () => performance.now() - lastInputAtRef.current < 1200,
   })
@@ -1450,20 +1449,20 @@ const handleMouseUp = () => {
   }, [])
 
   const selectChat = useCallback(async (id: string) => {
-    // Номер попытки: при быстрых кликах A→B→C каждая ветка ниже проверяет,
-    // что её не перебили, — иначе поздний await вернул бы UI на уже
-    // покинутый чат и снял вуаль поверх чужого контента.
-    const seq = ++chatSwitchSeqRef.current
     const st0 = useChatStore.getState()
-    // Клик по уже активному чату — ничего не перерисовываем. Сюда же
-    // попадает возврат в текущий чат, пока предыдущий свич ещё ждал кадр
-    // под вуалью: отменяем его (seq уже сдвинут) и вуаль убираем.
+    // Повторный клик не отменяет уже идущую загрузку этого же чата.
     if (st0.currentChatId === id) {
       hideVeil()
       return
     }
-    // Был ли уже открыт какой-то чат. При первом открытии (boot, экран пуст)
-    // вуаль не нужна — маскировать нечего, и лишний кадр задержки ни к чему.
+    // Номер попытки защищает A → B → A: старый ответ A уже не принадлежит
+    // новой попытке открыть A, даже если chatId снова совпал.
+    const seq = ++chatSwitchSeqRef.current
+    const historyReadySequence = ++historyReadySequenceRef.current
+    historyLoader.cancel()
+    historyReadyRef.current = false
+    foregroundLoadChatIdRef.current = null
+    setIsLoadingMessages(false)
     const hadChat = !!st0.currentChatId
 
     isInitialScrollRef.current = true
@@ -1503,39 +1502,25 @@ const handleMouseUp = () => {
     // (getLiveState → getQueue) стояли ДО проверки кеша → скелетон на 120мс+.
     if (cached) {
       setMessagesWindow(id, cached.messages, cached.hasOlder)
-      // Запускаем 3 фоновых IPC параллельно (не блокируют рендер):
-      void Promise.all([
-        // 1. Гидрируем live-состояние из main — если в чате работает агент,
-        //    показываем накопленный прогресс (текст/шаги/thinking).
-        hydrateFromMain(id),
-        // 2. Очередь ожидающих запросов — для бейджа очереди в сайдбаре.
-        window.syntee.chat.getQueue(id).then((q: unknown) => {
-          if (useChatStore.getState().currentChatId === id) {
-            useChatStore.getState().setQueue(id, q as QueueItemMeta[])
-          }
-        }).catch(() => {}),
-        // 3. Фоновая сверка хвоста: если пришли новые сообщения — заменяем окно.
-        window.syntee.chat.getMessagesPage(id, 50).then((res: unknown) => {
-          const r = res as { messages: Message[]; hasMore: boolean }
-          const st = useChatStore.getState()
-          const isCurrent = st.currentChatId === id
-          // RACE GUARD: пока стрим активен, checkpoint-таймер main сохраняет
-          // partial-сообщение в БД каждые 3с. getMessagesPage может вернуть
-          // partial (незаконченный ответ) → попадёт в кэш → раздвоение с
-          // live-пузырём. Не трогаем кэш пока liveByChat[chatId].isTyping.
-          if (st.liveByChat[id]?.isTyping) return
-          const c = st.messagesByChat[id]
-          const cachedLastId = c?.messages.length ? c.messages[c.messages.length - 1].id : null
-          const freshLastId = r.messages.length ? r.messages[r.messages.length - 1].id : null
-          if (cachedLastId !== freshLastId) {
-            setMessagesWindow(id, r.messages, r.hasMore)
-            if (isCurrent) followAfterLayout(id)
-          } else if (isCurrent && st.hasOlderMessages !== r.hasMore) {
-            setHasOlderMessages(r.hasMore)
-          }
-        }).catch(() => {}),
-      ])
-      // Новый чат уже отрисован → плавно снимаем вуаль.
+      // Валидное кэш-окно готово сразу; только актуальная попытка чата
+      // может выпустить фоновую пагинацию или менять её readiness.
+      if (historyReadySequence === historyReadySequenceRef.current) historyReadyRef.current = true
+      void historyLoader.load(id).then(changed => {
+        if (historyReadySequence !== historyReadySequenceRef.current
+          || useChatStore.getState().currentChatId !== id) return
+        if (changed) followAfterLayout(id)
+      }).catch((error: unknown) => {
+        console.warn(`[ChatPage] cached history refresh failed for ${id}`, error)
+      })
+      void hydrateFromMain(id)
+      void window.syntee.chat.getQueue(id).then((q: unknown) => {
+        if (historyReadySequence === historyReadySequenceRef.current
+          && useChatStore.getState().currentChatId === id) {
+          useChatStore.getState().setQueue(id, q as QueueItemMeta[])
+        }
+      }).catch((error: unknown) => {
+        console.warn(`[ChatPage] cached queue refresh failed for ${id}`, error)
+      })
       await settleFrame()
       if (seq === chatSwitchSeqRef.current) hideVeil()
       return
@@ -1547,39 +1532,41 @@ const handleMouseUp = () => {
     // новый чат — три состояния подряд вместо одного). Скелетон вдобавок
     // размонтировал .chat-messages, теряя scroll-контейнер и позицию.
     setIsLoadingMessages(true)
-    // hydrateFromMain + getQueue — параллельно с getMessagesPage (не блокируют
-    // первый рендер сообщений). Раньше они шли последовательно ДО getMessagesPage.
-    try {
-      const [res] = await Promise.all([
-        window.syntee.chat.getMessagesPage(id, 50) as Promise<{ messages: Message[]; hasMore: boolean }>,
-        hydrateFromMain(id),
-        window.syntee.chat.getQueue(id).then((q: unknown) => {
-          if (useChatStore.getState().currentChatId === id) {
-            useChatStore.getState().setQueue(id, q as QueueItemMeta[])
-          }
-        }).catch(() => {}),
-      ])
-      // Race-guard: пока шли await'ы, пользователь мог кликнуть другой чат.
-      // cleanup в finally всё равно отработает — isLoadingMessages не залипнет.
-      if (useChatStore.getState().currentChatId === id) {
-        setMessagesWindow(id, res.messages, res.hasMore)
+    foregroundLoadChatIdRef.current = id
+    const beforeLoad = useChatStore.getState()
+    const loadSession = beforeLoad.historySession
+    // setCurrentChat уже атомарно очистил видимое окно на cache miss.
+    // Не вызываем setMessages([]) второй раз: пустое окно не должно попасть
+    // в LRU и превратиться в ложный cache hit после ошибки IPC.
+    // hydrateFromMain + getQueue выполняются параллельно с защищённым
+    // чтением первого окна; оно не может записать в другой сеанс A → B → A.
+    const firstPage = historyLoader.load(id, true)
+    void hydrateFromMain(id)
+    void window.syntee.chat.getQueue(id).then((q: unknown) => {
+      const st = useChatStore.getState()
+      if (st.currentChatId === id && st.historySession === loadSession) {
+        st.setQueue(id, q as QueueItemMeta[])
       }
-    } catch {
-      // getMessagesPage упал — оставляем пустой чат (или stale кэш если есть).
-      // Не показываем ошибку: пользователь увидит empty-state и может повторить.
+    }).catch((error: unknown) => {
+      console.warn(`[ChatPage] queue load failed for ${id}`, error)
+    })
+    try {
+      await firstPage
+    } catch (error: unknown) {
+      console.warn(`[ChatPage] history load failed for ${id}`, error)
     } finally {
-      // Гарантированно сбрасываем loading-флаг и вуаль, но ТОЛЬКО если этот
-      // запрос не был перебит (seq === current). Иначе два параллельных
-      // selectChat() дрались бы за общий isLoadingMessages: поздний finally
-      // от чата A мог бы сбросить флаг уже работающего чата B.
-      if (seq === chatSwitchSeqRef.current) {
+      const after = useChatStore.getState()
+      if (seq === chatSwitchSeqRef.current && after.currentChatId === id
+        && after.historySession === loadSession && foregroundLoadChatIdRef.current === id) {
+        historyReadyRef.current = true
+        foregroundLoadChatIdRef.current = null
         setIsLoadingMessages(false)
       }
       await settleFrame()
       if (seq === chatSwitchSeqRef.current) hideVeil()
     }
-    // Deps: все используемые значения — стабильные store-actions/useCallback'и.
-  }, [setCurrentChat, markChatRead, setMessagesWindow, setHasOlderMessages, pinAutoscroll, followAfterLayout, showVeil, hideVeil])
+    // Deps: стабильные store-actions/useCallback'и и ref-based history loader.
+  }, [setCurrentChat, markChatRead, setMessagesWindow, pinAutoscroll, followAfterLayout, historyLoader, showVeil, hideVeil])
 
   const createNewChat = useCallback(async (projectId?: string) => {
     let pid = projectId ?? activeProjectId
@@ -1878,8 +1865,13 @@ const handleMouseUp = () => {
         if (result.chatId) {
           const all: Chat[] = await window.syntee.chat.getAll()
           setChats(all)
-          setCurrentChat(result.chatId)
-          if (result.messages) setMessages(result.messages)
+          // Seed only a verified chronological window. If the fork payload has
+          // an ambiguous cursor (e.g. timestamp collision), selectChat loads the
+          // canonical page from SQLite instead of guessing which ancestors were
+          // omitted at the boundary.
+          const forked = forkWindow(result.chatId, result.messages)
+          if (forked) setMessagesWindow(result.chatId, forked.messages, forked.hasMore)
+          await selectChat(result.chatId)
           toast(`Чат форкнут: ${result.title ?? 'новый чат'}`, 'success')
         }
       } catch (e) {
@@ -2308,7 +2300,7 @@ const handleMouseUp = () => {
       if (isGoalCommand) toast('Не удалось запустить цель: ' + String(e), 'error')
       else if (!orchestrationToSend) toast('Не удалось отправить сообщение. ' + String((e as Error)?.message ?? e), 'error')
     } finally { if (isGoalCommand) goalActionRef.current = false }
-  }, [customCommands, currentChatId, activeProjectId, isIncognito, activeMode, planningMode, askMode, imageMode, replyTo, toast, setMessages, setChats, setCurrentChat, setProjects, setActiveProject, addMessage, pinAutoscroll, followAfterLayout, compactStream, applyGoal, stopChatRun, orchestration, handleOrchestrationActivate])
+  }, [customCommands, currentChatId, activeProjectId, isIncognito, activeMode, planningMode, askMode, imageMode, replyTo, toast, setMessages, setMessagesWindow, setChats, setCurrentChat, selectChat, setProjects, setActiveProject, addMessage, pinAutoscroll, followAfterLayout, compactStream, applyGoal, stopChatRun, orchestration, handleOrchestrationActivate])
 
   /**
    * «Продолжить» с карточки прерванного рана.

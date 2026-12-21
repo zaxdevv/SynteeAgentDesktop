@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { URL } from 'node:url'
 import ts from 'typescript'
 import { stripFinalMarkers } from '../src/shared/finalAnswer.ts'
+import * as delegationSettings from '../src/shared/delegatedChatsSettings.ts'
 
 function serviceHarness(text) {
   let reads = 0
@@ -17,9 +19,11 @@ function serviceHarness(text) {
   const module = { exports: {} }
   new Function('require', 'module', 'exports', js)(name => {
     if (name === 'uuid') return { v4: () => 'new-id' }
+    if (name === 'node:crypto') return { createHash }
     if (name === '../../shared/finalAnswer') return { stripFinalMarkers }
+    if (name === '../../shared/delegatedChatsSettings') return delegationSettings
     if (name === '../../core/db') return {
-      getMessageById: () => ({ content: text, finishReason: 'done' }), getStreamingBuffer: () => null,
+      getMessageById: () => ({ chatId: request.chatId, content: text, finishReason: 'done' }), getStreamingBuffer: () => null,
       getDB: () => ({ prepare: () => ({ get: () => rows.child }) }),
     }
     if (name.endsWith('/db/delegatedChats')) return {

@@ -10,6 +10,7 @@ interface SlashMenuProps {
   selectedIndex: number
   anchorRef: React.RefObject<HTMLElement>
   onSelect: (cmd: SlashCommand) => void
+  onHover?: (index: number) => void
   onClose: () => void
   /** Введённый запрос без '/' (то, что юзер успел напечатать) — подсветка
    *  совпадающего префикса в имени команды. '' / undefined — без подсветки. */
@@ -18,40 +19,60 @@ interface SlashMenuProps {
 
 /** Имя команды с подсветкой совпавшего с запросом префикса. */
 function CommandLabel({ label, query }: { label: string; query?: string }) {
-  const q = (query ?? '').toLowerCase()
-  const idx = q ? label.toLowerCase().indexOf(q) : -1
-  if (idx !== 0 || !q) return <>{label}</>
+  const q = (query ?? '').replace(/^\//, '').toLowerCase()
+  const value = label.replace(/^\//, '')
+  const lower = value.toLowerCase()
+  const idx = q ? lower.indexOf(q) : -1
+  if (idx < 0 || !q) return <>{label}</>
   return (
     <>
-      <span className="slash-menu-label-dim">{label.slice(0, q.length)}</span>
-      <span className="slash-menu-label-match">{label.slice(q.length)}</span>
+      <span>{label.slice(0, idx + 1)}</span>
+      <span className="slash-menu-label-match">{label.slice(idx + 1, idx + q.length + 1)}</span>
+      <span>{label.slice(idx + q.length + 1)}</span>
     </>
   )
 }
 
-export default function SlashMenu({ commands, selectedIndex, anchorRef, onSelect, query }: SlashMenuProps) {
+export default function SlashMenu({ commands, selectedIndex, anchorRef, onSelect, onHover, onClose, query }: SlashMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null)
 
-  // Пересчитываем позицию после каждого рендера
+  // Пересчитываем позицию после каждого рендера и не даём меню выйти за экран.
   useEffect(() => {
     const anchor = anchorRef.current
     const menu = menuRef.current
     if (!anchor || !menu) return
 
     const rect = anchor.getBoundingClientRect()
-    // Ставим снизу от anchor сначала чтобы получить высоту
     menu.style.visibility = 'hidden'
     menu.style.top = '0px'
-    menu.style.left = rect.left + 'px'
-    menu.style.width = rect.width + 'px'
+    menu.style.left = '0px'
+    menu.style.width = `${Math.min(rect.width, window.innerWidth - 16)}px`
 
-    // После получения высоты — ставим над anchor
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
       const h = menu.offsetHeight
-      menu.style.top = (rect.top - h - 6) + 'px'
+      const width = menu.offsetWidth
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
+      const above = rect.top - h - 6
+      const top = above >= 8
+        ? above
+        : Math.min(rect.bottom + 6, window.innerHeight - h - 8)
+      menu.style.left = `${left}px`
+      menu.style.top = `${Math.max(8, top)}px`
       menu.style.visibility = 'visible'
     })
+    return () => cancelAnimationFrame(frame)
   })
+
+  // Закрываем подсказки по клику вне меню и anchor, не перехватывая выбор кнопки.
+  useEffect(() => {
+    if (commands.length === 0) return
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node
+      if (!menuRef.current?.contains(target) && !anchorRef.current?.contains(target)) onClose()
+    }
+    document.addEventListener('pointerdown', handlePointerDown)
+    return () => document.removeEventListener('pointerdown', handlePointerDown)
+  }, [commands.length, anchorRef, onClose])
 
   // Скроллим к выбранному
   useEffect(() => {
@@ -79,6 +100,8 @@ export default function SlashMenu({ commands, selectedIndex, anchorRef, onSelect
             <button
               key={cmd.name}
               className={`slash-menu-item ${i === selectedIndex ? 'slash-menu-item--active' : ''}`}
+              type="button"
+              onMouseEnter={() => onHover?.(i)}
               onMouseDown={e => { e.preventDefault(); onSelect(cmd) }}
             >
               <span className="slash-menu-icon">

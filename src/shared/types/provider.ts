@@ -251,6 +251,7 @@ export interface ProviderIPC {
   'providers:getAll': () => Provider[]
   'providers:save': (provider: Provider) => void
   'providers:delete': (id: string) => void
+  'providers:restoreGateway': () => void
   'providers:fetchModels': (providerId: string) => { ok: boolean; models: ModelMeta[]; count: number; error: string | null }
   'providers:testKey': (providerId: string, draft?: Provider) => { ok: boolean; count?: number; error?: string }
   'models:getAll': () => ModelMeta[]

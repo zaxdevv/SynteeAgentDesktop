@@ -22,6 +22,16 @@ export const CONTEXT_CRITICAL_PCT = 85
 /** Служебные токены протокола запроса (роли/разделители обёртки) ≈100. */
 export const API_OVERHEAD_TOKENS = 100
 
+/** Reserve is headroom, never part of prompt usage or the price. Keep small
+ * windows usable and cap at the client's normal maximum output (16K). */
+export function contextBudget(limit: number) {
+  const window = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0
+  // Preserve the 92% rolling-summary threshold while keeping input
+  // headroom ahead of the model's maximum request size.
+  const reserved = Math.min(16_384, Math.ceil(window * 0.08))
+  return { reserved, inputLimit: window - reserved }
+}
+
 /** Эвристика для предпросмотра «Черновика» в renderer (без tiktoken). */
 export const DRAFT_CHARS_PER_TOKEN = 3.5
 
@@ -43,6 +53,9 @@ export interface ContextUsageBreakdown {
 
 /** Минимум, который должен уметь любой снапшот (UsageSnapshot и его аналоги). */
 export interface ContextUsageSnapshot {
+  /** Only a history-only projection can accept an unsent draft. */
+  projection?: boolean
+  draftScale?: number
   estimated: number
   limit: number
   breakdown: ContextUsageBreakdown
@@ -80,6 +93,10 @@ export interface ContextUsagePayload {
   lastRequestCostReported?: boolean
   sessionIncludesAuxiliary?: boolean
   accountingStartedAt?: number | null
+  /** Idle projection vs. a worker round which already includes the input. */
+  projection?: boolean
+  draftScale?: number
+  ts?: number
 }
 
 /** Процент заполнения окна. Единственная формула в коде. */
@@ -128,6 +145,8 @@ export function buildContextUsagePayload(args: BuildContextUsageArgs): ContextUs
     status: contextStatus(pct),
     source: args.source,
     scope: args.scope,
+    projection: snapshot.projection === true && args.scope === 'next_request' && args.source === 'estimate',
+    draftScale: snapshot.draftScale,
     compressed: args.compressed ?? snapshot.compressed,
     breakdown: snapshot.breakdown,
     historyMessages: args.historyMessages,
@@ -136,11 +155,20 @@ export function buildContextUsagePayload(args: BuildContextUsageArgs): ContextUs
     estimatedCostCents: args.estimatedCostCents ?? null,
     providerId: args.providerId,
     modelId: args.modelId,
+    ts: Date.now(),
   }
 }
 
 /** Дешёвая оценка черновика для live-предпросмотра в renderer. */
 export function estimateDraftTokens(text: string): number {
-  if (!text) return 0
-  return Math.ceil(text.length / DRAFT_CHARS_PER_TOKEN)
+  if (!text.trim()) return 0
+  // Include the same role wrapper as estimateMessageTokens. Sample large
+  // pastes at both ends rather than tokenizing the entire draft on input.
+  const sample = text.length > 2048 ? text.slice(0, 1024) + text.slice(-1024) : text
+  let tokens = 0
+  for (let i = 0; i < sample.length; i++) {
+    const code = sample.charCodeAt(i)
+    tokens += code < 128 ? 1 / DRAFT_CHARS_PER_TOKEN : code < 0x800 ? 0.5 : 1
+  }
+  return 4 + Math.ceil(tokens * text.length / sample.length)
 }

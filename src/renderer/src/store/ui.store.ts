@@ -73,11 +73,15 @@ export function getAgentPanelWidthMax(): number {
   return Math.min(Math.floor(window.innerWidth * 0.7), 1600)
 }
 
+// Живёт между кликом по карточке и отложенным монтированием правой панели.
+type AgentRunSelection = { chatId: string; agentId: string }
+
 interface UIStore {
   theme: Theme
   accentColor: string
   agentPanelWidth: number
   agentPanelOpen: boolean
+  selectedAgentRun: AgentRunSelection | null
   agentPanelTab: RightPanelTab
   agentPanelExpanded: boolean
   animatedBackground: boolean
@@ -130,6 +134,7 @@ interface UIStore {
   setAccentColor: (color: string) => void
   setAgentPanelWidth: (width: number) => void
   setAgentPanelOpen: (open: boolean) => void
+  selectAgentRun: (run: AgentRunSelection | null) => void
   setAgentPanelTab: (tab: RightPanelTab) => void
   focusSessionChanges: (file?: string | null) => void
   setAgentPanelExpanded: (v: boolean) => void
@@ -186,6 +191,7 @@ export const useUIStore = create<UIStore>((set, get) => ({
   accentColor: '#ffffff',
   agentPanelWidth: AGENT_PANEL_WIDTH_DEFAULT,
   agentPanelOpen: false,
+  selectedAgentRun: null,
   agentPanelTab: 'sidechat',
   agentPanelExpanded: false,
   animatedBackground: true,
@@ -229,11 +235,12 @@ export const useUIStore = create<UIStore>((set, get) => ({
   setAgentPanelWidth: (agentPanelWidth) => set({ agentPanelWidth: clampAgentPanelWidth(agentPanelWidth) }),
   setAgentPanelOpen: (open) => {
     const prev = get().agentPanelOpen
-    set({ agentPanelOpen: open })
+    set(open ? { agentPanelOpen: true } : { agentPanelOpen: false, selectedAgentRun: null })
     if (open !== prev) {
       import('../utils/sounds').then((m) => open ? m.playPanelOpenSound() : m.playPanelCloseSound())
     }
   },
+  selectAgentRun: (selectedAgentRun) => set({ selectedAgentRun, agentPanelTab: 'agents' }),
   setAgentPanelTab: (agentPanelTab) => set({ agentPanelTab }),
   focusSessionChanges: (file) => set({
     sessionFocusFile: file ?? null,

@@ -497,7 +497,7 @@ function ChatInput({
     // Показываем меню только если строка начинается с / и нет пробелов после
     // команды. Длину ограничиваем: после вставки мегабайтного текста фильтр
     // команд по всей строке не нужен (и команда такой длины не бывает).
-    if (text.startsWith('/') && text.length <= SLASH_MAX_CHARS && !text.includes(' ')) {
+    if (text.startsWith('/') && text.length <= SLASH_MAX_CHARS && !/\s/.test(text)) {
       // Пробелов в строке нет → firstWord совпадает с text целиком
       // (раньше ради этого значения делался split(' ') по всей строке).
       const cmds = filterCommands(text, customCommands)
@@ -528,7 +528,9 @@ function ChatInput({
         // нажатие, пока юзер редактирует ту же команду.
       } else {
         const args = getCommandArguments(ctx.command)
-        const level = Math.min(ctx.level, Math.max(0, args.length - 1))
+        // После последнего аргумента подсказки закрываются. Иначе enum-пикер
+        // продолжает перехватывать Enter и может заменить уже введённый текст.
+        const level = ctx.level
         const arg = args[level]
         if (!arg) {
           closeArgPicker()
@@ -923,29 +925,42 @@ function ChatInput({
   }, [attachments, maxAttachments, onAttachmentsChange])
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    // Браузер иногда сообщает keydown Enter во время compositionend.
+    // Не перехватываем его: IME должен завершить ввод сам.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+
     // Навигация по пикеру аргументов команды — высший приоритет
     // (открыт после выбора команды, пока юзер выбирает enum-опцию).
     // При активном @mention-меню приоритет у него (юзер явно жестом '@'
     // запросил файлы) — пикер подсказки просто скрыт до конца mention.
     if (argPickerCmd && argPickerChoices.length > 0 && mentionItems.length === 0) {
-      if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        setArgPickerIdx(i => (i - 1 + argPickerChoices.length) % argPickerChoices.length)
-        return
-      }
-      if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        setArgPickerIdx(i => (i + 1) % argPickerChoices.length)
-        return
-      }
-      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
-        e.preventDefault()
-        selectArgChoice(argPickerChoices[argPickerIdx])
-        return
-      }
       if (e.key === 'Escape') {
         dismissArgHint()
         return
+      }
+      // При опечатке или свободном тексте список показывает допустимые
+      // значения для справки, но Enter/Tab не должны заменять ввод пользователя.
+      const prefixMatchesChoice = !argPrefix || argPickerChoices.some(choice =>
+        choice.toLowerCase().startsWith(argPrefix.toLowerCase()),
+      )
+      if (!prefixMatchesChoice) {
+        // Обычная отправка/переход по Tab остаются нативными.
+      } else {
+        if (e.key === 'ArrowUp') {
+          e.preventDefault()
+          setArgPickerIdx(i => (i - 1 + argPickerChoices.length) % argPickerChoices.length)
+          return
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault()
+          setArgPickerIdx(i => (i + 1) % argPickerChoices.length)
+          return
+        }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+          e.preventDefault()
+          selectArgChoice(argPickerChoices[argPickerIdx])
+          return
+        }
       }
     }
     // Free-text подсказка аргумента (choices пуст) — клавиши НЕ перехватываем:
@@ -1166,7 +1181,7 @@ function ChatInput({
         <ChatInputMenus
           slashCmds={slashCmds}
           slashIdx={slashIdx}
-          slashQuery={liveText.startsWith('/') && !liveText.includes(' ') ? liveText.slice(1) : ''}
+          slashQuery={liveText.startsWith('/') && !/\s/.test(liveText) ? liveText.slice(1) : ''}
           mentionItems={mentionItems}
           mentionIdx={mentionIdx}
           // Активное @mention-меню скрывает пикер аргументов (два меню на одном
@@ -1179,6 +1194,7 @@ function ChatInput({
           argPrefix={argPrefix}
           boxRef={boxRef}
           onSelectCommand={selectCommand}
+          onHoverSlash={setSlashIdx}
           onCloseSlash={() => setSlashCmds([])}
           onSelectMention={selectMention}
           onCloseMention={() => { setMentionItems([]); mentionTokenRef.current = null }}

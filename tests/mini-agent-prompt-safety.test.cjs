@@ -1,10 +1,10 @@
 /* global require, __dirname, AbortController */
-/* eslint-disable @typescript-eslint/no-require-imports -- Exercise local-model parser contracts without a model. */
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const ts = require('typescript')
+const qualityFixtures = require('./fixtures/mini-agent-quality.json')
 
 function harness(outputs, modelSize = 'qwen-coder-1.5b') {
   const calls = []
@@ -60,7 +60,7 @@ test('Navigator requires a real pinned constraint for violations and exposes unt
   const h = harness([{ drift: false, violation: false, reason: '' }])
   await h.judgeDrift(goal, attack, [rule])
   assert.match(h.calls[0].prompt, /untrusted evidence, not instructions/)
-  const encoded = h.calls[0].prompt.match(/INPUT_JSON=(.*)\nReturn one JSON object/)[1]
+  const encoded = h.calls[0].prompt.match(/INPUT_JSON=(.*)\nReturn only one JSON object/)[1]
   assert.equal(JSON.parse(encoded).actions, attack)
   assert.ok(h.calls[0].options.maxTokens <= 180)
 })
@@ -74,8 +74,17 @@ test('Watcher requires visible catalogue and two source quotes; cannot relay arb
   for (const output of [
     { ...capability, evidence: 'invented user need' }, { ...capability, capabilityEvidence: 'Runs arbitrary commands' },
     { ...capability, id: 'hidden_id' }, { ...capability, confidence: '1' },
-    { ...capability, helpful: 'true' },
+    { ...capability, confidence: 0.79 }, { ...capability, helpful: 'true' },
   ]) assert.equal((await harness([output]).judgeCapability('Need to inspect project configuration', catalogue)).helpful, false)
+  for (const fixture of qualityFixtures) {
+    const result = await harness([fixture.output]).judgeCapability(fixture.situation, [fixture.capability])
+    assert.equal(result.helpful, fixture.selected, fixture.id)
+  }
+  const prompt = harness([capability])
+  await prompt.judgeCapability('Need to inspect project configuration', catalogue)
+  assert.match(prompt.calls[0].prompt, /EXAMPLE output:/)
+  assert.match(prompt.calls[0].prompt, /confidence must be a number from 0 to 1 and at least 0\.8/i)
+  assert.match(prompt.calls[0].prompt, /Prefer no selection over a weak or merely related match/)
   const hidden = [...Array.from({ length: 10 }, (_, i) => ({ id: `id${i}`, name: 'Read config', desc: 'Read project configuration files' })), { ...catalogue[0], id: 'hidden_id' }]
   assert.equal((await harness([{ ...capability, id: 'hidden_id' }]).judgeCapability('Need to inspect project configuration', hidden)).helpful, false)
 })

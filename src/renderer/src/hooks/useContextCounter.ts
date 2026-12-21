@@ -1,7 +1,7 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { IPC_EVENTS } from '@shared/constants'
 import {
-  contextPct, contextPercent, contextStatus, estimateDraftTokens,
+  contextBudget, contextPct, contextPercent, contextStatus, estimateDraftTokens,
   type ContextUsageBreakdown, type ContextUsagePayload, type ContextUsageScope, type ContextUsageSource,
 } from '@shared/contextUsage'
 
@@ -18,6 +18,7 @@ export interface ContextInfo {
   /** Токенов в ОДНОМ запросе (не сумма за ход) + текущий черновик. */
   estimated: number
   limit: number
+  inputLimit?: number
   percent: number
   source: ContextUsageSource
   scope?: ContextUsageScope
@@ -87,61 +88,157 @@ function mergeCosts(previous: Partial<CostFields>, update: Partial<ContextUsageP
   return { ...previous, ...fields }
 }
 
-export function useContextCounter({
-  chatId, currentInput, modelId, providerId, enabled = true, isRunning = false,
-}: UseContextCounterOptions) {
-  const requestKey = JSON.stringify([chatId, modelId, providerId ?? ''])
-  const [snapshot, setSnapshot] = useState<CounterSnapshot | null>(null)
-  const [draft, setDraft] = useState<{ requestKey: string; tokens: number } | null>(null)
+interface RunClock {
+  chatId: string
+  route: string
+  propRunning: boolean
+  running: boolean
+  msgId?: string
+  requestRoute?: string
+  terminalStatus?: 'done' | 'error' | 'cancelled'
+  timestamp: number
+  compressed: boolean
+  previousRoute?: string
+}
 
-  // Store measured data separately from its live presentation. Changing chats,
-  // providers, running state or drafts never needs a synchronous reset effect.
+export function useContextCounter({
+  chatId, currentInput, modelId, providerId, incognito, messageCount, enabled = true, isRunning = false,
+}: UseContextCounterOptions) {
+  const active = enabled && !!chatId && !incognito
+  const route = JSON.stringify([modelId, providerId ?? ''])
+  const requestKey = JSON.stringify([chatId, route, active])
+  const selectedRoute = useRef(route)
+  const [snapshot, setSnapshot] = useState<CounterSnapshot | null>(null)
+  const clock = useRef<RunClock | null>(null)
+
+  // Invalidate even A → B → A without an intervening push. Keep the ledger,
+  // not the old route's tariff, when only the model or the run state changes.
+  if (snapshot && snapshot.requestKey !== requestKey) {
+    setSnapshot({ chatId, requestKey, push: null, pricing: null,
+      cost: active && snapshot.chatId === chatId ? snapshot.cost : {} })
+  }
+
   useEffect(() => {
-    if (!enabled || !chatId) return
+    if (!active) { clock.current = null; return }
+    const last = clock.current
+    if (selectedRoute.current !== route && !last?.running) selectedRoute.current = route
+    if (!last || last.chatId !== chatId) {
+      clock.current = { chatId, route, running: isRunning, propRunning: isRunning, timestamp: 0, compressed: false }
+    } else {
+      if (last.route !== route) {
+        last.previousRoute = last.running ? last.route : undefined
+        last.route = route
+      }
+      if (last.propRunning !== isRunning) {
+        last.propRunning = isRunning
+        last.running = isRunning
+        if (!isRunning) last.previousRoute = undefined
+      }
+    }
+    const run = clock.current!
+    let disposed = false
+    let pending: ReturnType<typeof setTimeout> | undefined
+    const refresh = () => {
+      clearTimeout(pending)
+      // Coalesce the terminal event, the last message and the typing flag.
+      // Main skips calculations while the stopped run still holds its slot.
+      pending = setTimeout(() => {
+        if (disposed || run.running) return
+        void window.syntee.context.calculate(chatId).catch(error => {
+          if (!disposed) console.warn('[контекст] Не удалось обновить оценку', error)
+        })
+      }, 80)
+    }
+    const invalidate = () => setSnapshot(prev => prev?.requestKey === requestKey ? { ...prev, push: null } : prev)
+    const invalidateUsage = () => setSnapshot(prev => prev?.requestKey === requestKey
+      ? { ...prev, push: null, pricing: null } : prev)
     const offUsage = window.syntee.on(IPC_EVENTS.CONTEXT_USAGE, (data: ContextUsagePayload) => {
-      if (data?.chatId !== chatId) return
-      // A late estimate for a previously selected route must not replace the
-      // new route's window/prices. While running, the active request is truth.
-      if (!isRunning && ((data.modelId && data.modelId !== modelId)
-        || (providerId && data.providerId && data.providerId !== providerId))) return
-      setSnapshot(previous => ({
-        chatId, requestKey, push: data,
-        cost: mergeCosts(previous?.chatId === chatId ? previous.cost : {}, data),
-        pricing: data.pricing !== undefined ? data.pricing
-          : previous?.requestKey === requestKey ? previous.pricing : null,
-      }))
+      if (disposed || data?.chatId !== chatId || !Number.isFinite(data.limit) || data.limit <= 0
+        || !Number.isFinite(data.estimated) || data.estimated < 0 || (data.ts != null && data.ts < run.timestamp)) return
+      const preview = data.projection ?? (data.source === 'estimate' && data.scope !== 'request')
+      const sameModel = (!data.modelId || data.modelId === modelId)
+        && (!providerId || !data.providerId || data.providerId === providerId)
+      if (!run.running) {
+        if (!preview || !sameModel || data.source === 'real' || data.scope === 'request') return
+        // The immediate manual compression estimate lacks a route. Wait for
+        // the route-specific calculation rather than borrowing a model limit.
+        if (data.compressed && !data.modelId && data.projection === true) {
+          run.compressed = true
+          invalidate()
+          refresh()
+          return
+        }
+        clearTimeout(pending)
+      } else {
+        // A live request can use an orchestration phase model. An idle
+        // calculation, or the route just deselected, cannot replace it.
+        if (data.projection === true || (!sameModel && data.scope === 'next_request')) return
+        if (run.terminalStatus === 'cancelled' && !preview) return
+      }
+      run.timestamp = data.ts ?? run.timestamp
+      if (data.compressed) run.compressed = true
+      const push = { ...data, compressed: run.compressed, projection: !run.running && preview }
+      setSnapshot(previous => {
+        const samePrice = previous?.requestKey === requestKey && previous.push?.modelId === push.modelId
+          && previous.push?.providerId === push.providerId
+        return { chatId, requestKey, push,
+          cost: mergeCosts(previous?.chatId === chatId ? previous.cost : {}, data),
+          pricing: data.pricing !== undefined ? data.pricing : samePrice ? previous.pricing : null }
+      })
+    })
+    const offRun = window.syntee.on(IPC_EVENTS.CHAT_RUN_STATUS, (event: {
+      chatId: string; status: string; msgId?: string; ts?: number
+    }) => {
+      if (disposed || event?.chatId !== chatId || (event.ts != null && event.ts < run.timestamp)) return
+      if (event.status === 'running' || event.status === 'compacting') {
+        run.running = true
+        run.msgId = event.msgId
+        run.requestRoute = selectedRoute.current
+        run.terminalStatus = undefined
+        if (event.status === 'running') { run.compressed = false; invalidateUsage() }
+        clearTimeout(pending)
+      } else if (['done', 'error', 'cancelled'].includes(event.status)) {
+        if (run.running && run.msgId && event.msgId && run.msgId !== event.msgId) return
+        run.running = false
+        run.msgId = undefined
+        run.terminalStatus = event.status as 'done' | 'error' | 'cancelled'
+        if (event.status === 'cancelled') invalidateUsage()
+        refresh()
+      } else return
+      run.timestamp = event.ts ?? run.timestamp
+      invalidate()
+    })
+    const offCompact = window.syntee.on(IPC_EVENTS.CHAT_COMPACTED, (event: { chatId: string; ts?: number }) => {
+      if (disposed || event?.chatId !== chatId || (event.ts != null && event.ts < run.timestamp)) return
+      run.timestamp = event.ts ?? run.timestamp
+      run.compressed = true
+      invalidate()
+      if (!run.running) refresh()
     })
     const offCost = window.syntee.on('context:cost', (event: Partial<ContextUsagePayload>) => {
-      if (event?.chatId !== chatId) return
+      if (disposed || event?.chatId !== chatId) return
       setSnapshot(previous => ({
-        chatId,
-        requestKey: previous?.chatId === chatId ? previous.requestKey : requestKey,
-        push: previous?.chatId === chatId ? previous.push : null,
-        pricing: previous?.chatId === chatId ? previous.pricing : null,
+        chatId, requestKey,
+        push: previous?.requestKey === requestKey ? previous.push : null,
+        pricing: previous?.requestKey === requestKey ? previous.pricing : null,
         cost: mergeCosts(previous?.chatId === chatId ? previous.cost : {}, event),
       }))
     })
-    return () => { offUsage(); offCost() }
-  }, [enabled, chatId, requestKey, modelId, providerId, isRunning])
+    if (!run.running) refresh()
+    return () => {
+      disposed = true
+      clearTimeout(pending)
+      offUsage(); offCost(); offRun(); offCompact()
+    }
+  }, [active, chatId, requestKey, route, modelId, providerId, isRunning, messageCount])
 
-  useEffect(() => {
-    if (!enabled || !chatId) return
-    void window.syntee.context.calculate(chatId).catch(() => { /* An active request supplies another measurement. */ })
-  }, [chatId, enabled, modelId, providerId])
-
-  // Draft estimation stays cheap and debounced. Tag the result with its route
-  // so a pending timeout cannot leak the previous chat's draft into this one.
-  useEffect(() => {
-    if (!enabled || !chatId) return
-    const timeout = setTimeout(() => setDraft({ requestKey, tokens: estimateDraftTokens(currentInput) }), 500)
-    return () => clearTimeout(timeout)
-  }, [chatId, requestKey, currentInput, enabled])
-
+  // The text mirror is already throttled. Derive instead of storing a second
+  // debounced copy that can survive clearing the composer or switching chats.
   return useMemo(() => {
-    if (!enabled || snapshot?.requestKey !== requestKey || !snapshot.push) return null
+    if (!active || snapshot?.requestKey !== requestKey || !snapshot.push) return null
     return buildContextInfo({ ...snapshot.push, ...snapshot.cost },
-      draft?.requestKey === requestKey ? draft.tokens : 0, modelId, isRunning, snapshot.pricing)
-  }, [enabled, snapshot, requestKey, draft, modelId, isRunning])
+      estimateDraftTokens(currentInput), modelId, isRunning, snapshot.pricing)
+  }, [active, snapshot, requestKey, currentInput, modelId, isRunning])
 }
 
 function buildContextInfo(
@@ -151,17 +248,21 @@ function buildContextInfo(
   isRunning = false,
   fallbackPricing: ContextUsagePayload['pricing'] = null,
 ): ContextInfo {
-  const breakdown = push.breakdown ?? { history: 0, system: 0, tools: 0, current: 0 }
-  const addLive = push.source === 'estimate' && push.scope !== 'request' && !isRunning
-  const currentInputTokens = addLive ? inputTokens : 0
+  const base = push.breakdown ?? { history: 0, system: 0, tools: 0, current: 0 }
+  const projection = push.projection ?? (push.source === 'estimate' && push.scope === 'next_request')
+  const addLive = projection && !base.current && !isRunning
+  const currentInputTokens = addLive ? Math.round(inputTokens * (push.draftScale ?? 1)) : 0
+  const breakdown = currentInputTokens ? { ...base, current: currentInputTokens } : base
   const total = push.estimated + currentInputTokens
+  // Same denominator as the provider and the main-process status. Reserve
+  // is free headroom, not a second charge or a smaller model window.
   const percent = contextPercent(total, push.limit)
-  // Пороги — те же, что в main (shared/contextUsage), а не «>80/>95».
   const status = contextStatus(contextPct(total, push.limit))
-
+  const { reserved } = contextBudget(push.limit)
   return {
     estimated: total,
     limit: push.limit,
+    inputLimit: contextBudget(push.limit).inputLimit,
     percent,
     source: push.source,
     scope: push.scope,
@@ -180,12 +281,12 @@ function buildContextInfo(
     warning: status !== 'ok',
     critical: status === 'critical',
     systemPrompt: breakdown.system,
-    history: breakdown.history,
+    history: base.history + base.current,
     historyMessages: push.historyMessages ?? 0,
     toolCallsTokens: breakdown.tools,
     toolCallsCount: push.toolCallsCount ?? 0,
     currentInput: currentInputTokens,
-    reserved: 0,
+    reserved,
     pricing: push.pricing ?? fallbackPricing ?? null,
     estimatedCostCents: push.estimatedCostCents ?? null,
     compressed: push.compressed,

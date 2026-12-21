@@ -1,4 +1,5 @@
 import * as path from 'path'
+import { open, stat as fsStat, readdir as fsReaddir, mkdir as fsMkdir, writeFile as fsWriteFile } from 'fs/promises'
 import { app } from 'electron'
 import type { BrowserWindow } from 'electron'
 import type Store from 'electron-store'
@@ -6,15 +7,54 @@ import { getAllChats, getProjectById, getAllProjects, getChatModel, getChatSumma
 import { stripAttachTokens } from '../../shared/attachmentMarkdown'
 import { stripPlanTags } from '../../shared/planParser'
 import { getToolSettings, isToolDisabled } from '../../shared/toolSettings'
-import { mimeFromExt } from '../../shared/mentions'
+import { isImageMime, isTextMime, mimeFromExt } from '../../shared/mentions'
 import { ImageRequestBudget } from '../../shared/imageFormat'
 import { normalizeImageForVision } from '../services/imageDownscale'
 import { modelSupportsVisionByHeuristic } from '../../core/ai/visionSupport'
 import { getMcpManager } from '../../core/mcp/McpManager'
 import type { Attachment, AttachmentProcessingResult } from '../../shared/types'
-import { previewAttachmentText } from '../../core/context/attachmentText'
+import { decodeAttachmentText, previewAttachmentText } from '../../core/context/attachmentText'
 import { compactStoredProjectScan } from '../../core/projectMap/projectScan'
 
+// Match the input limits of mentions.ipc, independently of the renderer's metadata.
+const MAX_TEXT_BYTES = 5 * 1024 * 1024
+const MAX_IMAGE_INPUT_BYTES = 25 * 1024 * 1024
+
+function attachmentMime(filePath: string, mime?: string): string {
+  const type = mime?.split(';', 1)[0].trim().toLowerCase()
+  return !type || type === 'application/octet-stream' || type === 'binary/octet-stream'
+    ? mimeFromExt(filePath)
+    : type
+}
+
+function isTextAttachment(filePath: string, mime: string): boolean {
+  if (isTextMime(mime) || /^application\/(?:[\w.-]+\+(?:json|xml)|javascript|x-yaml|yaml|toml)$/.test(mime)) return true
+  // Additional common text files missing from the shared extension map. Unknown binaries stay path-only.
+  return mime === 'application/octet-stream' &&
+    /^(?:readme|license|makefile|dockerfile|.+\.(?:log|csv|tsv|jsonl|ndjson|mjs|cjs|ps1|bat|cmd|diff|patch|rst|conf|properties))$/i.test(path.basename(filePath))
+}
+
+/** Never read beyond the checked size, even if the file grows after stat(). */
+async function readAttachmentBytes(filePath: string, size: number, limit: number): Promise<Buffer> {
+  const changed = 'Размер файла изменился. Прикрепите файл заново.'
+  if (!Number.isSafeInteger(size) || size < 0 || size > limit) throw new Error(changed)
+  const handle = await open(filePath, 'r')
+  try {
+    const current = await handle.stat()
+    if (!current.isFile() || current.size !== size) throw new Error(changed)
+    const bytes = Buffer.alloc(size)
+    let offset = 0
+    while (offset < size) {
+      const { bytesRead } = await handle.read(bytes, offset, size - offset, offset)
+      if (!bytesRead) throw new Error(changed)
+      offset += bytesRead
+    }
+    if ((await handle.stat()).size !== size) throw new Error(changed)
+    return bytes
+  } finally {
+    await handle.close()
+  }
+}
 
   /**
    * Обработка вложений перед запуском агента:
@@ -40,13 +80,6 @@ export async function processAttachmentsAndStream(store: Store,
     contextWindow = 200_000,
   ): Promise<{ content: string; result: AttachmentProcessingResult | null; imageParts: Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string; detail?: string } }> }> {
     if (attachments.length === 0) return { content, result: null, imageParts: [] }
-
-    // require вместо await import для builtin: нативный import() не работает в V8-байткоде.
-    // (относительные import() ниже rollup компилирует в require — они безопасны)
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { readFile: fsReadFile, stat: fsStat, readdir: fsReaddir, mkdir: fsMkdir, writeFile: fsWriteFile } = require('fs/promises')
-    const { readFileSync, statSync, existsSync } = require('fs')
-    const { isTextMime, isImageMime } = await import('../../shared/mentions')
 
     const startedAt = Date.now()
 
@@ -87,8 +120,8 @@ export async function processAttachmentsAndStream(store: Store,
 
 
     // ── Phase 1: Первый проход — некартинки (последовательно, быстрый I/O) ──
-    // Картинки собираем в imageAtts для параллельной обработки во втором проходе.
-    const imageAtts: Array<{ att: Attachment; index: number }> = []
+    // Индекс относится ко всем результатам, не к позиции в списке картинок.
+    const imageAtts: Array<{ att: Attachment; index: number; filePath: string; size: number }> = []
 
     for (const att of attachments) {
       // ── Ссылка на чат (@пикер): инлайним титул + summary + последние
@@ -235,13 +268,16 @@ export async function processAttachmentsAndStream(store: Store,
           } catch { /* нет доступа — просто путь */ }
           textBlocks.push(`[Директория: ${att.name}] (путь: ${att.path}, записей: ${total})${listing}\nЧитай нужные файлы из директории по полному пути.`)
           processedFiles.push({ name: att.name, kind: att.kind, status: 'binary_path', size: 0, detail: `Директория (${total} записей, листинг в контексте)` })
-        } else if (att.kind === 'image' || isImageMime(att.mime)) {
-          // Картинку откладываем для параллельной обработки во втором проходе.
-          const idx = processedFiles.length
-          imageAtts.push({ att, index: idx })
-          processedFiles.push({ name: att.name, kind: att.kind, status: 'image_described', size: st.size, description: '' })
-        } else if (att.kind === 'video' || att.kind === 'audio' || /^(video|audio)\//.test(att.mime || mimeFromExt(att.path))) {
-          const mediaKind = att.kind === 'video' || (att.mime || mimeFromExt(att.path)).startsWith('video/') ? 'video' : 'audio'
+          continue
+        }
+        if (!st.isFile()) throw new Error('Для вложения нужен обычный файл')
+        const mime = attachmentMime(att.path, att.mime)
+        if (att.kind === 'image' || isImageMime(mime)) {
+          if (st.size > MAX_IMAGE_INPUT_BYTES) throw new Error('Изображение превышает лимит 25 МиБ')
+          imageAtts.push({ att, index: processedFiles.length, filePath: att.path, size: st.size })
+          processedFiles.push({ name: att.name, kind: 'image', status: 'image_described', size: st.size, description: '' })
+        } else if (att.kind === 'video' || att.kind === 'audio' || /^(video|audio)\//.test(mime)) {
+          const mediaKind = att.kind === 'video' || mime.startsWith('video/') ? 'video' : 'audio'
           const toolName = mediaKind === 'video' ? 'analyze_video' : 'analyze_audio'
           const disabled = isToolDisabled(toolName, getToolSettings(store))
           const detail = disabled
@@ -250,37 +286,42 @@ export async function processAttachmentsAndStream(store: Store,
           textBlocks.push(`[Прикреплён ${mediaKind === 'video' ? 'видеофайл' : 'аудиофайл'}: ${att.name}] (${(st.size / 1024).toFixed(1)} KB, путь: ${att.path})\n${detail}`)
           processedFiles.push({ name: att.name, kind: mediaKind, status: 'binary_path', size: st.size, detail })
         } else {
-          // Текстовый или бинарный файл
-          const mime = att.mime || ''
-          if (isTextMime(mime) && st.size <= 5 * 1024 * 1024) {
-            if (textBudget < 256) {
-              textBlocks.push(`[Файл: ${att.name}; путь: ${att.path}. Лимит превью вложений исчерпан. Читай нужные участки через read_file/search_code.]`)
-              processedFiles.push({ name: att.name, kind: att.kind, status: 'binary_path', size: st.size, detail: 'Лимит превью — полный файл доступен по пути' })
-              continue
-            }
-            const fileContent = await fsReadFile(att.path, 'utf-8')
-            const preview = await previewAttachmentText(fileContent, Math.min(8_000, textBudget) - 64)
-            textBudget -= preview.tokens + 64
-            textBlocks.push(`─── Файл: ${att.relPath || att.name}; полный путь: ${att.path} ───\n${preview.text}\n─── Конец ${preview.truncated ? 'превью' : 'файла'}: ${att.relPath || att.name} ───`)
-            processedFiles.push({
-              name: att.name,
-              kind: att.kind,
-              status: 'text_inlined',
-              size: st.size,
-              detail: preview.truncated
-                ? `${(st.size / 1024).toFixed(1)} KB — превью, ~${preview.tokens} токенов; полный файл доступен по пути`
-                : `${(st.size / 1024).toFixed(1)} KB — содержимое инлайнено`,
-            })
-          } else {
-            textBlocks.push(`[Прикреплён файл: ${att.name}] (${(st.size / 1024).toFixed(1)} KB, путь: ${att.path})`)
-            processedFiles.push({
-              name: att.name,
-              kind: att.kind,
-              status: 'binary_path',
-              size: st.size,
-              detail: `${(st.size / 1024).toFixed(1)} KB — только путь`,
-            })
+          const sizeLabel = `${(st.size / 1024).toFixed(1)} КиБ`
+          const pathOnly = (reason: string) => {
+            const detail = `${sizeLabel} — ${reason}. Передан только путь`
+            textBlocks.push(`[Файл: ${att.name}; путь: ${att.path}. ${detail}]`)
+            processedFiles.push({ name: att.name, kind: att.kind, status: 'binary_path', size: st.size, detail })
           }
+          if (!isTextAttachment(att.path, mime)) {
+            pathOnly('Двоичный или неизвестный формат')
+            continue
+          }
+          if (st.size > MAX_TEXT_BYTES) {
+            pathOnly('Размер превышает лимит превью 5 МиБ')
+            continue
+          }
+          if (textBudget < 256) {
+            pathOnly('Лимит превью вложений исчерпан')
+            continue
+          }
+          const raw = await readAttachmentBytes(att.path, st.size, MAX_TEXT_BYTES)
+          const decoded = decodeAttachmentText(raw, att.mime)
+          if (!decoded.ok) {
+            pathOnly(decoded.reason)
+            continue
+          }
+          const preview = await previewAttachmentText(decoded.text, Math.min(8_000, textBudget) - 64)
+          textBudget -= preview.tokens + 64
+          textBlocks.push(`─── Файл: ${att.relPath || att.name}; полный путь: ${att.path} ───\n${preview.text}\n─── Конец ${preview.truncated ? 'превью' : 'файла'}: ${att.relPath || att.name} ───`)
+          processedFiles.push({
+            name: att.name,
+            kind: att.kind,
+            status: 'text_inlined',
+            size: st.size,
+            detail: `${sizeLabel}, ${decoded.encoding} — ` + (preview.truncated
+              ? `текст обрезан, в превью ~${preview.tokens} токенов; полный файл доступен по пути`
+              : 'текст передан полностью'),
+          })
         }
       } catch (e) {
         hasErrors = true
@@ -298,13 +339,10 @@ export async function processAttachmentsAndStream(store: Store,
       // Раньше файл читался целиком без проверок: бинарь с именем *.png или
       // 4K-скриншот уходили в контекст как base64 и роняли запрос 400/413.
       const imageBudget = new ImageRequestBudget()
-      for (const { att } of imageAtts) {
-        const attIdx = imageAtts.findIndex(x => x.att === att)
+      for (const { att, index: attIdx, filePath, size } of imageAtts) {
         try {
-          if (!att.path) throw new Error('attachment has no file path')
-          const st = statSync(att.path)
-          if (!st.isFile()) throw new Error('not a regular file')
-          const raw = readFileSync(att.path)
+          if (!filePath || !att.path) throw new Error('Вложение не содержит путь к файлу')
+          const raw = await readAttachmentBytes(filePath, size, MAX_IMAGE_INPUT_BYTES)
           // Проверяем реальные байты и при необходимости УМЕНЬШАЕМ изображение
           // (Electron nativeImage, main-процесс) — вместо отказа делаем кадр,
           // который провайдер реально примет.
@@ -358,31 +396,30 @@ export async function processAttachmentsAndStream(store: Store,
       // Путь ведём на НОРМАЛИЗОВАННУЮ копию (≤2000 px, ≤ лимита байт): иначе
       // analyze_image упёрся бы в «image is too large» на 4K-скриншоте, а
       // исходник в workdir мог бы вообще не копироваться в draft-attachments.
-      const visionDir = path.join(app.getPath('userData'), 'draft-attachments', chatId)
       const pathLines: string[] = []
-      for (const { att, index } of imageAtts) {
-        let modelPath = att.path
+      for (const { att, index, filePath, size } of imageAtts) {
         try {
-          if (att.path && existsSync(att.path)) {
-            const normalized = normalizeImageForVision(readFileSync(att.path))
-            if (!normalized.ok) {
-              pathLines.push(`- ${att.name}: НЕ изображение (${normalized.error})`)
-              processedFiles[index] = { ...processedFiles[index], status: 'error', detail: normalized.error }
-              hasErrors = true
-              continue
-            }
-            if (normalized.image.downscaled) {
-              await fsMkdir(visionDir, { recursive: true })
-              modelPath = path.join(visionDir, `vision-${pathHash(att.path)}${normalized.image.ext}`)
-              await fsWriteFile(modelPath, normalized.image.bytes)
-            }
+          const raw = await readAttachmentBytes(filePath, size, MAX_IMAGE_INPUT_BYTES)
+          const normalized = normalizeImageForVision(raw)
+          if (!normalized.ok) throw new Error(normalized.error)
+          let modelPath = filePath
+          if (normalized.image.downscaled) {
+            const visionDir = path.join(app.getPath('userData'), 'draft-attachments', chatId)
+            await fsMkdir(visionDir, { recursive: true })
+            modelPath = path.join(visionDir, `vision-${pathHash(filePath)}${normalized.image.ext}`)
+            await fsWriteFile(modelPath, normalized.image.bytes)
           }
-        } catch { /* оставляем исходный путь: analyze_image сообщит причину сам */ }
-        pathLines.push(`- ${att.name}: ${modelPath}`)
-        processedFiles[index] = {
-          ...processedFiles[index],
-          status: 'image_described',
-          description: 'Путь передан модели — analyze_image по требованию',
+          pathLines.push(`- ${att.name}: ${modelPath}`)
+          processedFiles[index] = {
+            ...processedFiles[index],
+            status: 'image_described',
+            description: 'Путь передан модели — analyze_image по требованию',
+          }
+        } catch (e) {
+          const detail = (e as Error).message
+          pathLines.push(`- ${att.name}: недоступно — ${detail}`)
+          processedFiles[index] = { ...processedFiles[index], status: 'error', detail }
+          hasErrors = true
         }
       }
       textBlocks.push(`[Прикреплённые изображения (доступны через analyze_image):]\n${pathLines.join('\n')}`)

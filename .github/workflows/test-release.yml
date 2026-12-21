@@ -46,12 +46,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Typecheck (informational)
-        continue-on-error: true
+      - name: Typecheck
         run: npm run typecheck
 
-      - name: Lint (informational)
-        continue-on-error: true
+      - name: Lint
         run: npm run lint:pretty
 
       - name: Build bundles
@@ -63,10 +61,7 @@ jobs:
           sudo apt-get install -y xvfb
 
       - name: Tests
-        run: |
-          # tests/task-summary*.test.mjs — падающий baseline, см. ci.yml.
-          files=$(ls tests/*.test.cjs tests/*.test.mjs | grep -vE 'task-summary(-delegation)?\.test\.mjs')
-          xvfb-run -a node --test $files
+        run: xvfb-run -a npm test
 
   windows:
     name: Windows (test build)
@@ -103,23 +98,35 @@ jobs:
       - name: Patch native build config
         run: node scripts/patch-node-pty-spectre.mjs
 
+      - name: Delegated chat queue (Electron ABI)
+        shell: cmd
+        env:
+          ELECTRON_RUN_AS_NODE: '1'
+        run: node_modules\electron\dist\electron.exe scripts\delegated-chats.test.cjs
+
       - name: Build and package NSIS installer
         run: npm run build:win:installer
 
-      - name: Mark as test build
+      - name: Verify and mark installer as test build
         shell: pwsh
         run: |
-          Get-ChildItem dist/windows/*.exe | ForEach-Object {
-            $name = $_.BaseName + '-test' + $_.Extension
-            Rename-Item $_.FullName $name
-            "Переименован: $name"
+          $version = node -p "require('./package.json').version"
+          $installer = Get-Item -LiteralPath "dist/windows/Syntee-Helper-Setup-$version-x64.exe" -ErrorAction Stop
+          if ($installer.Length -le 0 -or $installer.VersionInfo.ProductVersion -notin @($version, "$version.0")) {
+            throw "The installer is empty or its product version does not match $version"
           }
+          $name = $installer.BaseName + '-test.exe'
+          $testInstaller = Rename-Item -LiteralPath $installer.FullName -NewName $name -PassThru
+          $sha256 = (Get-FileHash -LiteralPath $testInstaller.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha256  $name" | Set-Content -LiteralPath dist/windows/windows-test.sha256 -Encoding ascii
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-test
-          path: dist/windows/*-test.exe
+          path: |
+            dist/windows/*-test.exe
+            dist/windows/windows-test.sha256
           retention-days: 30
           if-no-files-found: error
 

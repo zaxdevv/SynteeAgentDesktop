@@ -16,13 +16,22 @@ export function consumeHintBudget(queue: HintCandidate[], tokenBudget: number): 
   const selected: Array<{ hint: HintCandidate; text: string; message: string }> = []
   const remaining: HintCandidate[] = []
   let available = Number.isFinite(tokenBudget) ? Math.max(0, Math.floor(tokenBudget)) : 0
-  for (const hint of queue.slice(0, MAX_PENDING_HINTS)) {
-    let formatted = format(hint)
+  const ids = new Set<string>()
+  const injected = new Set<string>()
+  // Keep deferred candidates intact. A clipped hint does not cover the full text.
+  const rulesFirst = [...queue.filter(h => h.source === 'constitution'), ...queue.filter(h => h.source !== 'constitution')]
+  for (const hint of rulesFirst) {
+    if (selected.length + remaining.length >= MAX_PENDING_HINTS) break
+    const key = hint.content.trim().replace(/\s+/g, ' ')
+    if (!key || ids.has(hint.id) || injected.has(key)) continue
+    ids.add(hint.id)
+    const full = format(hint)
+    let formatted = full
     if (estimateTokens(formatted.message) + 4 > available) {
       // Defer whole hints to a later round rather than losing them when the
       // first hint consumed the budget. An individually oversized advisory
       // is clipped once so it cannot block the queue forever.
-      if (selected.length || estimateTokens(format(hint, '').message) + 5 > available) {
+      if (hint.source === 'constitution' || selected.length || estimateTokens(format(hint, '').message) + 5 > available) {
         remaining.push(hint)
         continue
       }
@@ -33,10 +42,12 @@ export function consumeHintBudget(queue: HintCandidate[], tokenBudget: number): 
         else high = mid - 1
       }
       const prefix = hint.content.slice(0, low).replace(/[\uD800-\uDBFF]$/, '')
+      if (!prefix.trim()) { remaining.push(hint); continue }
       formatted = format(hint, prefix + '…')
     }
     const cost = estimateTokens(formatted.message) + 4
     if (cost > available) { remaining.push(hint); continue }
+    if (formatted === full) injected.add(key)
     selected.push({ hint, ...formatted })
     available -= cost
   }

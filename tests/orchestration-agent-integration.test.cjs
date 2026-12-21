@@ -1,5 +1,4 @@
 /* global require, __dirname, AbortController, AbortSignal, setTimeout, clearTimeout, setInterval, clearInterval, process, Buffer */
-/* eslint-disable @typescript-eslint/no-require-imports -- Exercise production Agent loop with mocked providers. */
 // §orchestration — функциональная интеграция РЕАЛЬНОГО цикла Agent.run()
 // с фазовым автоматом: провайдер замокан, все внешние модули — заглушки.
 //
@@ -11,6 +10,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const vm = require('node:vm')
 const ts = require('typescript')
@@ -18,7 +18,7 @@ const ts = require('typescript')
 const IDENTITY = value => value
 
 /** Транспиляция «чистого» модуля проекта (orchestration.ts импортирует только типы). */
-function loadTsModule(relPath) {
+function loadTsModule(relPath, stubs = {}) {
   const file = path.join(__dirname, '..', relPath)
   const { outputText } = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
@@ -26,7 +26,7 @@ function loadTsModule(relPath) {
   })
   const mod = { exports: {} }
   new Function('exports', 'require', 'module', '__filename', '__dirname', outputText)(
-    mod.exports, require, mod, file, path.dirname(file),
+    mod.exports, name => Object.hasOwn(stubs, name) ? stubs[name] : require(name), mod, file, path.dirname(file),
   )
   return mod.exports
 }
@@ -50,7 +50,11 @@ function loadAgent(stubs) {
   return module.exports
 }
 
+const assistantSettings = loadTsModule('src/shared/assistants.ts', {
+  './decision': loadTsModule('src/shared/decision.ts'),
+})
 const EMPTY_SETTINGS = {
+  ...assistantSettings.DEFAULT_ASSISTANTS_SETTINGS,
   enabled: false, navigatorEnabled: false, watcherEnabled: false, janitorEnabled: false,
   hintBudgetTokens: 0, hintCooldownRounds: 0, orchestratorEnabled: false,
 }
@@ -63,6 +67,8 @@ function harness(responses, options = {}) {
   const approvalModes = []
   const confirmations = []
   const executedTools = []
+  const executedCalls = []
+  const statuses = []
   const persistedLogs = []
   let done = null
   const error = null
@@ -72,7 +78,7 @@ function harness(responses, options = {}) {
       calls.push({ messages: messages.slice(), schemas, phaseModelOverride })
       const next = responses.shift()
       if (!next) throw new Error('unexpected provider call #' + calls.length)
-      if (typeof next === 'function') return next(messages)
+      if (typeof next === 'function') return next(messages, schemas, signal, onToken, onUsage)
       return typeof next === 'string' ? RESPONSE(next) : next
     }
     async complete() { return 'judged' }
@@ -82,17 +88,22 @@ function harness(responses, options = {}) {
     './mcpResultPages': loadTsModule('src/core/agent/mcpResultPages.ts'),
     './deferredMcpTools': loadTsModule('src/core/agent/deferredMcpTools.ts'),
     './orchestration': loadTsModule('src/core/agent/orchestration.ts'),
+    './persistenceMode': loadTsModule('src/core/agent/persistenceMode.ts'),
+    './review/autoReview': loadTsModule('src/core/agent/review/autoReview.ts'),
     '../ai/AIClient': { AIClient },
     '../ai/visionSupport': { agentModelSupportsVision: () => false },
     '../ai/toolImageHistory': { hydrateHistoryContents: () => [] },
-    '../ai/shared': { MAX_TOOL_TIMEOUT_MS: 1000 },
+    '../ai/shared': {
+      ...loadTsModule('src/core/ai/shared.ts', { '../logger': { log() {} } }),
+      MAX_TOOL_TIMEOUT_MS: 1000,
+    },
     '../../shared/imageFormat': { ImageRequestBudget: class { accept() {} } },
     '../../shared/steer': { STEER_MARKER: '[[steer]]' },
     '../../shared/finalAnswer': {
       isFinalAnswerToolName: () => false,
       takeFinalAnswerToolCalls: calls => ({ calls, removed: 0, text: '' }),
     },
-    '../../shared/assistants': { DEFAULT_ASSISTANTS_SETTINGS: EMPTY_SETTINGS },
+    '../../shared/assistants': { ...assistantSettings, DEFAULT_ASSISTANTS_SETTINGS: EMPTY_SETTINGS },
     '../../shared/subagent-roles': { getSubagentRole: () => undefined },
     '../../shared/toolSettings': {
       filterToolSchemas: schemas => schemas,
@@ -111,7 +122,7 @@ function harness(responses, options = {}) {
     },
     './injectionGuard': {
       scanForInjection: () => ({ suspicious: false }), wrapUntrustedContent: IDENTITY,
-      isMutatingTool: () => false, isScannedTool: () => false, isWebSourceTool: () => false,
+      isMutatingTool: name => name === 'edit_file' || name === 'write_file' || name === 'run_command', isScannedTool: () => false, isWebSourceTool: () => false,
       INJECTION_ESCALATION_STEPS: [],
     },
     './utils': {
@@ -130,17 +141,30 @@ function harness(responses, options = {}) {
         resetForRun() { this.fileMap = new Map() }
         canAdvanceRead() { return false }
         acknowledgeRead() {}
-        async executeTool(name) { executedTools.push(name); return { success: true, output: 'ok' } }
+        async executeTool(name, args) {
+          executedTools.push(name)
+          executedCalls.push({ name, args })
+          return options.executeTool ? options.executeTool(name, args) : { success: true, output: 'ok' }
+        }
         maskSecretValuesInText(text) { return text }
         buildSummaryDetails() { return {} }
         getFileCacheUpdates() { return {} }
         getFileSnapshots() { return {} }
       },
     },
-    './goalRuntime': { GoalRuntime: class {} },
+    './goalRuntime': { GoalRuntime: class {
+      constructor(goal) { this.goal = { ...goal, status: 'running' }; this.active = true }
+      instruction() { return '[goal] test' }
+      beginRound() { return undefined }
+      reserveTool() { return true }
+      addTokens() {}
+      async evaluate() { this.goal.status = 'completed'; this.active = false; return 'stop' }
+      stop() { this.active = false; this.goal.status = 'blocked' }
+      handleError() { this.active = false }
+    } },
     './goalEvaluator': { formatTranscript: () => '', makeGoalJudge: () => () => 'done' },
     'jsonrepair': { jsonrepair: raw => raw },
-    '../context/structuredMemory': { updateStructuredMemory: () => '' },
+    '../context/structuredMemory': loadTsModule('src/core/context/structuredMemory.ts'),
     '../../shared/localInference': loadTsModule('src/shared/localInference.ts'),
     '../context/contextManager': {
       truncateToolResult: IDENTITY,
@@ -189,18 +213,28 @@ function harness(responses, options = {}) {
   const store = { get: key => options.store?.[key], set: () => {}, delete: () => {}, has: () => false }
   const agent = new Agent(store, options.role ?? 'main')
   agent.projectId = options.projectId
+  agent.workdir = options.workdir
+  agent.userDataPath = options.userDataPath
+  agent.chatId = options.chatId
+  agent.taskGeneration = options.taskGeneration
+  agent.resumePersistence = options.resumePersistence
+  agent.persistAssistantState = !!options.userDataPath && !options.incognito && options.role !== 'subagent'
+  if (options.secret) agent.secretValues = new Map([['FIXTURE', options.secret]])
+  if (options.assistantsSettings) agent.setAssistantsSettings({ ...EMPTY_SETTINGS, ...options.assistantsSettings })
   const callbacks = {
     ...(options.mcpRequiresApproval ? { onMcpRequiresApproval: options.mcpRequiresApproval } : {}),
     approvalMode: options.approvalMode,
-    onConfirm: async name => { confirmations.push(name); return false },
+    onConfirm: async (name, args) => { confirmations.push(name); return options.onConfirm?.(name, args) ?? false },
     onStep: step => steps.push(step),
+    onStatus: text => statuses.push(text),
     onDone: (answer, details) => { done = { answer, details } },
     onError: err => { throw err },
   }
   return {
-    calls, steps, agent, approvalModes, confirmations, executedTools, persistedLogs,
+    calls, steps, agent, approvalModes, confirmations, executedTools, executedCalls, statuses, persistedLogs,
     get done() { return done },
     get error() { return error },
+    callbacks,
     answers: () => steps.filter(s => s.type === 'answer').map(s => s.content),
     run: (userMessage, runOptions) => agent.run(userMessage, callbacks, 8, undefined, 'system prompt', [], options.schemas ?? [], runOptions),
   }
@@ -483,6 +517,261 @@ test('MCP pages enforce run isolation, memory limits, continuation and search bo
   assert.equal(oversized.retained_chars, oversized.chars - 1)
   assert.equal(pages.read({ result_id: first.result_id }).success, false)
   assert.equal(JSON.parse(pages.read({ result_id: oversized.result_id, query: 'z' }).output).searched_until, oversized.retained_chars)
+})
+
+test('autocheck is opt-in and emits one final answer after a successful independent review', async () => {
+  const normal = harness(['ordinary answer'])
+  await normal.run('do a useful thing')
+  assert.equal(normal.answers().join(''), 'ordinary answer', 'disabled default keeps ordinary single-answer flow')
+  assert.equal(normal.calls.length, 1)
+
+  const checked = harness([
+    'ordinary answer',
+    (messages, schemas, signal, onToken, onUsage) => {
+      assert.equal(schemas.length, 0, 'the reviewer never receives tools')
+      assert.equal(messages.at(-1).role, 'user')
+      assert.match(messages.at(-1).content, /criteria/)
+      onUsage?.(60, 15)
+      return RESPONSE(JSON.stringify({ status: 'pass', reason: 'All criteria match evidence.', issues: [] }))
+    },
+  ], { assistantsSettings: { enabled: true, autoReview: { enabled: true, maxPasses: 3 } } })
+  await checked.run('check the implementation')
+  assert.equal(checked.calls.length, 2)
+  assert.equal(checked.answers().join(''), 'ordinary answer')
+  assert.equal(checked.done.answer, 'ordinary answer')
+  assert.equal(checked.steps.filter(step => step.type === 'answer').map(step => step.content).join(''), checked.done.answer)
+  assert.ok(checked.statuses.some(status => status.includes('критерии выполнены')), JSON.stringify(checked.statuses))
+})
+
+function fixtureWorkdir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'syntee-agent-fixture-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+const fixtureFileSchema = name => ({ type: 'function', function: { name, parameters: {
+  type: 'object', required: name === 'edit_file' ? ['path', 'old_str', 'new_str'] : ['path'],
+} } })
+
+test('autocheck only edits a canonical, explicitly cited file after fresh approval', async t => {
+  const root = fixtureWorkdir(t)
+  const workdir = path.join(root, 'workspace')
+  fs.mkdirSync(path.join(workdir, 'src'), { recursive: true })
+  const file = path.join(workdir, 'src', 'handler.ts')
+  fs.writeFileSync(file, 'return input')
+  fs.writeFileSync(path.join(workdir, 'uncited.ts'), 'uncited')
+  fs.writeFileSync(path.join(root, 'outside.ts'), 'outside')
+  const secret = 'sensitive-fixture-value-331'
+  const h = harness([
+    toolResponse('read-1', 'read_file', { path: 'src/handler.ts' }),
+    toolResponse('read-outside', 'read_file', { path: '../outside.ts' }),
+    'The handler has no validation branch.',
+    (messages, schemas) => {
+      assert.equal(schemas.length, 0)
+      assert.ok(!messages.map(message => message.content).join(' ').includes(secret))
+      return RESPONSE(JSON.stringify({ status: 'issues', reason: 'Handler lacks validation.',
+        issues: [{ finding: 'Add input validation', evidenceIds: ['e1', 'e2'] }] }))
+    },
+    (_messages, schemas) => {
+      const names = schemas.map(item => item.function.name)
+      assert.ok(names.includes('edit_file'))
+      assert.ok(!names.includes('run_command') && !names.includes('mcp__fixture__send'))
+      const edits = ['../outside.ts', 'uncited.ts', 'src/../src/handler.ts'].map((target, i) =>
+        toolResponse('edit-' + i, 'edit_file', { path: target, old_str: 'return input', new_str: 'if (!input) throw Error(); return input' }).tool_calls[0])
+      return { ...RESPONSE(''), tool_calls: edits }
+    },
+    'The requested handler correction is complete.',
+    JSON.stringify({ status: 'pass', reason: 'Validation is present.', issues: [] }),
+  ], {
+    workdir, secret, onConfirm: () => true,
+    schemas: ['read_file', 'edit_file', 'run_command', 'mcp__fixture__send'].map(fixtureFileSchema),
+    assistantsSettings: { enabled: true, autoReview: { enabled: true, maxPasses: 3 } },
+    executeTool: async name => name === 'read_file' ? { success: true, output: 'return input ' + secret }
+      : { success: true, output: 'File updated', diff: '-return input\n+if (!input) throw Error(); return input' },
+  })
+  await h.run('add input validation to src/handler.ts; reference ' + secret)
+  assert.equal(h.calls.length, 7, JSON.stringify(h.statuses))
+  assert.deepEqual(h.executedTools, ['read_file', 'read_file', 'edit_file'])
+  assert.equal(h.executedCalls.at(-1).args.path, fs.realpathSync(file))
+  assert.deepEqual(h.confirmations, ['edit_file'])
+  assert.match(h.done.answer, /requested handler correction/)
+  assert.deepEqual(h.answers(), [h.done.answer])
+})
+
+test('autocheck stops on Stop and never returns the buffered draft', async () => {
+  const controller = new AbortController()
+  const h = harness([
+    async (_messages, _schemas, signal) => {
+      assert.ok(signal)
+      return RESPONSE('private draft')
+    },
+    async (_messages, _schemas, signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })),
+  ], { assistantsSettings: { enabled: true, autoReview: { enabled: true, maxPasses: 2 } } })
+  h.agent.client.chatWithTools = async (messages, schemas, signal, _role, onToken) => {
+    const call = h.calls.length
+    h.calls.push({ messages: messages.slice(), schemas, signal })
+    if (call === 0) { onToken?.('private draft'); return RESPONSE('private draft') }
+    setTimeout(() => controller.abort(), 0)
+    return await new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true }))
+  }
+  await h.agent.run('perform work', h.callbacks, 8, controller.signal, 'system prompt', [], [])
+  assert.equal(h.calls.length, 2)
+  assert.equal(h.done.answer, '')
+  assert.deepEqual(h.answers(), [])
+})
+
+test('autocheck is bypassed for active goals, planning and orchestration', async () => {
+  const settings = { enabled: true, autoReview: { enabled: true, maxPasses: 3 } }
+  for (const [label, options] of [
+    ['goal', { goal: { id: 'g', chatId: 'chat', objective: 'finish task', criteria: [], constraints: [], progress: [], evidence: [], status: 'running', steps: 0, maxSteps: 0, createdAt: 1, startedAt: 1, updatedAt: 1, turnsEvaluated: 0, tokensSpent: 0, idleTurns: 0 } }],
+    ['planning', { planningMode: true }],
+    ['orchestration', { orchestration: RUN }],
+  ]) {
+    const h = harness([label === 'goal' ? RESPONSE('goal result') : label === 'planning' ? RESPONSE('plan result') : 'Answer this directly.\n<answer/>'], { assistantsSettings: settings })
+    if (options.goal) h.agent.goal = options.goal
+    await h.run('do the work', options.planningMode ? { planningMode: true } : options.orchestration ? { orchestration: options.orchestration } : undefined)
+    assert.equal(h.calls.length, 1, `${label} does not trigger a second reviewer call`)
+  }
+})
+
+test('autocheck respects the pass ceiling and does not rerun a repeated external action', async () => {
+  let externalCalls = 0
+  const toolSchema = name => ({ type: 'function', function: { name, parameters: { type: 'object', properties: { command: { type: 'string' } } } } })
+  const h = harness([
+    toolResponse('cmd-1', 'run_command', { command: 'echo once' }),
+    'Partial result',
+    JSON.stringify({ status: 'issues', reason: 'A claim has no supporting output.', issues: [{ finding: 'Verify the command output', evidenceIds: ['e1'] }] }),
+  ], {
+    schemas: [toolSchema('run_command')],
+    assistantsSettings: { enabled: true, autoReview: { enabled: true, maxPasses: 1 } },
+    executeTool: async () => { externalCalls++; return { success: true, output: 'ran once' } },
+  })
+  await h.run('run the safe check and report it')
+  assert.equal(externalCalls, 1)
+  assert.equal(h.calls.length, 3, 'one execution request and one reviewer request')
+  assert.match(h.statuses.join(' '), /лимит проходов/)
+  assert.equal(h.done.answer, 'Partial result')
+})
+
+test('autocheck corrects a text claim without reopening tools', async () => {
+  const h = harness([
+    toolResponse('cmd-1', 'run_command', { command: 'echo ok' }),
+    'The diagnostic reported failure.',
+    JSON.stringify({ status: 'issues', reason: 'The command completed successfully.', issues: [{ finding: 'Report the success result', evidenceIds: ['e1'] }] }),
+    'The diagnostic completed successfully.',
+    JSON.stringify({ status: 'pass', reason: 'The final response matches the output.', issues: [] }),
+  ], {
+    schemas: [{ type: 'function', function: { name: 'run_command' } }],
+    assistantsSettings: { enabled: true, autoReview: { enabled: true, maxPasses: 3 } },
+    executeTool: async () => ({ success: true, output: 'ok' }),
+  })
+  await h.run('report the diagnostic result')
+  assert.equal(h.calls.length, 5)
+  assert.deepEqual(h.executedTools, ['run_command'])
+  assert.equal(h.done.answer, 'The diagnostic completed successfully.')
+  assert.equal(h.answers().join(''), h.done.answer)
+  assert.ok(h.statuses.some(status => status.includes('уточняю ответ')))
+})
+
+const persistenceRuntimeSettings = {
+  enabled: true,
+  persistenceMode: { enabled: true, mode: 'advanced', maxPasses: 3, maxDurationMs: 60_000, maxTokens: 100_000 },
+}
+const persistenceTestApi = loadTsModule('src/core/agent/persistenceMode.ts')
+const checkpointStoreFor = (dir, generation) => new persistenceTestApi.FilePersistenceCheckpointStore(path.join(dir, 'persistence-checkpoints'), generation)
+const acceptDraft = JSON.stringify({ status: 'met', detail: 'Evidence matches.' })
+
+test('Agent starts Persistence only when opted in and admits model calls before sending', async t => {
+  const userDataPath = fixtureWorkdir(t)
+  const base = { userDataPath, chatId: 'chat', taskGeneration: 'budget-fixture' }
+  const normal = harness([(_messages, _schemas, _signal, onToken) => {
+    for (const chunk of ['ordinary', ' ', 'reply']) onToken(chunk)
+    return { ...RESPONSE('ordinary reply'), hadStreamedTokens: true }
+  }], { ...base, assistantsSettings: { enabled: true } })
+  await normal.run('Review the implementation')
+  assert.equal(normal.answers().join(''), 'ordinary reply')
+  assert.equal(normal.calls.length, 1)
+  assert.equal(await checkpointStoreFor(userDataPath, base.taskGeneration).load(base.chatId), null)
+
+  const lowBudget = harness([], { ...base, assistantsSettings: { enabled: true,
+    persistenceMode: { ...persistenceRuntimeSettings.persistenceMode, maxTokens: 1000 } } })
+  await lowBudget.run('Review the implementation')
+  assert.equal(lowBudget.calls.length, 0)
+  assert.equal((await checkpointStoreFor(userDataPath, base.taskGeneration).load(base.chatId)).status, 'exhausted')
+})
+
+test('Agent checkpoints an approved file mutation and blocks a duplicate without rerunning it', async t => {
+  const userDataPath = fixtureWorkdir(t)
+  const workdir = path.join(userDataPath, 'work')
+  fs.mkdirSync(workdir)
+  fs.writeFileSync(path.join(workdir, 'one.ts'), 'before')
+  const edits = [
+    toolResponse('edit-1', 'edit_file', { path: 'one.ts', old_str: 'before', new_str: 'after' }),
+    toolResponse('edit-2', 'edit_file', { new_str: 'after', old_str: 'before', path: './one.ts' }),
+  ]
+  const base = { userDataPath, workdir, chatId: 'chat', taskGeneration: 'edit-fixture', approvalMode: 'full',
+    assistantsSettings: persistenceRuntimeSettings, schemas: ['edit_file', 'run_command'].map(fixtureFileSchema) }
+  const h = harness([{ ...RESPONSE(''), tool_calls: edits.flatMap(value => value.tool_calls) }], {
+    ...base, onConfirm: () => true,
+    executeTool: async () => {
+      const before = await checkpointStoreFor(userDataPath, base.taskGeneration).load(base.chatId)
+      assert.equal(before.actions[0].status, 'reserved', 'ledger precedes the effect')
+      return { success: true, output: 'updated' }
+    },
+  })
+  await h.run('Replace before with after')
+  assert.deepEqual(h.executedTools, ['edit_file'])
+  assert.deepEqual(h.confirmations, ['edit_file'])
+  assert.equal(h.calls.length, 1, 'duplicate mutation stops before any follow-up request')
+  assert.ok(!h.calls[0].schemas.some(item => item.function.name === 'run_command'))
+  const saved = await checkpointStoreFor(userDataPath, base.taskGeneration).load(base.chatId)
+  assert.equal(saved.status, 'blocked')
+  assert.deepEqual(saved.actions.map(action => action.status), ['completed'])
+
+  const denied = harness([edits[0]], { ...base, taskGeneration: 'denied-edit' })
+  await denied.run('Replace before with after')
+  assert.deepEqual(denied.executedTools, [])
+  assert.deepEqual(denied.confirmations, ['edit_file'])
+  assert.equal(denied.calls.length, 1, 'denied mutation stops before any follow-up request')
+  assert.equal((await checkpointStoreFor(userDataPath, 'denied-edit').load(base.chatId)).status, 'approval_required')
+})
+
+test('production Agent can verify a persisted draft after a stopped run, never re-entering its tool loop', async t => {
+  const userDataPath = fixtureWorkdir(t)
+  const base = { userDataPath, chatId: 'chat', taskGeneration: 'resume-fixture', assistantsSettings: persistenceRuntimeSettings }
+  const controller = new AbortController()
+  const h = harness(['saved draft', () => {
+    controller.abort()
+    return Promise.resolve(RESPONSE(acceptDraft))
+  }], base)
+  const input = 'Check the implementation'
+  await h.agent.run(input, h.callbacks, 8, controller.signal, 'system prompt', [], [])
+  assert.deepEqual(h.answers(), [], 'stop does not leak the draft')
+  assert.equal(h.done.answer, '')
+  assert.equal(h.calls.length, 2, 'a late verdict does not trigger another request')
+  const store = checkpointStoreFor(userDataPath, base.taskGeneration)
+  const saved = await store.load(base.chatId)
+  assert.equal(saved.status, 'cancelled')
+  assert.equal(saved.lastAnswer, 'saved draft')
+  const resume = { ...base, resumePersistence: { checkpointId: saved.id } }
+  for (const [opts, request] of [[{ ...resume, chatId: 'other-chat' }, input], [resume, input + ' changed']]) {
+    const wrong = harness([], opts)
+    await assert.rejects(wrong.run(request), /Не удалось возобновить проверку/)
+    assert.equal(wrong.calls.length, 0)
+  }
+
+  const recovered = harness([(messages, schemas) => {
+    assert.equal(schemas.length, 0)
+    assert.match(messages.at(-1).content, /saved draft/)
+    return RESPONSE(acceptDraft)
+  }], { ...resume, schemas: [fixtureFileSchema('edit_file')] })
+  await recovered.run(input)
+  assert.equal(recovered.calls.length, 1)
+  assert.deepEqual(recovered.executedTools, [])
+  assert.deepEqual(recovered.answers(), ['saved draft'])
+  assert.equal((await store.load(base.chatId)).status, 'completed')
+  const second = harness([], resume)
+  await assert.rejects(second.run(input), /Не удалось возобновить проверку/)
+  assert.equal(second.calls.length, 0)
 })
 
 test('persisted MCP pages survive a worker restart, isolate chats and follow deletions', t => {

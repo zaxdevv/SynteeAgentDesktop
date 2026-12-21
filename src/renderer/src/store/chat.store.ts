@@ -108,7 +108,17 @@ interface ChatStore {
   // hasOlderMessages = в БД есть ещё более старые сообщения (не загружены).
   // isLoadingOlder = идёт догрузка старой страницы (индикатор сверху).
   hasOlderMessages: boolean
+  /** Ручная пагинация текущей панели; только она управляет верхним спиннером. */
   isLoadingOlder: boolean
+  /** Тихая фоновая догрузка; отдельна от визуального состояния foreground. */
+  isLoadingOlderBackground: boolean
+  olderRequestSource: 'foreground' | 'background' | null
+  // Сеанс меняется при каждом переходе (включая A → B → A без рендера B).
+  // Ревизия инвалидирует чтение хвоста после замены истории внутри сеанса.
+  historySession: number
+  historyRevision: number
+  historyNeedsRefresh: boolean
+  olderRequest: symbol | null
   isTyping: boolean
   streamingText: string
   pinnedMessages: Message[]
@@ -159,8 +169,10 @@ interface ChatStore {
   // Догрузить старую страницу вперёд (reverse-infinite scroll). Присоединяет
   // olderMessages в начало messages и обновляет hasOlderMessages + кеш.
   prependOlderMessages: (chatId: string, olderMessages: Message[], hasOlder: boolean) => void
-  setIsLoadingOlder: (v: boolean) => void
-  setHasOlderMessages: (v: boolean) => void
+  // Сверка хвоста не заменяет курсор уже загруженного префикса.
+  mergeMessagesTail: (chatId: string, tail: Message[], hasMore: boolean) => void
+  beginOlderRequest: (chatId: string, session: number, source?: 'foreground' | 'background') => symbol | null
+  finishOlderRequest: (owner: symbol, source?: 'foreground' | 'background') => void
   addMessage: (message: Message) => void
   /** Патч одного сообщения в текущем окне + LRU-кеше (без IPC — локальная
    *  оптимистичная правка после прямой записи через window.chat). */
@@ -251,6 +263,30 @@ interface ChatStore {
 // (раньше капа 4 — пятый чат в цикле всегда грузился с IPC-раундом).
 const MSG_CACHE_CAP = 12
 
+function cacheWindow(s: ChatStore, chatId: string, messages: Message[], hasOlder: boolean) {
+  const messagesByChat = { ...s.messagesByChat, [chatId]: { messages, hasOlder } }
+  const cacheOrder = [chatId, ...s.cacheOrder.filter(id => id !== chatId)]
+  if (cacheOrder.length > MSG_CACHE_CAP) {
+    // Фоновый preload не должен вытеснять открытые окна.
+    const victim = [...cacheOrder].reverse().find(id => id !== s.currentChatId && id !== s.splitChatId)!
+    delete messagesByChat[victim]
+    cacheOrder.splice(cacheOrder.indexOf(victim), 1)
+  }
+  return { messagesByChat, cacheOrder }
+}
+
+function replaceWindow(s: ChatStore, chatId: string, messages: Message[], hasOlder: boolean) {
+  if (messages.some(message => message.chatId !== chatId)) return s
+  const more = hasOlder && messages.length > 0
+  const cache = cacheWindow(s, chatId, messages, more)
+  if (s.currentChatId !== chatId) return cache
+  return {
+    ...cache, messages, hasOlderMessages: more, historyNeedsRefresh: false,
+    historyRevision: s.historyRevision + 1, olderRequest: null, olderRequestSource: null,
+    isLoadingOlder: false, isLoadingOlderBackground: false,
+  }
+}
+
 // Порог «большого чата»: чаты с messageCount > порога НЕ догружаются тихим
 // фоном целиком (рисково по памяти/перформансу на 10k+). Для них остаётся
 // старый reverse-infinite scroll по требованию (со спиннером сверху). Чаты
@@ -274,6 +310,12 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   messages: [],
   hasOlderMessages: false,
   isLoadingOlder: false,
+  isLoadingOlderBackground: false,
+  olderRequestSource: null,
+  historySession: 0,
+  historyRevision: 0,
+  historyNeedsRefresh: false,
+  olderRequest: null,
   isTyping: false,
   streamingText: '',
   pinnedMessages: [],
@@ -316,7 +358,21 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   setChats: (chats) => set({ chats }),
   setProjects: (projects) => set({ projects }),
   setActiveProject: (activeProjectId) => set({ activeProjectId }),
-  setCurrentChat: (currentChatId) => set({ currentChatId }),
+  setCurrentChat: (currentChatId) => set(s => {
+    if (currentChatId === s.currentChatId) return s
+    const cached = currentChatId ? s.messagesByChat[currentChatId] : undefined
+    // id, окно и курсор публикуются одним коммитом. Пустое окно на промахе
+    // не попадает в LRU: отмена/ошибка не превращается в успешный cache hit.
+    return {
+      currentChatId, messages: cached?.messages ?? [], hasOlderMessages: cached?.hasOlder ?? false,
+      historySession: s.historySession + 1, historyNeedsRefresh: !!currentChatId,
+      isLoadingOlder: false, isLoadingOlderBackground: false,
+      olderRequest: null, olderRequestSource: null,
+      cacheOrder: cached && currentChatId
+        ? [currentChatId, ...s.cacheOrder.filter(id => id !== currentChatId)]
+        : s.cacheOrder,
+    }
+  }),
   // patchMessage — точечная правка одного сообщения в текущем окне messages
   // и в LRU-кеше его чата (напр. hiddenFromContext после прямой записи через
   // window.chat.setMessageHidden — бейдж «скрыто из контекста»). Не трогает
@@ -335,61 +391,88 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         messagesByChat: byChat,
       }
     }),
-  // setMessages — «полная» установка messages (вызывается rewind/compact/fork/
-  // snapshot IPC, которые возвращают всю историю, а также createNewChat с []).
-  // Для таких вызовов окно = вся история → hasOlderMessages=false. Кеш
-  // текущего чата обновляем полной версией.
-  setMessages: (messages) =>
-    set((s) => {
-      const cid = s.currentChatId
-      if (!cid) return { messages, hasOlderMessages: false, isLoadingOlder: false }
-      const byChat = { ...s.messagesByChat, [cid]: { messages, hasOlder: false } }
-      let order = [cid, ...s.cacheOrder.filter(c => c !== cid)]
-      if (order.length > MSG_CACHE_CAP) {
-        for (const c of order.slice(MSG_CACHE_CAP)) delete byChat[c]
-        order = order.slice(0, MSG_CACHE_CAP)
-      }
-      return { messages, hasOlderMessages: false, isLoadingOlder: false, messagesByChat: byChat, cacheOrder: order }
-    }),
-  // setMessagesWindow — пагинированная установка (selectChat, boot, compacted).
-  // messages (текущий чат) обновляется только если chatId === currentChatId,
-  // иначе правится только кеш (безопасно при фоновой сверке чужого чата).
+  // Полная установка (rewind, compact, новый чат) и пагинированное окно
+  // используют одну проверку принадлежности и одинаковый LRU.
+  setMessages: messages => set(s => s.currentChatId
+    ? replaceWindow(s, s.currentChatId, messages, false)
+    : s),
   setMessagesWindow: (chatId, messages, hasOlder) =>
-    set((s) => {
-      const byChat = { ...s.messagesByChat, [chatId]: { messages, hasOlder } }
-      let order = [chatId, ...s.cacheOrder.filter(c => c !== chatId)]
-      if (order.length > MSG_CACHE_CAP) {
-        for (const c of order.slice(MSG_CACHE_CAP)) delete byChat[c]
-        order = order.slice(0, MSG_CACHE_CAP)
+    set(s => replaceWindow(s, chatId, messages, hasOlder)),
+  prependOlderMessages: (chatId, page, hasMore) => set(s => {
+    const current = chatId === s.currentChatId
+    const existing = current ? s.messages : s.messagesByChat[chatId]?.messages
+    const oldest = existing?.[0]
+    if (!existing || !oldest || oldest.chatId !== chatId || page.some(m => m.chatId !== chatId)) return s
+    // Строгий курсор БД (createdAt, id). Не строим Set всего чата на каждом
+    // шаге: пересечение с уже загруженным окном отсекает сам курсор.
+    const seen = new Set<string>()
+    const older = page.filter(m => {
+      if (seen.has(m.id) || m.id === oldest.id || m.createdAt > oldest.createdAt ||
+        (m.createdAt === oldest.createdAt && m.id >= oldest.id)) return false
+      seen.add(m.id)
+      return true
+    })
+    // Повтор устаревшей страницы не меняет окно; пустая страница также
+    // закрывает курсор, иначе фоновая загрузка повторяла бы один IPC бесконечно.
+    if (page.length && !older.length) return s
+    const messages = older.length ? [...older, ...existing] : existing
+    const hasOlder = older.length > 0 && hasMore
+    const cache = cacheWindow(s, chatId, messages, hasOlder)
+    // Pagination changes the loaded window, not the underlying history revision.
+    // Cursor ownership rejects stale page replies; a tail refresh may merge into
+    // the expanded prefix without losing it.
+    return current ? { ...cache, messages, hasOlderMessages: hasOlder } : cache
+  }),
+  mergeMessagesTail: (chatId, tail, hasMore) => set(s => {
+    if (s.currentChatId !== chatId || tail.some(m => m.chatId !== chatId)) return s
+    const existing = s.messages
+    // A cache refresh can race deletion or compaction and return an empty page.
+    // Never let an empty response erase the last visible message window.
+    if (!tail.length && existing.length) return s
+    // hasMore относится к НАЧАЛУ ответа, не к началу всего окна. При
+    // пересечении сохраняем уже прочитанные страницы и их настоящий флаг,
+    // даже когда чат ранее был догружен до самого начала.
+    const start = hasMore && tail.length ? existing.findIndex(m => m.id === tail[0].id) : -1
+    const hasOlder = start > 0 ? s.hasOlderMessages : hasMore && tail.length > 0
+    const unchanged = existing.length >= tail.length && (hasMore || existing.length === tail.length)
+      && tail.every((m, i) => {
+        const prev = existing[existing.length - tail.length + i]
+        return prev.id === m.id && prev.content === m.content
+      })
+    const messages = unchanged ? existing : start > 0 ? [...existing.slice(0, start), ...tail] : tail
+    // При разрыве истории нельзя склеивать два окна с дырой. Только смена
+    // курсора инвалидирует уже отправленный запрос старой страницы.
+    const sameCursor = messages[0]?.id === existing[0]?.id && messages[0]?.createdAt === existing[0]?.createdAt
+    if (!sameCursor || !hasOlder && s.hasOlderMessages) return replaceWindow(s, chatId, messages, hasOlder)
+    if (messages === existing && hasOlder === s.hasOlderMessages) return { historyNeedsRefresh: false }
+    const cursorChanged = messages[0]?.id !== existing[0]?.id || messages[0]?.createdAt !== existing[0]?.createdAt
+    return {
+      ...cacheWindow(s, chatId, messages, hasOlder), messages, hasOlderMessages: hasOlder,
+      historyNeedsRefresh: false,
+      ...(cursorChanged ? { historyRevision: s.historyRevision + 1 } : {}),
+    }
+  }),
+  beginOlderRequest: (chatId, session, source = 'foreground') => {
+    const s = get()
+    if (s.currentChatId !== chatId || s.historySession !== session || s.olderRequest ||
+      !s.hasOlderMessages || s.messages[0]?.chatId !== chatId) return null
+    const owner = Symbol(chatId)
+    set({
+      olderRequest: owner,
+      olderRequestSource: source,
+      isLoadingOlder: source === 'foreground',
+      isLoadingOlderBackground: source === 'background',
+    })
+    return owner
+  },
+  finishOlderRequest: owner => set(s => s.olderRequest === owner
+    ? {
+        isLoadingOlder: false,
+        isLoadingOlderBackground: false,
+        olderRequest: null,
+        olderRequestSource: null,
       }
-      const base = { messagesByChat: byChat, cacheOrder: order, isLoadingOlder: false }
-      if (s.currentChatId === chatId) return { ...base, messages, hasOlderMessages: hasOlder }
-      return base
-    }),
-  prependOlderMessages: (chatId, olderMessages, hasOlder) =>
-    set((s) => {
-      if (!olderMessages.length) return { hasOlderMessages: hasOlder, isLoadingOlder: false }
-      // ── Баг-фикс: используем кеш целевого чата, а не s.messages ──
-      // s.messages — ВСЕГДА окно ТЕКУЩЕГО чата (currentChatId). Если сплит-чат
-      // (chatId !== currentChatId) скроллит вверх → prependOlderMessages(B, olderB)
-      // merge = olderB + s.messages (сообщения чата A) → кеш сплита затирается
-      // сообщениями основного чата → дублирование. Теперь: берём кеш целевого чата.
-      const existing = s.currentChatId === chatId
-        ? s.messages
-        : (s.messagesByChat[chatId]?.messages ?? [])
-      const merged = [...olderMessages, ...existing]
-      const byChat = { ...s.messagesByChat, [chatId]: { messages: merged, hasOlder } }
-      let order = [chatId, ...s.cacheOrder.filter(c => c !== chatId)]
-      if (order.length > MSG_CACHE_CAP) {
-        for (const c of order.slice(MSG_CACHE_CAP)) delete byChat[c]
-        order = order.slice(0, MSG_CACHE_CAP)
-      }
-      const base = { messagesByChat: byChat, cacheOrder: order, isLoadingOlder: false }
-      if (s.currentChatId === chatId) return { ...base, messages: merged, hasOlderMessages: hasOlder }
-      return base
-    }),
-  setIsLoadingOlder: (isLoadingOlder) => set({ isLoadingOlder }),
-  setHasOlderMessages: (hasOlderMessages) => set({ hasOlderMessages }),
+    : s),
   addMessage: (message) =>
     set((s) => {
       if (s.messages.some(m => m.id === message.id)) return s
@@ -569,6 +652,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     // Удалённый чат был открыт в сплите — закрываем сплит.
     if (get().splitChatId === chatId) get().setSplitChat(null)
     set((s) => {
+      const deletedCurrent = s.currentChatId === chatId
       const nextLive = { ...s.liveByChat }
       const nextRun = { ...s.runStatusByChat }
       const nextUnread = { ...s.unreadStatusByChat }
@@ -596,6 +680,17 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         messagesByChat: nextByChat,
         lastTurnChangesByChat: nextChanges,
         cacheOrder: nextOrder,
+        ...(deletedCurrent ? {
+          currentChatId: null,
+          messages: [],
+          hasOlderMessages: false,
+          isLoadingOlder: false,
+          isLoadingOlderBackground: false,
+          olderRequest: null,
+          olderRequestSource: null,
+          historySession: s.historySession + 1,
+          historyNeedsRefresh: false,
+        } : {}),
       }
     })
   },

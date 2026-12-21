@@ -261,7 +261,79 @@
   text-align: left; position: relative;
   transition: background 0.12s;
 }
+.sidebar-chat-row { position: relative; min-width: 0; }
 .sidebar-chat-item:hover { background: var(--accent-subtle); }
+.sidebar-chat-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-right: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
+  flex-shrink: 0;
+}
+.sidebar-chat-item:hover .sidebar-chat-delete,
+.sidebar-chat-item:focus-within .sidebar-chat-delete,
+.sidebar-chat-delete:focus-visible { opacity: 1; }
+.sidebar-chat-delete:hover,
+.sidebar-chat-delete:focus-visible {
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+  outline: none;
+}
+.sidebar-delete-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  min-height: 34px;
+  padding: 5px 8px 5px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent-subtle) 70%, var(--bg-secondary));
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+.sidebar-delete-bar--error {
+  border-color: rgba(248, 113, 113, 0.42);
+  background: rgba(248, 113, 113, 0.10);
+}
+.sidebar-delete-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-delete-undo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.sidebar-delete-undo:hover,
+.sidebar-delete-undo:focus-visible {
+  border-color: var(--accent);
+  color: var(--accent);
+  outline: none;
+}
 .sidebar-chat-item--active {
   background: var(--accent-subtle);
   /* БЕЗ padding-shift: раньше активный айтем сдвигал текст на 2px —
@@ -419,6 +491,10 @@
     width: 200px;
     min-width: 200px;
   }
+  .sidebar-chat-item { padding-left: 8px; padding-right: 6px; }
+  .sidebar-chat-meta { gap: 2px; margin-left: 4px; }
+  .sidebar-chat-delete { width: 22px; height: 22px; margin-right: 0; }
+  .sidebar-chat-time { font-size: 10px; }
 }
 
 /* === Bulk action bar — массовые действия над выбранными чатами === */

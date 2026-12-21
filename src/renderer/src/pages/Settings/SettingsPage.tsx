@@ -52,17 +52,24 @@ import {
 } from '../../utils/systemAudioVisualizer'
 import { AudioVisualizerLayer } from '../../components/ui/ChatInput/AudioVisualizerLayer'
 import { collectPluginBackgrounds, collectPluginThemes, collectSettingsSections, selectRunningPlugins } from '../../utils/pluginExtApi'
-import { useExtensionsStore } from '../../store/extensions.store'
 import PluginIframe from '../../components/ui/PluginSlot/PluginIframe'
 import { whileHoverWide, whileTapWide, whileHoverSm, whileTapSm, whileHoverTiny, whileTapTiny, springHover } from '../../utils/motionPresets'
 import { DEFAULT_AGENT_SETTINGS, DEFAULT_AUTO_MODE_SETTINGS, type AgentSettings as SharedAgentSettings, type AutoModeSettings, type NetworkPolicy, type ApprovalAllowlistEntry, type CustomTheme } from '../../../../shared/types'
 import { DEFAULT_HOTKEYS } from '../../../../shared/constants'
+import SettingsPreferences, { preferenceFields, SettingsModeSwitch } from '../../components/settings/SettingsPreferences/SettingsPreferences'
+import AutoReviewSettingsSection from '../../components/settings/SettingsPreferences/AutoReviewSettingsSection'
+import {
+  filterSettingsFieldsForMode, filterSettingsGroupsForMode, persistSettingsViewMode,
+  resolveSettingsViewMode, resolveVisibleSettingsSection, SETTINGS_VIEW_MODE_KEY,
+  type SettingsViewMode,
+} from '../../components/settings/SettingsPreferences/settingsViewMode'
+import { settingsGroupForField } from '../../components/settings/SettingsPreferences/settingsFieldGroups'
 import './SettingsPage.css'
 
 type Section =
   | 'profile' | 'general' | 'ai' | 'voice' | 'hotkeys' | 'modelStatus'
   | 'agent' | 'security' | 'data' | 'appearance' | 'integrations' | 'context'
-|  'changelog' | 'notifications' | 'stats' | 'tools' | 'assistants' | 'projectMap'
+  | 'changelog' | 'notifications' | 'stats' | 'tools' | 'assistants' | 'autoReview' | 'projectMap' | 'preferences'
 
 interface SectionDef { id: Section; label: string; icon: IconName; keywords?: string[] }
 interface SectionGroup { title: string; items: SectionDef[] }
@@ -72,29 +79,31 @@ interface SectionGroup { title: string; items: SectionDef[] }
 // keywords — слова для поиска по настройкам (кроме label).
 const SECTION_GROUPS: SectionGroup[] = [
   {
-    title: 'Аккаунт',
-    items: [
-      { id: 'profile', label: 'Профиль', icon: 'user', keywords: ['имя', 'аккаунт', 'пользователь'] },
-    ],
-  },
-  {
-    title: 'Внешний вид',
+    title: 'Приложение',
     items: [
       { id: 'general',      label: 'Общие',       icon: 'settings', keywords: ['запуск', 'автозапуск', 'язык', 'интерфейс', 'трей'] },
+      { id: 'profile',      label: 'Профиль',     icon: 'user', keywords: ['имя', 'аккаунт', 'пользователь'] },
       { id: 'appearance',   label: 'Внешний вид', icon: 'palette', keywords: ['тема', 'фон', 'шрифт', 'акцент', 'анимация', 'аватар', 'звук', 'стекло'] },
     ],
   },
   {
-    title: 'ИИ и контекст',
+    title: 'Искусственный интеллект',
     items: [
-      { id: 'ai',         label: 'ИИ и Модели',    icon: 'brain',  keywords: ['модели', 'провайдер', 'api', 'ключ', 'llm'] },
+      { id: 'ai', label: 'Модели и провайдеры', icon: 'brain', keywords: ['ии', 'провайдер', 'api', 'ключ', 'llm', 'providers'] },
+      { id: 'assistants', label: 'Мини-агенты', icon: 'bot', keywords: ['помощники', 'watcher', 'janitor', 'локальная', 'llm', 'подсказки', 'сжатие'] },
+      { id: 'autoReview', label: 'Автопроверка', icon: 'checkCircle', keywords: ['проверка ответа', 'review', 'проходы', 'исправления'] },
+      { id: 'security', label: 'Безопасность', icon: 'shield', keywords: ['права', 'подтверждение', 'approval', 'запрещённые', 'опасные'] },
       { id: 'modelStatus', label: 'Статус моделей', icon: 'server', keywords: ['статус', 'сервер', 'доступность'] },
+    ],
+  },
+  {
+    title: 'Работа с проектом',
+    items: [
+      { id: 'preferences', label: 'Рабочая область', icon: 'panelRight', keywords: ['редактор', 'файлы', 'память', 'панель'] },
       { id: 'context',    label: 'Контекст',       icon: 'layers', keywords: ['компакция', 'токены', 'лимит'] },
       { id: 'tools',      label: 'Инструменты',    icon: 'wrench', keywords: ['tools', 'тулы', 'встроенные', 'дополнительные'] },
       { id: 'agent',      label: 'Агент',          icon: 'bot',    keywords: ['агент', 'инструменты', 'суб-агент', 'циклы'] },
-      { id: 'assistants', label: 'Мини-агенты',   icon: 'bot',    keywords: ['мини-агенты', 'помощники', 'watcher', 'janitor', 'локальная', 'llm', 'подсказки', 'сжатие'] },
       { id: 'projectMap', label: 'Карта проекта', icon: 'gauge',  keywords: ['карта', 'граф', 'код', 'зависимости', 'индексация', 'скорость', 'символы', 'вызовы'] },
-      { id: 'security',   label: 'Безопасность',   icon: 'shield', keywords: ['безопасность', 'права', 'подтверждение', 'approval', 'запрещённые', 'опасные'] },
     ],
   },
   {
@@ -125,7 +134,13 @@ const SECTION_LOOKUP = Object.fromEntries(
 // Вводишь «токен» → получаешь конкретное поле «GitHub Token → Интеграции»
 // с переходом в секцию, автоскроллом к полю и вспышкой-подсветкой.
 // id должен совпадать с data-field-id соответствующего <Field>.
-const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: string[] }[] = [
+const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: string[]; detailedOnly?: boolean }[] = [
+  { section: 'autoReview', id: 'auto-review-enabled', label: 'Автопроверка', keywords: ['проверять результат', 'проверка ответа', 'review'] },
+  { section: 'autoReview', id: 'auto-review-passes', label: 'Проходы автопроверки', keywords: ['максимум проходов', 'исправления'], detailedOnly: true },
+  ...preferenceFields.map(field => ({ section: 'preferences' as const, ...field })),
+  { section: 'projectMap', id: 'pmap-enabled', label: 'Фоновая индексация проектов' },
+  { section: 'projectMap', id: 'pmap-mode', label: 'Скорость индексации', keywords: ['скорость', 'скорость индексации', 'скорость работы', 'автоматически', 'вручную'] },
+  { section: 'projectMap', id: 'pmap-device', label: 'Устройство для семантики', keywords: ['устройство', 'gpu', 'процессор', 'видеокарта'] },
   // Общие
   { section: 'general', id: 'userName', label: 'Имя пользователя', keywords: ['имя', 'ник', 'nickname'] },
   { section: 'general', id: 'autostart', label: 'Запуск при входе в систему', keywords: ['автозапуск', 'автостарт', 'старт'] },
@@ -133,36 +148,36 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   { section: 'general', id: 'language', label: 'Язык интерфейса', keywords: ['язык', 'english', 'русский', 'language'] },
   { section: 'general', id: 'closeAction', label: 'При закрытии окна', keywords: ['трей', 'закрытие', 'выход', 'quit'] },
   { section: 'general', id: 'showContextRing', label: 'Счётчик контекста', keywords: ['контекст', 'кольцо', 'ring'] },
-  { section: 'general', id: 'chatMinimap', label: 'Миникарта сообщений', keywords: ['миникарта', 'навигация'] },
-  { section: 'general', id: 'mouseNavEnabled', label: 'Боковые кнопки мыши', keywords: ['мышь', 'x1', 'x2', 'назад'] },
+  { section: 'general', id: 'chatMinimap', label: 'Миникарта сообщений', keywords: ['миникарта', 'навигация'], detailedOnly: true },
+  { section: 'general', id: 'mouseNavEnabled', label: 'Боковые кнопки мыши', keywords: ['мышь', 'x1', 'x2', 'назад'], detailedOnly: true },
   // Внешний вид
   { section: 'appearance', id: 'theme', label: 'Цветовая палитра', keywords: ['тема', 'палитра', 'dark', 'светлая'] },
-  { section: 'appearance', id: 'themeSchedule', label: 'Автосмена темы', keywords: ['автосмена', 'день', 'ночь', 'расписание'] },
-  { section: 'appearance', id: 'systemThemeSync', label: 'Тема Windows', keywords: ['системная', 'windows', 'синхронизация', 'система'] },
+  { section: 'appearance', id: 'themeSchedule', label: 'Автосмена темы', keywords: ['автосмена', 'день', 'ночь', 'расписание'], detailedOnly: true },
+  { section: 'appearance', id: 'systemThemeSync', label: 'Тема Windows', keywords: ['системная', 'windows', 'синхронизация', 'система'], detailedOnly: true },
   { section: 'appearance', id: 'fontSizeUI', label: 'Размер шрифта интерфейса', keywords: ['шрифт', 'размер', 'масштаб', 'текст'] },
-  { section: 'appearance', id: 'fontSizeChat', label: 'Размер шрифта сообщений', keywords: ['шрифт', 'размер', 'чат', 'сообщения', 'текст'] },
+  { section: 'appearance', id: 'fontSizeChat', label: 'Размер шрифта сообщений', keywords: ['шрифт', 'размер', 'чат', 'сообщения', 'текст'], detailedOnly: true },
   { section: 'appearance', id: 'accentColor', label: 'Цвет акцента', keywords: ['акцент', 'цвет'] },
-  { section: 'appearance', id: 'rainbowAccent', label: 'Радужный акцент', keywords: ['радуга', 'rainbow'] },
-  { section: 'appearance', id: 'accentGradient', label: 'Градиентный акцент', keywords: ['градиент'] },
-  { section: 'appearance', id: 'fontFamily', label: 'Шрифт интерфейса', keywords: ['шрифт', 'font'] },
-  { section: 'appearance', id: 'fontMono', label: 'Шрифт кода', keywords: ['моно', 'mono', 'код'] },
-  { section: 'appearance', id: 'density', label: 'Плотность интерфейса', keywords: ['плотность', 'компактно', 'просторно'] },
-  { section: 'appearance', id: 'glassBlur', label: 'Стекло (Glass blur)', keywords: ['блюр', 'стекло', 'размытие', 'glass'] },
-  { section: 'appearance', id: 'bgStyle', label: 'Стиль фона', keywords: ['фон', 'частицы', 'матрица', 'анимация'] },
-  { section: 'appearance', id: 'msgAnim', label: 'Анимация сообщений', keywords: ['анимация', 'сообщения'] },
-  { section: 'appearance', id: 'avatarStyle', label: 'Аватар ассистента', keywords: ['аватар'] },
-  { section: 'appearance', id: 'showTime', label: 'Время сообщений', keywords: ['время', 'таймстамп'] },
-  { section: 'appearance', id: 'userMarkdown', label: 'Markdown в своих сообщениях', keywords: ['markdown', 'разметка'] },
-  { section: 'appearance', id: 'sendEffect', label: 'Эффект отправки', keywords: ['эффект', 'ripple'] },
+  { section: 'appearance', id: 'rainbowAccent', label: 'Радужный акцент', keywords: ['радуга', 'rainbow'], detailedOnly: true },
+  { section: 'appearance', id: 'accentGradient', label: 'Градиентный акцент', keywords: ['градиент'], detailedOnly: true },
+  { section: 'appearance', id: 'fontFamily', label: 'Шрифт интерфейса', keywords: ['шрифт', 'font'], detailedOnly: true },
+  { section: 'appearance', id: 'fontMono', label: 'Шрифт кода', keywords: ['моно', 'mono', 'код'], detailedOnly: true },
+  { section: 'appearance', id: 'density', label: 'Плотность интерфейса', keywords: ['плотность', 'компактно', 'просторно'], detailedOnly: true },
+  { section: 'appearance', id: 'glassBlur', label: 'Стекло (Glass blur)', keywords: ['блюр', 'стекло', 'размытие', 'glass'], detailedOnly: true },
+  { section: 'appearance', id: 'bgStyle', label: 'Стиль фона', keywords: ['фон', 'частицы', 'матрица', 'анимация'], detailedOnly: true },
+  { section: 'appearance', id: 'msgAnim', label: 'Анимация сообщений', keywords: ['анимация', 'сообщения'], detailedOnly: true },
+  { section: 'appearance', id: 'avatarStyle', label: 'Аватар ассистента', keywords: ['аватар'], detailedOnly: true },
+  { section: 'appearance', id: 'showTime', label: 'Время сообщений', keywords: ['время', 'таймстамп'], detailedOnly: true },
+  { section: 'appearance', id: 'userMarkdown', label: 'Markdown в своих сообщениях', keywords: ['markdown', 'разметка'], detailedOnly: true },
+  { section: 'appearance', id: 'sendEffect', label: 'Эффект отправки', keywords: ['эффект', 'ripple'], detailedOnly: true },
   // Голос
   { section: 'voice', id: 'wakeWord', label: 'Wake word', keywords: ['вейк', 'слово', 'активация'] },
   { section: 'voice', id: 'voiceId', label: 'Голос ассистента', keywords: ['голос', 'tts', 'озвучка'] },
   { section: 'voice', id: 'sttProvider', label: 'Распознавание речи', keywords: ['stt', 'whisper', 'распознавание', 'микрофон'] },
   { section: 'voice', id: 'sttModelSize', label: 'Размер модели Whisper', keywords: ['whisper', 'модель', 'tiny', 'base'] },
-  { section: 'voice', id: 'groqApiKey', label: 'Groq API key', keywords: ['groq', 'ключ'] },
+  { section: 'voice', id: 'groqApiKey', label: 'Groq API key', keywords: ['groq', 'ключ'], detailedOnly: true },
   // Агент
-  { section: 'agent', id: 'enableThinking', label: 'Режим размышлений', keywords: ['мышление', 'thinking', 'мысли'] },
-  { section: 'agent', id: 'toolOutputMode', label: 'Вывод инструментов', keywords: ['инструменты', 'тул', 'вывод'] },
+  { section: 'agent', id: 'enableThinking', label: 'Режим размышлений', keywords: ['мышление', 'thinking', 'мысли'], detailedOnly: true },
+  { section: 'agent', id: 'toolOutputMode', label: 'Вывод инструментов', keywords: ['инструменты', 'тул', 'вывод'], detailedOnly: true },
   { section: 'agent', id: 'maxParallelSubAgents', label: 'Параллельных суб-агентов', keywords: ['суб-агент', 'параллельно'] },
   { section: 'agent', id: 'subagentTimeoutMinutes', label: 'Время работы суб-агента', keywords: ['таймаут', 'лимит', 'делегирование'] },
   { section: 'agent', id: 'localSubagentContextTokens', label: 'Контекст локального субагента', keywords: ['llama.cpp', 'lm studio', 'токены'] },
@@ -171,13 +186,13 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   { section: 'agent', id: 'autoMemoryInterval', label: 'Автосохранение рабочей памяти', keywords: ['память', 'автосохранение'] },
   { section: 'agent', id: 'maxRepeatedToolCalls', label: 'Повтор tool-call', keywords: ['зацикливание', 'повтор'] },
   { section: 'agent', id: 'maxRepeatedErrors', label: 'Повтор одной ошибки', keywords: ['ошибка', 'повтор'] },
-  { section: 'tools', id: 'customToolsEnabled', label: 'Дополнительные инструменты', keywords: ['tools', 'встроенные'] },
+  { section: 'tools', id: 'tools-master', label: 'Дополнительные инструменты', keywords: ['tools', 'встроенные'] },
   // Безопасность
   { section: 'security', id: 'approvalMode', label: 'Режим подтверждения действий', keywords: ['подтверждение', 'approval', 'авто', 'спрашивать'] },
   { section: 'security', id: 'autoAskOnDangerous', label: 'Опасные действия', keywords: ['опасно', 'удаление', 'подтверждение'] },
   { section: 'security', id: 'autoAskOnWarn', label: 'Потенциально опасные', keywords: ['warn', 'chmod', 'подтверждение'] },
   { section: 'security', id: 'autoAskGitPush', label: 'Git push', keywords: ['git', 'push', 'отправка'] },
-  { section: 'security', id: 'autoAskNetwork', label: 'Сетевые команды', keywords: ['сеть', 'install', 'curl', 'npm'] },
+  { section: 'security', id: 'autoNetworkPolicy', label: 'Сетевые команды', keywords: ['сеть', 'install', 'curl', 'npm'] },
   { section: 'security', id: 'autoAskOutsideWorkdir', label: 'Вне папки проекта', keywords: ['workdir', 'вне', 'папка'] },
   { section: 'security', id: 'autoCodeModePolicy', label: 'Code Mode в авто-режиме', keywords: ['code mode', 'typescript', 'скрипт', 'авто', 'подтверждение'] },
   { section: 'security', id: 'forbiddenPaths', label: 'Запрещённые папки', keywords: ['папки', 'запрет', 'пути'] },
@@ -203,7 +218,7 @@ const FIELD_INDEX: { section: Section; id: string; label: string; keywords?: str
   { section: 'hotkeys', id: 'hk-chatAskMode', label: 'Режим чтения', keywords: ['чтение', 'read-only'] },
   { section: 'hotkeys', id: 'hk-chatPlanningMode', label: 'Режим планирования', keywords: ['планирование', 'plan'] },
   // Контекст
-  { section: 'context', id: 'ctx-toolTrunc', label: 'Обрезка результатов тулов', keywords: ['обрезка', 'truncation', 'лимит', 'символы'] },
+  { section: 'context', id: 'ctx-truncation', label: 'Обрезка результатов инструментов', keywords: ['обрезка', 'truncation', 'лимит', 'символы'] },
   { section: 'context', id: 'ctx-toolMaxChars', label: 'Макс. символов на тул-результат', keywords: ['обрезка', 'символы', 'тул'] },
   { section: 'context', id: 'ctx-rolling', label: 'Сжатие истории (Rolling Window)', keywords: ['компакция', 'сжатие', 'rolling', 'резюме'] },
   { section: 'context', id: 'ctx-rollingTriggerPct', label: 'Триггер сжатия', keywords: ['процент', 'триггер', 'порог'] },
@@ -219,9 +234,28 @@ export default function SettingsPage() {
   const navSection = useNavStore(s => s.settingsSection)
   const setNavSection = useNavStore(s => s.setSettingsSection)
   const setMainPage = useNavStore(s => s.setMainPage)
-  const [section, setSection] = useState<Section | string>(
-    (navSection as Section) || 'general'
-  )
+  const settings = useSettingsStore(s => s.settings)
+  const load = useSettingsStore(s => s.load)
+  const settingsLoaded = useSettingsStore(s => s.loaded)
+  const set = useSettingsStore(s => s.set)
+  const { add: toast } = useToast()
+  const [navQuery, setNavQuery] = useState('')
+  const modeSaveQueue = useRef<Promise<void>>(Promise.resolve())
+  const modeSaveSequence = useRef(0)
+  const [modePending, setModePending] = useState<SettingsViewMode | null>(null)
+  const mode = modePending ?? resolveSettingsViewMode(settings[SETTINGS_VIEW_MODE_KEY])
+  const visibleGroups = useMemo(() => filterSettingsGroupsForMode(SECTION_GROUPS, mode), [mode])
+  const visibleGroupIds = new Set([
+    ...visibleGroups.flatMap(group => group.items.map(item => item.id)),
+    ...collectSettingsSections().map(item => `plugin:${item.pluginId}:${item.id}`),
+  ])
+  const visibleFieldIndex = useMemo(() => filterSettingsFieldsForMode(FIELD_INDEX, mode), [mode])
+  const [section, setSection] = useState<Section | string>((navSection as Section) || 'general')
+  const visibleSection = resolveVisibleSettingsSection(
+    section,
+    visibleGroupIds,
+    !settingsLoaded && navSection !== 'general',
+  ) as Section | string
   // Синхронизация: при изменении settingsSection извне (openSettings) —
   // переключаемся. Официальный паттерн «adjust state during render»
   // (react.dev/learn/you-might-not-need-an-effect) вместо setState в effect.
@@ -230,8 +264,13 @@ export default function SettingsPage() {
     setLastNavSection(navSection)
     if (navSection) setSection(navSection as Section)
   }
+  useEffect(() => {
+    void load().catch(error => {
+      toast(`Не удалось загрузить настройки: ${error instanceof Error ? error.message : String(error)}`, 'error')
+    })
+  }, [load, toast])
+
   // Поиск по разделам настроек (фильтрует сайдбар, подсвечивает совпадения)
-  const [navQuery, setNavQuery] = useState('')
   const searchInputRef = useRef<HTMLInputElement>(null)
   const contentRef = useRef<HTMLElement>(null)
   const navigationRef = useRef<HTMLElement>(null)
@@ -247,13 +286,13 @@ export default function SettingsPage() {
   const fieldResults = useMemo(() => {
     const q = navQuery.trim().toLowerCase()
     if (!q) return []
-    return FIELD_INDEX
+    return visibleFieldIndex
       .filter(f =>
         f.label.toLowerCase().includes(q) ||
         (f.keywords ?? []).some(k => k.toLowerCase().includes(q))
       )
       .slice(0, 8)
-  }, [navQuery])
+  }, [navQuery, visibleFieldIndex])
   // Переход к конкретному полю: секция + автоскролл + вспышка-подсветка.
   // pendingField обрабатывается в effect ниже (поле монтируется после
   // переключения секции — AnimatePresence popLayout).
@@ -268,15 +307,20 @@ export default function SettingsPage() {
     let cancelled = false
     const attempt = (tries: number) => {
       if (cancelled) return
-      const el = document.querySelector(`[data-field-id="${pendingField}"]`)
-      if (el) {
-        // Если поле внутри свёрнутой карточки — раскрываем её.
-        // Достаточно dispatch события: Group сам удалит id из
-        // collapsedGroups и развернётся (состояние инкапсулировано
-        // в SettingsPrimitives).
+      let target = document.querySelector(`[data-field-id="${pendingField}"]`) as HTMLElement | null
+      const mappedGroupId = settingsGroupForField(pendingField)
+      const mappedGroup = mappedGroupId
+        ? document.querySelector(`[data-group-id="${CSS.escape(mappedGroupId)}"]`)
+        : null
+      if (!target && mappedGroup) target = mappedGroup.querySelector<HTMLElement>('[data-field-id]')
+      if (target) {
+        // A settings group can be collapsed. Reopen it before scrolling to the
+        // exact field, using the shared event consumed by SettingsPrimitives.
+        const el = document.querySelector(`[data-field-id="${pendingField}"]`) as HTMLElement | null ?? target
         const card = el.closest('.settings-card') as HTMLElement | null
-        const groupId = card?.dataset.groupId
-        if (groupId && card?.classList.contains('settings-card--collapsed')) {
+        const groupId = card?.dataset.groupId ?? settingsGroupForField(pendingField)
+        const searchGroup = groupId ? document.querySelector(`[data-group-id="${CSS.escape(groupId)}"]`) : null
+        if (groupId && searchGroup?.classList.contains('settings-card--collapsed')) {
           window.dispatchEvent(new CustomEvent(GROUP_TOGGLE_EVENT, { detail: groupId }))
         }
         el.scrollIntoView({ behavior: 'smooth', block: 'center' })
@@ -294,6 +338,7 @@ export default function SettingsPage() {
   }, [pendingField, section])
   // Ctrl+K / Ctrl+F — фокус в поиск настроек
   useEffect(() => {
+    if (mode !== 'detailed') return
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'f')) {
         e.preventDefault()
@@ -303,11 +348,12 @@ export default function SettingsPage() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [mode])
   const filteredGroups = useMemo(() => {
     const q = navQuery.trim().toLowerCase()
-    if (!q) return SECTION_GROUPS
-    return SECTION_GROUPS
+    const groups = visibleGroups
+    if (!q) return groups
+    return groups
       .map(g => ({
         ...g,
         items: g.items.filter(s =>
@@ -317,7 +363,7 @@ export default function SettingsPage() {
         ),
       }))
       .filter(g => g.items.length > 0)
-  }, [navQuery])
+  }, [navQuery, visibleGroups])
   // Подсветка совпавшего куска label в сайдбаре
   const highlightLabel = (text: string): React.ReactNode => {
     const q = navQuery.trim().toLowerCase()
@@ -337,9 +383,24 @@ export default function SettingsPage() {
   // - settings — выбираем объект (нужен для передачи в секции)
   // - load/set — стабильные actions
   // - UI setters — стабильные actions через useShallow
-  const settings = useSettingsStore(s => s.settings)
-  const load = useSettingsStore(s => s.load)
-  const set = useSettingsStore(s => s.set)
+  const setMode = useCallback((nextMode: SettingsViewMode) => {
+    setModePending(nextMode)
+    if (nextMode === 'simple') setNavQuery('')
+    modeSaveSequence.current += 1
+    const sequence = modeSaveSequence.current
+    const pendingSave = modeSaveQueue.current
+      .catch(() => undefined)
+      .then(() => persistSettingsViewMode(nextMode, (key, value) => set(key, value)))
+    modeSaveQueue.current = pendingSave
+    void pendingSave.then(() => {
+      if (modeSaveSequence.current === sequence) setModePending(null)
+    }, error => {
+      if (modeSaveSequence.current === sequence) {
+        setModePending(null)
+        toast(`Не удалось сохранить режим настроек: ${error instanceof Error ? error.message : String(error)}`, 'error')
+      }
+    })
+  }, [set, setNavQuery, toast])
   // Бейдж конфликта хоткеев в сайдбаре: сколько хоткеев делят занятые комбинации
   const hotkeyConflictCount = useMemo(() => {
     const hk = (settings['hotkeys'] as Record<string, string>) || {}
@@ -376,26 +437,22 @@ export default function SettingsPage() {
     setFontSizeChat: s.setFontSizeChat, setSystemThemeSync: s.setSystemThemeSync,
     setSystemSyncDark: s.setSystemSyncDark, setSystemSyncLight: s.setSystemSyncLight,
   })))
-  const { add: toast } = useToast()
 
   // ── Секции настроек плагинов (registerSettingsSection) ──
   // Собираем из запущенных плагинов; ключ секции — plugin:{pluginId}:{sectionId}
   // (уникален и не конфликтует с встроенными Section). Заголовок пункта —
   // title секции, в контенте показываем «{title} · {pluginName}».
-  const extPlugins = useExtensionsStore(s => s.plugins)
-  const pluginSections = useMemo(() => {
-    const running = selectRunningPlugins()
-    const nameById = new Map(running.map(p => [p.id, p.manifest.name]))
-    return collectSettingsSections().map(s => ({
-      key: `plugin:${s.pluginId}:${s.id}`,
-      pluginId: s.pluginId,
-      sectionId: s.id,
-      title: s.title,
-      entry: s.entry,
-      icon: (s.icon ?? 'puzzle') as IconName,
-      pluginName: nameById.get(s.pluginId) ?? s.pluginId,
-    }))
-  }, [extPlugins])
+  const runningPlugins = selectRunningPlugins()
+  const pluginNameById = new Map(runningPlugins.map(plugin => [plugin.id, plugin.manifest.name]))
+  const pluginSections = collectSettingsSections().map(section => ({
+    key: `plugin:${section.pluginId}:${section.id}`,
+    pluginId: section.pluginId,
+    sectionId: section.id,
+    title: section.title,
+    entry: section.entry,
+    icon: (section.icon ?? 'puzzle') as IconName,
+    pluginName: pluginNameById.get(section.pluginId) ?? section.pluginId,
+  }))
 
   const handleSectionChange = (next: Section | string) => {
     if (next === section) {
@@ -439,8 +496,6 @@ export default function SettingsPage() {
       content.removeAttribute('data-transitioning')
     })
   }
-
-  useEffect(() => { load() }, [])
 
   const handleSet = useCallback(async (key: string, value: unknown) => {
     await set(key, value)
@@ -559,7 +614,8 @@ export default function SettingsPage() {
           <span>Назад</span>
         </button>
         <div className="settings-nav-title">Настройки</div>
-        <div className="settings-nav-search">
+        <SettingsModeSwitch mode={mode} onChange={setMode} disabled={!settingsLoaded || modePending !== null} />
+        {mode === 'detailed' && <div className="settings-nav-search">
           <AppIcon name="search" size="xs" tone="muted" />
           <input
             ref={searchInputRef}
@@ -580,7 +636,7 @@ export default function SettingsPage() {
               <AppIcon name="x" size="xs" tone="muted" />
             </button>
           )}
-        </div>
+        </div>}
         {/* Поиск и кнопка «Назад» остаются над прокручиваемым списком. */}
         <div className="settings-nav-scroll">
           {navQuery.trim() && filteredGroups.length === 0 && fieldResults.length === 0 && (
@@ -617,11 +673,11 @@ export default function SettingsPage() {
                 <button
                   key={s.id}
                   type="button"
-                  className={`settings-nav-item no-drag ${section === s.id ? 'settings-nav-item--active' : ''}`}
-                  aria-current={section === s.id ? 'page' : undefined}
+                  className={`settings-nav-item no-drag ${visibleSection === s.id ? 'settings-nav-item--active' : ''}`}
+                  aria-current={visibleSection === s.id ? 'page' : undefined}
                   onClick={() => handleSectionChange(s.id)}
                 >
-                  {section === s.id && <GlassCapsule layoutId="settings-nav-selection" />}
+                  {visibleSection === s.id && <GlassCapsule layoutId="settings-nav-selection" />}
                   <span className="settings-nav-icon"><AppIcon name={s.icon} size="sm" /></span>
                   <span className="settings-nav-item-label">{highlightLabel(s.label)}</span>
                   {/* Бейдж: количество хоткеев в конфликте (одинаковые комбинации) */}
@@ -635,18 +691,18 @@ export default function SettingsPage() {
             </div>
           ))}
           {/* Секции настроек плагинов (registerSettingsSection) — в конец навигации */}
-          {pluginSections.length > 0 && (
+          {mode === 'detailed' && pluginSections.length > 0 && (
             <div className="settings-nav-group">
               <div className="settings-nav-group-title">Плагины</div>
               {pluginSections.map(ps => (
                 <button
                   key={ps.key}
                   type="button"
-                  className={`settings-nav-item no-drag ${section === ps.key ? 'settings-nav-item--active' : ''}`}
-                  aria-current={section === ps.key ? 'page' : undefined}
+                  className={`settings-nav-item no-drag ${visibleSection === ps.key ? 'settings-nav-item--active' : ''}`}
+                  aria-current={visibleSection === ps.key ? 'page' : undefined}
                   onClick={() => handleSectionChange(ps.key)}
                 >
-                  {section === ps.key && <GlassCapsule layoutId="settings-nav-selection" />}
+                  {visibleSection === ps.key && <GlassCapsule layoutId="settings-nav-selection" />}
                   <span className="settings-nav-icon"><AppIcon name={ps.icon} size="sm" /></span>
                   <span className="settings-nav-item-label">{highlightLabel(ps.title)}</span>
                 </button>
@@ -657,58 +713,62 @@ export default function SettingsPage() {
       </nav>
 
       <main ref={contentRef} className="settings-content">
-        <div key={section} className="settings-section">
-            {section === 'profile' && (
+        <div key={visibleSection} className="settings-section">
+            {visibleSection === 'profile' && (
               <ProfileSection />
             )}
-            {section === 'general' && (
+            {visibleSection === 'general' && (
               <GeneralSection settings={settings} onSet={handleSet} />
             )}
-            {section === 'ai' && (
+            {visibleSection === 'ai' && (
               <AISettingsTab />
             )}
-            {section === 'modelStatus' && (
+            {visibleSection === 'modelStatus' && (
               <ModelStatusSection />
             )}
-            {section === 'stats' && (
+            {visibleSection === 'stats' && (
               <StatisticsSection />
             )}
-            {section === 'context' && (
+            {visibleSection === 'context' && (
               <ContextSettingsTab />
             )}
-            {section === 'tools' && <ToolsSettingsTab />}
-            {section === 'assistants' && <AssistantsSettingsTab />}
-            {section === 'projectMap' && <ProjectMapSettingsTab />}
-            {section === 'appearance' && (
-              <AppearanceSection settings={settings} onSet={handleSet} />
+            {visibleSection === 'tools' && <ToolsSettingsTab />}
+            {visibleSection === 'assistants' && <AssistantsSettingsTab />}
+            {visibleSection === 'autoReview' && <AutoReviewSettingsSection />}
+            {visibleSection === 'projectMap' && <ProjectMapSettingsTab />}
+            {visibleSection === 'appearance' && (
+              <AppearanceSection settings={settings} onSet={handleSet} simple={mode === 'simple'} />
             )}
-            {section === 'voice' && (
+            {visibleSection === 'voice' && (
               <VoiceSection settings={settings} onSet={handleSet} />
             )}
-            {section === 'hotkeys' && (
+            {visibleSection === 'hotkeys' && (
               <HotkeysSection settings={settings} onSet={handleSet} />
             )}
-            {section === 'agent' && (
+            {visibleSection === 'agent' && (
               <AgentSection />
             )}
-            {section === 'security' && (
+            {visibleSection === 'security' && (
               <SecuritySection settings={settings} onSet={handleSet} />
             )}
-            {section === 'integrations' && (
+            {visibleSection === 'integrations' && (
               <IntegrationsSection settings={settings} onSet={handleSet} />
             )}
-            {section === 'data' && (
+            {visibleSection === 'data' && (
               <DataSection settings={settings} onSet={handleSet} toast={toast} />
             )}
-            {section === 'changelog' && (
+            {visibleSection === 'changelog' && (
               <ChangelogSettingsTab />
             )}
-            {section === 'notifications' && (
+            {visibleSection === 'notifications' && (
               <NotificationsSection settings={settings} onSet={handleSet} />
             )}
+            {visibleSection === 'preferences' && (
+              <SettingsPreferences settings={settings} onSet={handleSet} />
+            )}
             {/* Секция настроек плагина (plugin:{pluginId}:{sectionId}) — iframe */}
-            {section.startsWith('plugin:') && (() => {
-              const ps = pluginSections.find(x => x.key === section)
+            {visibleSection.startsWith('plugin:') && (() => {
+              const ps = pluginSections.find(x => x.key === visibleSection)
               return ps ? (
                 <div className="settings-plugin-section">
                   <SectionTitle description={`Секция настроек плагина «${ps.pluginName}»`}>
@@ -1126,7 +1186,7 @@ function isWebgl2Available(): boolean {
   return webgl2Available
 }
 
-const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: { settings: Record<string, unknown>; onSet: (k: string, v: unknown) => void }) {
+const AppearanceSection = memo(function AppearanceSection({ settings, onSet, simple = false }: { settings: Record<string, unknown>; onSet: (k: string, v: unknown) => void; simple?: boolean }) {
   const { add: toast } = useToast()
   const [audioDemoPlaying, setAudioDemoPlaying] = useState(false)
   useEffect(() => () => stopAudioVisualizerDemo(), [])
@@ -1350,7 +1410,7 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
 
   return (
     <>
-      <SectionTitle description="Тема, акцент, шрифты, фон и поведение сообщений">
+      <SectionTitle description={simple ? 'Выберите основную тему и акцент приложения.' : 'Тема, акцент, шрифты, фон и поведение сообщений'}>
         Внешний вид
       </SectionTitle>
       {appearanceHasCustom && (
@@ -1368,6 +1428,30 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
       )}
 
       <Group id="appearance-theme" icon="palette" title="Тема">
+      {simple ? (
+        <>
+          <Field id="theme" label="Цветовая палитра" description="Выберите тему приложения.">
+            <Select
+              value={(settings['theme'] as string) === 'custom'
+                ? ((settings['activeCustomThemeId'] as string) || 'dark')
+                : (settings['theme'] as string) || 'dark'}
+              onChange={value => handleThemePick(allThemes.find(theme => theme.id === value) ?? { id: value })}
+              options={allThemes.map(theme => ({ value: theme.id, label: theme.label }))}
+              minWidth={220}
+            />
+          </Field>
+          <Field id="accentColor" label="Цвет акцента" description="Цвет выделения и активных элементов.">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <ColorPicker value={(settings['accentColor'] as string) || '#ffffff'} onChange={commitAccent} />
+              <ResetButton current={(settings['accentColor'] as string) || '#ffffff'} defaultValue="#ffffff"
+                onReset={() => onSet('accentColor', '#ffffff')} label="Вернуть цвет акцента по умолчанию" />
+            </div>
+          </Field>
+          <Field id="fontSizeUI" label="Размер текста" description="Масштаб интерфейса приложения.">
+            <Stepper value={fontSizeUI} min={12} max={17} step={0.5} onChange={value => onSet('fontSizeUI', value)} suffix="px" />
+          </Field>
+        </>
+      ) : (
       <Field id="theme" label="Цветовая палитра" description="27 встроенных тем + свои. Клик — применить, звёздочка — в избранное." block>
         {/* .settings-field-control — flex-row, поэтому тулбар и сетку
             оборачиваем в колонку-панель, иначе тулбар становится левой колонкой */}
@@ -1499,6 +1583,7 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
         </div>
         </div>
       </Field>
+      )}
 
       {/* Редактор тем — полноэкранная модалка с живым превью */}
       <CustomThemeEditor
@@ -1603,6 +1688,7 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
       </AnimatePresence>
       </Group>
 
+      {!simple && <>
       <Group id="appearance-audio-visualizer" icon="activity" title="Музыкальная визуализация">
         <Field id="audioVisualizerEnabled" label="Реакция на системный звук" description="Захват Windows loopback, без микрофона. Работает только на странице чата." >
           <Toggle value={!!settings['audioVisualizerEnabled']} onChange={enabled => {
@@ -2035,6 +2121,7 @@ const AppearanceSection = memo(function AppearanceSection({ settings, onSet }: {
       <Group id="appearance-sounds" icon="volume" title="Звуки">
       <SoundsPanel settings={settings} onSet={onSet} />
       </Group>
+      </>}
     </>
   )
 })

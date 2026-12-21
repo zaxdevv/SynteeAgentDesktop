@@ -4,7 +4,7 @@ import { deleteMessageById } from '../../core/db'
 import { updateMessageToolSteps } from '../../core/db/messages'
 import { IPC_EVENTS } from '../../shared/constants'
 import type { Message } from '../../shared/types'
-import type { ChatMessage } from '../../core/context/contextManager'
+import type { ChatMessage, CompressResult } from '../../core/context/contextManager'
 
 // ─── Compact: helpers для разделителя сжатия контекста ──────────────────────
 // Применяется и при авто-компакции (внутри runChatSend), и при ручном /compact
@@ -145,9 +145,15 @@ export function getLiveMessages(history: Message[]): Message[] {
  * сохранять нечего, всё ушло в summary.
  */
 export function compactDividerCreatedAt(tail: ChatMessage[], liveMessages: Message[]): number {
-  const firstTailMsgId = tail.find(m => m.messageId)?.messageId
-  const boundaryMsg = firstTailMsgId ? liveMessages.find(m => m.id === firstTailMsgId) : undefined
-  return boundaryMsg ? boundaryMsg.createdAt - 1 : Date.now()
+  if (!tail.length) return liveMessages.at(-1)?.createdAt ?? Date.now()
+  const boundary = liveMessages.findIndex(m => m.id === tail[0].messageId)
+  // Не сдвигаем границу в конец ленты, если не удалось найти начало раунда.
+  // Фильтр БД использует строгое created_at > divider: одинаковые времена
+  // по обе стороны границы нельзя разделить без потери или повтора сообщения.
+  if (boundary < 0 || (boundary > 0 && liveMessages[boundary - 1].createdAt >= liveMessages[boundary].createdAt)) {
+    throw new Error('Не удалось отделить последнее сообщение целиком. История не изменена.')
+  }
+  return liveMessages[boundary].createdAt - 1
 }
 
 /**
@@ -156,14 +162,30 @@ export function compactDividerCreatedAt(tail: ChatMessage[], liveMessages: Messa
  * если что-то изменилось. Чистая функция — вынесена для теста.
  */
 export function applyToolTrimToSteps(
-  steps: Array<{ type: string; callId?: string; content?: string }>,
+  steps: NonNullable<Message['toolSteps']>,
   trimByCallId: Map<string, string>,
 ): boolean {
-  let changed = false
+  const calls = new Set<string>()
+  const targets = new Map<string, typeof steps[number]>()
+  const ambiguous = new Set<string>()
   for (const step of steps) {
-    if (step.type !== 'tool_result') continue
-    const next = trimByCallId.get(step.callId ?? '')
-    if (next !== undefined && step.content !== next) {
+    const id = step.callId
+    if (!id || !trimByCallId.has(id)) continue
+    if (step.type === 'tool_call') {
+      if (calls.has(id)) ambiguous.add(id)
+      calls.add(id)
+    } else if (step.type === 'tool_result') {
+      if (!calls.has(id) || targets.has(id) || step.success === false || step.pending || step.diff
+        || step.imageUrl || step.imagePaths?.length || step.visualAnalysis) ambiguous.add(id)
+      targets.set(id, step)
+    }
+  }
+  // Не меняем ни одного шага при неоднозначном или неполном наборе правок.
+  if (ambiguous.size || targets.size !== trimByCallId.size) return false
+  let changed = false
+  for (const [id, step] of targets) {
+    const next = trimByCallId.get(id)!
+    if (step.content !== next) {
       step.content = next
       changed = true
     }
@@ -172,48 +194,45 @@ export function applyToolTrimToSteps(
 }
 
 /**
- * Персистентный трим tail'а: переписывает tool_steps tail-Message'ей в БД.
- *
- * In-memory трим в applyRollingWindowAsync живёт только в текущем запросе:
- * следующий chat:send пересобирает историю из БД (getMessagesAfterLatestCompact
- * → messageToContextMessages) и вернул бы полный вес мега-хода — кольцо
- * осциллировало бы, как у джанитора до persistHistoryCompression. Поэтому
- * ужатые содержимые tool-результатов записываются обратно в tool_steps:
- * меняется ТОЛЬКО content шагов tool_result (пары call→result, thinking,
- * todo, imagePaths не трогаются — провайдерная валидация не ломается).
- *
- * Вызывать ВНУТРИ транзакции setChatSummary + saveMessage(divider): saveMessage
- * дёргает saved-callback → invalidateHistoryCache → следующий запрос перечитает
- * уже ужатые шаги. Возвращает кол-во обновлённых Message.
+ * Сохраняем только явные правки. Полный tail авто-компакции — проекция
+ * контекста (маскирование, Janitor), не инструкция переписать tool_steps.
+ * Вызывать внутри транзакции setChatSummary + saveMessage(divider).
  */
-export function persistTailToolTrim(tailMessages: ChatMessage[], liveMessages: Message[]): number {
-  // Ужатые содержимые, сгруппированные по родительскому Message:
-  // messageId → (callId → ужатый content)
-  const edits = new Map<string, Map<string, string>>()
-  for (const cm of tailMessages) {
-    if (cm.role !== 'tool' || !cm.messageId || !cm.tool_call_id) continue
-    if (typeof cm.content !== 'string') continue
-    let byCall = edits.get(cm.messageId)
-    if (!byCall) {
-      byCall = new Map()
-      edits.set(cm.messageId, byCall)
+export function persistTailToolTrim(
+  tailOrTrims: ChatMessage[] | NonNullable<CompressResult['toolTrims']>,
+  liveMessages: Message[],
+): number {
+  const edits = new Map<string, Map<string, { before: string; after: string }>>()
+  for (const edit of tailOrTrims) {
+    if (!('trimmed' in edit)) continue
+    const { original, trimmed } = edit
+    const { messageId, tool_call_id: id } = original
+    if (!messageId || !id || original.role !== 'tool' || original.janitorProtected || original.janitorCollapsed
+      || trimmed.messageId !== messageId || trimmed.tool_call_id !== id || trimmed.content.length >= original.content.length) {
+      throw new Error('Не удалось определить результат инструмента для сжатия.')
     }
-    byCall.set(cm.tool_call_id, cm.content)
+    const byCall = edits.get(messageId) ?? new Map()
+    if (byCall.has(id)) throw new Error('Повторяющийся ID вызова инструмента.')
+    byCall.set(id, { before: original.content, after: trimmed.content })
+    edits.set(messageId, byCall)
   }
-  if (edits.size === 0) return 0
+  if (!edits.size) return 0
 
   const rowsById = new Map(liveMessages.map(m => [m.id, m]))
-  let updated = 0
-  for (const [msgId, trimByCallId] of edits) {
+  for (const [msgId, byCall] of edits) {
     const row = rowsById.get(msgId)
-    if (!row?.toolSteps?.length) continue
-    // Клонируем: rows — объекты из кэша getMessagesCached, мутация затронула
-    // бы других потребителей кэша.
-    const cloned = JSON.parse(JSON.stringify(row.toolSteps)) as NonNullable<Message['toolSteps']>
-    if (applyToolTrimToSteps(cloned, trimByCallId)) {
-      updateMessageToolSteps(msgId, cloned, row.iterations)
-      updated++
+    const steps = row?.toolSteps?.map(step => ({ ...step }))
+    const targets = new Map<string, string>()
+    for (const step of steps ?? []) {
+      if (step.type !== 'tool_result' || !step.callId) continue
+      const change = byCall.get(step.callId)
+      if (change && step.content === change.before && step.success !== false && !step.pending && !step.diff
+        && !step.imageUrl && !step.imagePaths?.length && !step.visualAnalysis) targets.set(step.callId, change.after)
     }
+    if (!row || row.isPinned || !steps || targets.size !== byCall.size || !applyToolTrimToSteps(steps, targets)) {
+      throw new Error('Не удалось сопоставить вызовы и результаты. История не изменена.')
+    }
+    updateMessageToolSteps(msgId, steps, row.iterations)
   }
-  return updated
+  return edits.size
 }

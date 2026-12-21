@@ -17,6 +17,9 @@ import {
   embedText,
   rowToItem,
   invalidateIdfCache,
+  isExplicitMemory,
+  memoryBranch,
+  projectBranch,
   SEMANTIC_MERGE_THRESHOLD,
   type MemoryItem,
   type SaveMemoryInput,
@@ -60,28 +63,45 @@ export async function saveMemoryItem(input: SaveMemoryInput): Promise<MemoryItem
   const pinnedInt = (input.pinned ?? source === 'user_explicit') ? 1 : 0
   const importance = input.importance ?? 0.5
   const confidence = input.confidence ?? 1.0
-  const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null
+  const explicit = isExplicitMemory({ source, pinned: Boolean(pinnedInt) })
+  // Only transient observations inherit HEAD. Project conventions, decisions
+  // and explicit instructions are portable unless deliberately branch-tagged.
+  const transient = scope === 'chat' || input.kind === 'conversation' || input.kind === 'agent_outcome'
+  const chatProject = scope !== 'global' && transient && input.chatId
+    ? (db.prepare('SELECT project_id FROM chats WHERE id = ?').get(input.chatId) as { project_id: string | null } | undefined)?.project_id
+    : undefined
+  const projectId = input.projectId ?? chatProject ?? undefined
+  const branch = memoryBranch(input.metadata) ?? (scope !== 'global' && transient && !explicit
+    ? projectBranch(projectId) : undefined)
+  const metadata = branch ? { ...input.metadata, branch } : input.metadata
+  const metadataJson = metadata ? JSON.stringify(metadata) : null
 
   // chat_id встречается и у global/project. SQLite IS сопоставляет NULL только с NULL.
   const identity = [scope, input.projectId ?? null, input.chatId ?? null] as const
   const sameContext = `scope = ? AND project_id IS ? AND chat_id IS ?`
+  // Do the async work before the read/modify/write section. Concurrent
+  // extraction must not replace a rule saved while embedding was in flight.
+  const emb = await embedText(input.content)
 
   // ── 1. Dedup по key ──
   if (input.key) {
-    const existing = db.prepare(
-      `SELECT * FROM memory_items WHERE ${sameContext} AND key = ?`
-    ).get(...identity, input.key) as Record<string, unknown> | undefined
+    const existing = (db.prepare(
+      `SELECT * FROM memory_items WHERE ${sameContext} AND key = ?
+       ORDER BY (pinned OR source IN ('user_manual','user_explicit')) DESC, updated_at DESC, id`
+    ).all(...identity, input.key) as Record<string, unknown>[]).map(rowToItem)
+      .find(item => memoryBranch(item.metadata) === branch)
 
     if (existing) {
-      const emb = await embedText(input.content)
+      if (isExplicitMemory(existing) && source !== 'user_manual' && source !== 'user_explicit') return existing
       const newImportance = Math.min(1, (existing.importance as number) + 0.1)
       db.prepare(
         `UPDATE memory_items
-         SET title = ?, content = ?, category = ?, importance = ?, confidence = ?, embedding = ?, metadata = ?, pinned = ?, updated_at = ?
+         SET title = ?, content = ?, source = ?, category = ?, importance = ?, confidence = ?, embedding = ?, metadata = ?, pinned = ?, updated_at = ?
          WHERE id = ?`
       ).run(
         input.title,
         input.content,
+        source,
         input.category ?? (existing.category as string | null),
         newImportance,
         confidence,
@@ -98,13 +118,20 @@ export async function saveMemoryItem(input: SaveMemoryInput): Promise<MemoryItem
   }
 
   // ── 2. Semantic dedup (cosine > 0.92) ──
-  const emb = await embedText(input.content)
   const candidates = db.prepare(
     `SELECT * FROM memory_items WHERE ${sameContext} AND kind = ? AND embedding IS NOT NULL`
   ).all(...identity, input.kind) as Record<string, unknown>[]
 
   let bestMatch: { id: string; cosine: number; row: Record<string, unknown> } | null = null
   for (const c of candidates) {
+    const candidate = rowToItem(c)
+    if (memoryBranch(candidate.metadata) !== branch || candidate.key !== (input.key ?? null)) continue
+    // Similar embeddings can mean opposite instructions. Only an exact
+    // duplicate of a protected record may reuse its ID without editing it.
+    if (explicit || isExplicitMemory(candidate)) {
+      if (c.content === input.content && isExplicitMemory(candidate)) return candidate
+      continue
+    }
     try {
       const cEmb = bufferToEmbedding(c.embedding as Buffer)
       const cos = cosineSimilarity(emb, cEmb)

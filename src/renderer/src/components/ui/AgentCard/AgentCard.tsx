@@ -1,9 +1,10 @@
-import { useState, useEffect, useRef, memo, useMemo } from 'react'
+import { useState, useEffect, memo, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import AppIcon, { type IconName } from '../AppIcon/AppIcon'
 import AgentOrb from '../AgentOrb/AgentOrb'
 import { getSubagentRole } from '../../../../../shared/subagent-roles'
 import { getToolMeta } from '../../../../../shared/toolMeta'
+import { sanitizeVisibleText, visibleArgs } from '../AgentPanel/visibleAgentData'
 import './AgentCard.css'
 
 export type AgentStatus = 'pending' | 'running' | 'done' | 'error' | 'cancelled'
@@ -30,9 +31,7 @@ interface AgentCardProps {
   live?: boolean
 }
 
-// Qoder-style activity labels for the sub-agent feed. The reference card reads
-// as a terse English log ("Thought", "Terminal command ran", "Search content",
-// "Read file"); role names are already English (subagent-roles.nameEn).
+// Short activity labels match the role names (subagent-roles.nameEn).
 const FEED_LABELS: Record<string, string> = {
   search_code: 'Search content',
   find_files: 'Search files',
@@ -112,22 +111,25 @@ function previewFor(name: string, args?: Record<string, unknown>): { text: strin
   return { text: fa, mono: false }
 }
 
-type FeedItem =
-  | { kind: 'thought'; key: string; text: string }
-  | { kind: 'tool'; key: string; name: string; args?: Record<string, unknown>; done: boolean; failed: boolean; running: boolean }
+interface FeedItem {
+  key: string
+  name: string
+  args?: Record<string, unknown>
+  done: boolean
+  failed: boolean
+  running: boolean
+}
 
 // Pair tool_result back to its tool_call (sub-agents run tools sequentially,
 // steps arrive in order) so each row knows whether it finished / failed / is
-// still running. Thoughts pass through as their own rows.
+// still running. Only tool calls have visible rows.
 function buildFeed(steps: AgentCardData['steps'], isLive: boolean): FeedItem[] {
   if (!steps?.length) return []
   const items: FeedItem[] = []
   const results = steps.filter(s => s.type === 'tool_result')
   const used = new Set<number>()
   steps.forEach((s, i) => {
-    if (s.type === 'thought') {
-      if (s.content?.trim()) items.push({ kind: 'thought', key: `th-${i}`, text: s.content })
-    } else if (s.type === 'tool_call') {
+    if (s.type === 'tool_call') {
       let done = false, failed = false
       for (let j = 0; j < results.length; j++) {
         if (used.has(j)) continue
@@ -136,15 +138,11 @@ function buildFeed(steps: AgentCardData['steps'], isLive: boolean): FeedItem[] {
           break
         }
       }
-      items.push({ kind: 'tool', key: `tc-${i}`, name: s.toolName ?? 'tool', args: s.toolArgs, done, failed, running: false })
+      items.push({ key: `tc-${i}`, name: sanitizeVisibleText(s.toolName) || 'tool', args: visibleArgs(s.toolArgs), done, failed, running: false })
     }
   })
-  if (isLive) {
-    for (let k = items.length - 1; k >= 0; k--) {
-      const it = items[k]
-      if (it.kind === 'tool') { if (!it.done) it.running = true; break }
-    }
-  }
+  const last = items[items.length - 1]
+  if (isLive && last && !last.done) last.running = true
   return items
 }
 
@@ -176,18 +174,6 @@ const LiveStatus = memo(function LiveStatus({ status, createdAt, finishedAt }: {
 })
 
 const FeedRow = memo(function FeedRow({ item }: { item: FeedItem }) {
-  if (item.kind === 'thought') {
-    return (
-      <div className="agent-c__frow">
-        <div className="agent-c__frail"><AppIcon name="brain" size="xs" /></div>
-        <div className="agent-c__fbody">
-          <span className="agent-c__flabel">Thought</span>
-          <span className="agent-c__fsep">·</span>
-          <span className="agent-c__fpreview">{truncate(item.text, 120)}</span>
-        </div>
-      </div>
-    )
-  }
   const meta = getToolMeta(item.name)
   const chips = fileChips(item.name, item.args)
   const preview = previewFor(item.name, item.args)
@@ -221,20 +207,11 @@ const AgentCard = memo(function AgentCard({ agent, onClick }: AgentCardProps) {
   const [expanded, setExpanded] = useState(isLive)
   const roleName = agent.role ? getSubagentRole(agent.role).nameEn : 'Sub-agent'
 
-  // Auto-expand while live; collapse shortly after the agent settles so the
-  // finished card reads as a single tidy line (reference collapsed state).
-  const wasLiveRef = useRef(isLive)
-  useEffect(() => {
-    if (isLive) {
-      wasLiveRef.current = true
-      setExpanded(true)
-    } else if (wasLiveRef.current) {
-      wasLiveRef.current = false
-      const t = setTimeout(() => setExpanded(false), 1600)
-      return () => clearTimeout(t)
-    }
-    return undefined
-  }, [isLive])
+  // Не схлопываем прочитанный пользователем поток по запоздалому done.
+  const task = sanitizeVisibleText(agent.task)
+  const summary = sanitizeVisibleText(agent.summary)
+  const error = sanitizeVisibleText(agent.error)
+  const toggle = () => setExpanded(v => !v)
 
   const feed = useMemo(() => buildFeed(agent.steps, isLive), [agent.steps, isLive])
 
@@ -244,31 +221,26 @@ const AgentCard = memo(function AgentCard({ agent, onClick }: AgentCardProps) {
         <button
           type="button"
           className="agent-c__toggle"
-          aria-expanded={expanded}
-          aria-label={`${roleName}: ${agent.task}`}
-          onClick={() => setExpanded(v => !v)}
+          aria-expanded={onClick ? undefined : expanded}
+          aria-label={`${onClick ? 'Открыть запуск: ' : ''}${roleName}: ${task}`}
+          onClick={e => { e.stopPropagation(); (onClick ?? toggle)() }}
         >
           <AgentOrb role={agent.role} status={agent.status} size={18} />
           <span className="agent-c__name">{roleName}</span>
           <span className="agent-c__dot">·</span>
-          <span className="agent-c__task" title={agent.task}>{agent.task}</span>
+          <span className="agent-c__task" title={task}>{task}</span>
           <span className="agent-c__dot">·</span>
           <LiveStatus status={agent.status} createdAt={agent.createdAt} finishedAt={agent.finishedAt} />
-          <AppIcon
-            name="chevronDown"
-            size="xs"
-            className={`agent-c__chevron${expanded ? '' : ' agent-c__chevron--closed'}`}
-          />
         </button>
         {onClick && (
           <button
             type="button"
             className="agent-c__open"
-            title="Открыть в панели агентов"
-            aria-label="Открыть в панели агентов"
-            onClick={(e) => { e.stopPropagation(); onClick() }}
+            aria-expanded={expanded}
+            aria-label={expanded ? 'Скрыть действия' : 'Показать действия'}
+            onClick={e => { e.stopPropagation(); toggle() }}
           >
-            <AppIcon name="externalLink" size="xs" />
+            <AppIcon name="chevronDown" size="xs" className={`agent-c__chevron${expanded ? '' : ' agent-c__chevron--closed'}`} />
           </button>
         )}
       </div>
@@ -292,14 +264,14 @@ const AgentCard = memo(function AgentCard({ agent, onClick }: AgentCardProps) {
                 </div>
               )}
 
-              {agent.status === 'error' && agent.error && (
-                <div className="agent-c__error">{agent.error}</div>
+              {agent.status === 'error' && error && (
+                <div className="agent-c__error">{error}</div>
               )}
 
-              {agent.status === 'done' && agent.summary && (
+              {agent.status === 'done' && summary && (
                 <div className="agent-c__result">
                   <span className="agent-c__result-label">Result</span>
-                  <span className="agent-c__result-text">{agent.summary}</span>
+                  <span className="agent-c__result-text">{summary}</span>
                 </div>
               )}
             </div>

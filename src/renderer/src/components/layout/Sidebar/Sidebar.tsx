@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useRef, memo } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, memo } from 'react'
 import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import type { Chat, Project, ProjectIcon, Message } from '../../../../../shared/types'
@@ -18,6 +18,7 @@ import { useAuthStore } from '../../../store/auth.store'
 import { useNavStore } from '../../../store/nav.store'
 import { useBillingStore } from '../../../store/billing.store'
 import { useTabsStore } from '../../../store/tabs.store'
+import { chooseChatAfterDeletion, usePendingChatDelete } from '../../../hooks/usePendingChatDelete'
 import { getContextMenuPosition } from '../../../utils/contextMenuPosition'
 import { springHover, whileHoverTiny, whileTapTiny, whileHoverWide, whileTapWide, whileHoverSm, whileTapSm, whileHoverListItem, whileTapListItem } from '../../../utils/motionPresets'
 import './Sidebar.css'
@@ -217,18 +218,56 @@ function Sidebar({
   // Статусы запусков чатов для индикаторов (spinner/✓/✗). Подписываемся на
   // весь объект — Sidebar не большой, ре-рендер недорогой. Альтернатива
   // (useSyncExternalStore + selector на каждый chatId) усложняет код.
-  const runStatusByChat = useChatStore(s => s.runStatusByChat)
-  const unreadStatusByChat = useChatStore(s => s.unreadStatusByChat)
-  const dropChatState = useChatStore(s => s.dropChatState)
-
-  // Ref для chats чтобы chat:renamed effect не ре-подписывался при каждом
-  // изменении chats (после каждого ответа setChats(all) → новый ref →
-  // teardown+resubscribe IPC listener). Невидимо — тот же behaviour.
+  // Refs нужны callbacks, которые срабатывают после undo-таймера.
   const chatsRef = useRef(chats)
   const listRef = useRef<HTMLDivElement>(null)
   const onChatsUpdateRef = useRef(onChatsUpdate)
   useEffect(() => { chatsRef.current = chats })
   useEffect(() => { onChatsUpdateRef.current = onChatsUpdate })
+
+  const runStatusByChat = useChatStore(s => s.runStatusByChat)
+  const unreadStatusByChat = useChatStore(s => s.unreadStatusByChat)
+  const dropChatState = useChatStore(s => s.dropChatState)
+
+  const deleteChatFromSidebar = useCallback((chat: Chat) => {
+    dropChatState(chat.id)
+    const chatsBeforeDeletion = chatsRef.current
+    const remaining = chatsBeforeDeletion.filter(item => item.id !== chat.id)
+    onChatsUpdateRef.current?.(remaining)
+    if (chat.id === currentChatId) {
+      const next = chooseChatAfterDeletion(chatsBeforeDeletion, chat.id, currentChatId)
+      onSelectChat?.(next ?? '')
+    }
+  }, [currentChatId, dropChatState, onSelectChat])
+
+  const pendingChatDelete = usePendingChatDelete({
+    onDeleted: deleteChatFromSidebar,
+    isChatRunning: (chatId) => {
+      const status = useChatStore.getState().runStatusByChat[chatId]?.status
+      return status === 'running' || status === 'queued' || status === 'compacting'
+    },
+    getActiveRunToken: (chatId) => {
+      const run = useChatStore.getState().runStatusByChat[chatId]
+      return run && (run.status === 'running' || run.status === 'queued' || run.status === 'compacting')
+        ? run.msgId ?? run.ts
+        : null
+    },
+    getCascadeWarning: async (chat) => {
+      // delegated_chats — единственный persistent child-chat relation. Он
+      // специально не добавлен в API renderer, поэтому используем taskSummary,
+      // уже существующий контракт, который гидрирует связанные чаты.
+      const summary = await window.syntee.taskSummary.get(chat.id)
+      const childCount = summary.tasks.reduce(
+        (count, task) => count + (task.participants ?? []).filter(
+          participant => participant.kind === 'chat' && !!participant.chatId,
+        ).length,
+        0,
+      )
+      return childCount > 0
+        ? `У чата есть ${childCount} связанных вет${childCount === 1 ? 'ка' : 'ки'}. Удалить чат вместе с ними?`
+        : null
+    },
+  })
 
   useEffect(() => {
     const off = window.syntee.on('chat:renamed', ({ chatId, title }: { chatId: string; title: string }) => {
@@ -644,14 +683,10 @@ function Sidebar({
     setShareTarget({ id: chat.id, title: chat.title })
   }
 
-  const handleDelete = async (chat: Chat) => {
-    await window.syntee.chat.delete(chat.id)
-    // Чистим live-state и статусы удалённого чата из store
-    dropChatState(chat.id)
-    const updated = await window.syntee.chat.getAll() as Chat[]
-    onChatsUpdate?.(updated)
-    if (chat.id === currentChatId) onSelectChat?.(updated[0]?.id ?? '')
+  const handleDelete = (chat: Chat) => {
+    pendingChatDelete.requestDelete(chat)
   }
+
 
   const handleExport = async (chat: Chat, fmt: 'txt' | 'md') => {
     const content = await window.syntee.chat.export(chat.id, fmt) as string
@@ -827,14 +862,56 @@ function Sidebar({
     // прыжки списка при переключении.) Превью доступно через title-tooltip.
     const tooltip = preview ? `${chat.title}\n${preview}` : chat.title
     const isActive = currentChatId === chat.id
+    const pendingDelete = pendingChatDelete.pending.get(chat.id)
+    const isCheckingDelete = pendingChatDelete.isChecking(chat.id)
     return (
     <motion.div
       key={chat.id}
+      className="sidebar-chat-row"
       initial={{ opacity: 0, x: -8 }}
       animate={{ opacity: 1, x: 0 }}
       transition={{ type: 'spring', stiffness: 400, damping: 30 }}
     >
-      {renamingId === chat.id ? (
+      {isCheckingDelete ? (
+        <div className="sidebar-delete-bar" role="status" aria-live="polite">
+          <span className="sidebar-delete-label">Проверяем связанные ветки…</span>
+        </div>
+      ) : pendingDelete ? (
+        <div
+          className={`sidebar-delete-bar ${pendingDelete.status === 'error' ? 'sidebar-delete-bar--error' : ''}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="sidebar-delete-label">
+            {pendingDelete.status === 'committing'
+              ? 'Удаление…'
+              : pendingDelete.status === 'error'
+                ? 'Не удалось удалить'
+                : `Удалить «${chat.title}»?`}
+          </span>
+          {pendingDelete.status === 'pending' && (
+            <button
+              type="button"
+              className="sidebar-delete-undo"
+              onClick={() => pendingChatDelete.cancelDelete(chat.id)}
+              aria-label={`Отменить удаление чата «${chat.title}»`}
+            >
+              <AppIcon name="undo" size="xs" />
+              <span>Отменить</span>
+            </button>
+          )}
+          {pendingDelete.status === 'error' && (
+            <button
+              type="button"
+              className="sidebar-delete-undo"
+              onClick={() => pendingChatDelete.cancelDelete(chat.id)}
+              aria-label="Закрыть сообщение об ошибке"
+            >
+              <AppIcon name="x" size="xs" />
+            </button>
+          )}
+        </div>
+      ) : renamingId === chat.id ? (
         <div className="sidebar-rename">
           <input
             ref={renameRef}
@@ -849,9 +926,12 @@ function Sidebar({
           />
         </div>
       ) : (
-        <motion.button
+        <motion.div
+          role="button"
+          tabIndex={0}
           className={`sidebar-chat-item ${isActive ? 'sidebar-chat-item--active' : ''} ${selectedIds.has(chat.id) ? 'sidebar-chat-item--selected' : ''} ${kbIndex >= 0 && visibleChatIds[kbIndex] === chat.id ? 'sidebar-chat-item--kb' : ''}`}
           aria-current={isActive ? 'true' : undefined}
+          aria-label={chat.title}
           data-chat-id={chat.id}
           title={tooltip}
           onMouseEnter={() => preloadChatOnHover(chat.id)}
@@ -869,6 +949,12 @@ function Sidebar({
               onSelectChat?.(chat.id)
             }
           }}
+          onKeyDown={(e) => {
+            if (e.key !== 'Enter' && e.key !== ' ') return
+            e.preventDefault()
+            if (selectedIds.size > 0) setSelectedIds(new Set())
+            onSelectChat?.(chat.id)
+          }}
           onContextMenu={e => handleCtx(e, chat)}
           whileHover={{ scale: 1.01 }}
           whileTap={{ scale: 0.99 }}
@@ -885,6 +971,19 @@ function Sidebar({
             </div>
           </div>
           <div className="sidebar-chat-meta">
+            <button
+              type="button"
+              className="sidebar-chat-delete"
+              title={`Удалить «${chat.title}»`}
+              aria-label={`Удалить чат «${chat.title}»`}
+              onClick={(e) => {
+                e.stopPropagation()
+                handleDelete(chat)
+              }}
+              onKeyDown={(e) => e.stopPropagation()}
+            >
+              <AppIcon name="trash" size="xs" />
+            </button>
             {/* Индикатор статуса агента: spinner (работает) или бейдж ✓/✗ (завершено, непрочитано) */}
             {(status === 'running' || status === 'queued' || status === 'compacting') && (
               <span className={`sidebar-chat-spinner ${status === 'compacting' ? 'sidebar-chat-spinner--compacting' : ''}`} title={status === 'compacting' ? 'Сжимает контекст' : status === 'queued' ? 'В очереди' : 'Работает'} />
@@ -908,7 +1007,7 @@ function Sidebar({
               {formatTime(chat.updatedAt)}
             </span>
           </div>
-        </motion.button>
+        </motion.div>
       )}
     </motion.div>
     )

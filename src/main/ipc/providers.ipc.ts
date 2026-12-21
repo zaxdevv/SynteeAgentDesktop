@@ -10,8 +10,14 @@ import type { ListedModel } from '../services/modelList'
 import { fetchCodexModels } from '../services/codexAuth'
 import { getGatewayApiUrl } from '../services/gatewayClient'
 import { hasTokens } from '../services/tokenStore'
-import { fetchGatewayModels } from './gateway.ipc'
+import { clearGatewayCatalog, fetchGatewayModels } from './gateway.ipc'
 import { createLmStudioCatalog, LM_STUDIO_ID } from '../services/lmStudioCatalog'
+import {
+  ensureSynteeGatewayProvider,
+  removeSynteeGatewayProvider,
+  restoreSynteeGatewayProvider,
+  isSynteeGatewayRemoved,
+} from '../services/synteeGatewayProviderState'
 
 // ── Кэш моделей Syntee-Gateway ─────────────────────────────────────────────
 // Переехал в core/tokens/gatewayModelsCache.ts: его теперь читает и core-код
@@ -315,28 +321,10 @@ export function registerProviderIPC(store: Store): void {
     }
   }
 
-  // Keep the built-in route on the same host as desktop authentication.
-  {
-    const list = store.get('providers', []) as Provider[]
-    const baseUrl = `${getGatewayApiUrl()}/v1`
-    const existing = list.findIndex(p => p.id === GATEWAY_PROVIDER_ID)
-    if (existing < 0) {
-      list.push({
-        id: GATEWAY_PROVIDER_ID,
-        type: 'syntee-gateway',
-        name: 'Syntee Gateway',
-        baseUrl,
-        apiKey: '',
-        enabled: true,           // включён всегда — доступен когда юзер залогинен
-        isCustom: false,
-        anonymous: undefined,
-      } as Provider)
-      store.set('providers', list)
-    } else if (list[existing].baseUrl !== baseUrl || !list[existing].enabled) {
-      list[existing] = { ...list[existing], baseUrl, enabled: true }
-      store.set('providers', list)
-    }
-  }
+  // Keep the built-in route on the same host as desktop authentication. The
+  // explicit removal flag is separate from the provider record so credentials,
+  // assignments and the user's other providers remain untouched.
+  ensureSynteeGatewayProvider(store, GATEWAY_PROVIDER_ID, `${getGatewayApiUrl()}/v1`)
 
   // ── Миграция мёртвых opencode-моделей в назначениях ──────────────────────
   // north-mini-code-free / laguna-s-2.1-free / ling-3.0-flash-free удалены
@@ -352,6 +340,9 @@ export function registerProviderIPC(store: Store): void {
   ipcMain.handle('providers:getAll', () => store.get('providers', []) as Provider[])
 
   ipcMain.handle('providers:save', (_e, provider: Provider) => {
+    if (provider.id === GATEWAY_PROVIDER_ID && isSynteeGatewayRemoved(store)) {
+      throw new Error('Syntee Gateway удалён. Восстановите его во вкладке провайдеров.')
+    }
     const list = store.get('providers', []) as Provider[]
     const idx = list.findIndex(p => p.id === provider.id)
     if (idx >= 0) {
@@ -365,6 +356,10 @@ export function registerProviderIPC(store: Store): void {
   })
 
   ipcMain.handle('providers:delete', (_e, id: string) => {
+    if (id === GATEWAY_PROVIDER_ID) {
+      removeSynteeGatewayProvider(store, GATEWAY_PROVIDER_ID)
+      clearGatewayCatalog()
+    }
     if (id === LM_STUDIO_ID) lmStudio.configure(false)
     fetching.delete(id)
     const list = (store.get('providers', []) as Provider[]).filter(p => p.id !== id)
@@ -376,6 +371,11 @@ export function registerProviderIPC(store: Store): void {
     store.set('customModels', custom)
     const cached = (store.get('cachedModels', []) as ModelMeta[]).filter(m => m.providerId !== id)
     store.set('cachedModels', cached)
+    notifyModelsChanged()
+  })
+
+  ipcMain.handle('providers:restoreGateway', () => {
+    restoreSynteeGatewayProvider(store, GATEWAY_PROVIDER_ID, `${getGatewayApiUrl()}/v1`)
     notifyModelsChanged()
   })
 
@@ -392,6 +392,9 @@ export function registerProviderIPC(store: Store): void {
   })
 
   ipcMain.handle('providers:fetchModels', async (_e, providerId: string) => {
+    if (providerId === GATEWAY_PROVIDER_ID && store.get('synteeGatewayRemoved', false) === true) {
+      return { ok: false, models: [], count: 0, error: 'Syntee Gateway удалён.' }
+    }
     if (providerId === LM_STUDIO_ID) return lmStudio.refresh()
     return fetchProviderModels(store, providerId)
   })
@@ -500,7 +503,9 @@ export function registerProviderIPC(store: Store): void {
     // contextWindow не может быть меньше max_output. Capabilities всегда
     // объединяем (раньше — только при большем contextWindow у каталога,
     // из-за чего фильтры UI теряли vision/tools/reasoning у части моделей).
-    const gatewayModels = hasTokens() ? getGatewayModelsCache() : []
+    const gatewayModels = providers.some(p => p.id === GATEWAY_PROVIDER_ID) && hasTokens()
+      ? getGatewayModelsCache()
+      : []
     for (const m of gatewayModels) {
       if (!all.find(x => x.id === m.id && x.providerId === m.providerId)) {
         const fromCatalog = getCatalogModelCached(m.providerId, m.id)

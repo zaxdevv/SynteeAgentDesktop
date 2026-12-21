@@ -30,6 +30,7 @@ import { openFilePath } from '../../../utils/openFilePath'
 import { copyToClipboard } from '../../../utils/clipboard'
 import type { Attachment, Message } from '../../../../../shared/types'
 import { extractPlanSegments } from '../../../../../shared/planParser'
+import { parseMarkdownResponse } from './markdownParser'
 import MermaidBlock from './MermaidBlock'
 import ChartBlock from './ChartBlock'
 
@@ -206,94 +207,8 @@ function parseContentCached(raw: string, allowPlanCard = false): ReturnType<type
 }
 
 export function parseContent(raw: string, allowPlanCard = false): Array<{ type: 'md' | 'admonition' | 'plan'; content: string; kind?: string; title?: string; summary?: string; partial?: boolean }> {
-  // 0. Нормализация LaTeX-разделителей математики: \(...\), \[...\] и голые
-  //    \begin{env} → $ / $$ (remark-math понимает только доллары). Кэш
-  //    parseContentCache ключуется по сырому тексту — нормализованный вывод
-  //    консистентен. Код-блоки и инлайн-код не затрагиваются.
-  raw = normalizeMathDelimiters(raw)
-  // 1. Если PlanCard не разрешён — пропускаем <plan>-парсинг, весь текст как md.
-  if (!allowPlanCard) {
-    // Просто разбиваем на md + admonition, без plan-сегментов.
-    const result: Array<{ type: 'md' | 'admonition' | 'plan'; content: string; kind?: string; title?: string; summary?: string; partial?: boolean }> = []
-    const lines = raw.split('\n')
-    let i = 0
-    let mdBuf: string[] = []
-    const ADM_RE = /^:::(note|tip|warning|danger|info)(?:\s+(.+))?$/i
-    const flushMd = () => {
-      if (mdBuf.length) {
-        result.push({ type: 'md', content: mdBuf.join('\n') })
-        mdBuf = []
-      }
-    }
-    while (i < lines.length) {
-      const m = ADM_RE.exec(lines[i].trim())
-      if (m) {
-        flushMd()
-        const kind = m[1].toLowerCase()
-        const title = m[2]
-        const body: string[] = []
-        i++
-        while (i < lines.length && lines[i].trim() !== ':::') { body.push(lines[i]); i++ }
-        result.push({ type: 'admonition', content: body.join('\n'), kind, title })
-      } else {
-        mdBuf.push(lines[i])
-      }
-      i++
-    }
-    flushMd()
-    return result
-  }
-
-  // 2. PlanCard разрешён — парсим <plan>-теги через shared-парсер.
-  // PlanCard монтируется сразу когда открылся <plan ...> (partial=true),
-  // и растёт вместе со стримом. Когда </plan> пришёл — partial=false,
-  // появляются кнопки действий (копировать/открыть файл). Раньше partial
-  // даунгрейдился в обычный markdown, но карточка уже умеет стримиться
-  // (CSS pulse-рамка, индикатор «пишу план…»), так что даунгрейд не нужен.
-  const { segments: planSegs } = extractPlanSegments(raw)
-
-  // 2. Каждый text-сегмент дополнительно разбиваем на md + admonition.
-  const result: Array<{ type: 'md' | 'admonition' | 'plan'; content: string; kind?: string; title?: string; summary?: string; partial?: boolean }> = []
-  for (const seg of planSegs) {
-    if (seg.type === 'plan') {
-      result.push({
-        type: 'plan',
-        content: seg.content,
-        title: seg.title,
-        summary: seg.summary,
-        partial: seg.partial,
-      })
-      continue
-    }
-    // text → разбиваем на admonitions
-    const lines = seg.content.split('\n')
-    let i = 0
-    let mdBuf: string[] = []
-    const ADM_RE = /^:::(note|tip|warning|danger|info)(?:\s+(.+))?$/i
-    const flushMd = () => {
-      if (mdBuf.length) {
-        result.push({ type: 'md', content: mdBuf.join('\n') })
-        mdBuf = []
-      }
-    }
-    while (i < lines.length) {
-      const m = ADM_RE.exec(lines[i].trim())
-      if (m) {
-        flushMd()
-        const kind = m[1].toLowerCase()
-        const title = m[2]
-        const body: string[] = []
-        i++
-        while (i < lines.length && lines[i].trim() !== ':::') { body.push(lines[i]); i++ }
-        result.push({ type: 'admonition', content: body.join('\n'), kind, title })
-      } else {
-        mdBuf.push(lines[i])
-      }
-      i++
-    }
-    flushMd()
-  }
-  return result
+  // Нормализация выполняется только для Markdown-сегментов вне fenced code.
+  return parseMarkdownResponse(raw, allowPlanCard, extractPlanSegments, normalizeMathDelimiters)
 }
 
 // ── safeUrlTransform: пропускаем внутренние схемы через санитайзер ──────

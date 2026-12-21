@@ -465,7 +465,8 @@ function buildDecorSegs(line: string, customCommands: SlashCommand[]): DecorSeg[
   if (!m) return []
   const name = m[1].toLowerCase()
   // Приоритет builtin — как в parseSlashCommandWithCustom.
-  const command = SLASH_COMMANDS.find(c => c.name === name) ?? customCommands.find(c => c.name === name)
+  const command = SLASH_COMMANDS.find(c => c.name.toLowerCase() === name)
+    ?? customCommands.find(c => c.name.toLowerCase() === name)
   if (!command) return []
   const segs: DecorSeg[] = [{ cls: CMD_DECOR_CLASS, start: 0, end: m[0].length }]
   // Аргументы — только структурированные (у синтезированного из placeholder

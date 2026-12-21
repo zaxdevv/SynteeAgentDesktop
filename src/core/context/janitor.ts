@@ -380,28 +380,39 @@ export class Janitor {
     const boundary = computeTailBoundary(messages, Math.max(1, tailStepsOverride ?? this.settings.janitorTailSteps ?? 10))
     if (boundary === 0) return { actions: [], totalTokensSaved: 0, scannedMessages: total, durationMs: Date.now() - start }
 
-    // callId → аргументы; callId → индекс tool-сообщения. Анализ — по всей
-    // истории (чтения в хвосте тоже перекрывают старые), замены — только
-    // за границей хвоста.
+    // callId уникален только внутри раунда. Привязываем сведения о вызове
+    // к индексу результата, чтобы следующий раунд не подменил имя и аргументы.
     interface CallInfo { name: string; args: Record<string, unknown> | null }
-    const callInfo = new Map<string, CallInfo>()
-    const resultIndex = new Map<string, number>()
+    const pending = new Map<string, CallInfo | null>()
+    const matched = new Map<string, number>()
+    const callInfo = new Map<number, CallInfo>()
     const latestEdits = new Map<string, number>()
     let latestUnknownMutation = -1
     let mutationEpoch = 0
     const epochByResult = new Map<number, number>()
     for (let i = 0; i < total; i++) {
       const msg = messages[i]
-      if (msg.role === 'assistant' && msg.tool_calls?.length) {
-        for (const tc of msg.tool_calls) {
+      if (msg.role !== 'tool') {
+        pending.clear()
+        matched.clear()
+        if (msg.role !== 'assistant') continue
+        for (const tc of msg.tool_calls ?? []) {
+          if (!tc.id) continue
           let args: Record<string, unknown> | null = null
           try { args = JSON.parse(tc.function?.arguments ?? '{}') } catch { /* unknown arguments */ }
-          callInfo.set(tc.id, { name: tc.function?.name ?? '', args })
+          pending.set(tc.id, pending.has(tc.id) ? null : { name: tc.function?.name ?? '', args })
         }
-      } else if (msg.role === 'tool' && msg.tool_call_id) {
-        resultIndex.set(msg.tool_call_id, i)
-        const info = callInfo.get(msg.tool_call_id)
-        if (!info) continue
+      } else if (msg.tool_call_id) {
+        const id = msg.tool_call_id
+        const prior = matched.get(id)
+        if (prior !== undefined) {
+          callInfo.delete(prior) // два результата на один вызов — не сжимаем ни один
+          continue
+        }
+        const info = pending.get(id)
+        if (!info?.name) continue
+        matched.set(id, i)
+        if (!msg.name || msg.name === info.name) callInfo.set(i, info)
         if (FILE_MUTATORS.has(info.name)) {
           const path = normalizePath(String(info.args?.path ?? ''))
           if (path) latestEdits.set(path, i)
@@ -484,11 +495,8 @@ export class Janitor {
     const readCandidates = new Map<number, ParsedReadSection[]>()
     let activeEpoch: number | undefined
     for (let i = total - 1; i >= 0; i--) {
-      const message = messages[i]
-      const callId = message.tool_call_id
-      if (message.role !== 'tool' || !callId || resultIndex.get(callId) !== i) continue
-      const info = callInfo.get(callId)
-      if (!info?.name) continue
+      const info = callInfo.get(i)
+      if (!info) continue
       const epoch = epochByResult.get(i)
       if (activeEpoch !== epoch) {
         exact.clear()
@@ -540,7 +548,7 @@ export class Janitor {
         const msg = messages[i]
         if (msg.role !== 'tool' || !msg.tool_call_id) continue
         if (skippable(i)) continue
-        const info = callInfo.get(msg.tool_call_id)
+        const info = callInfo.get(i)
         if (!info) continue
         if (PINNED_TOOLS.has(info.name) || FILE_MUTATORS.has(info.name)) continue
         const content = contentOf(i)

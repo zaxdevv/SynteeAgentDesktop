@@ -1,5 +1,4 @@
 /* global require, __dirname, console, AbortController, AbortSignal, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, process, Buffer */
-/* eslint-disable @typescript-eslint/no-require-imports -- Exercise production lifecycle code with isolated dependencies. */
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -154,6 +153,8 @@ test('permanent startup failure rejects retained queued jobs and cleans deadline
   assert.equal(queueTimers.size, 0)
 })
 
+const sharedAssistants = load('src/shared/assistants.ts', { './decision': load('src/shared/decision.ts', {}) })
+
 function bridgeHarness(overrides = {}) {
   const privacy = new AsyncLocalStorage()
   const persistedLogs = []
@@ -175,7 +176,12 @@ function bridgeHarness(overrides = {}) {
       hashContext: text => text,
       watcherQuery: text => text,
     },
-    '../../shared/assistants': { DEFAULT_ASSISTANTS_SETTINGS: settings, ASSISTANTS_LOG_MAX_ENTRIES: 500, ASSISTANTS_LOG_RETENTION_MS: 24 * 3600 * 1000 },
+    '../../shared/assistants': {
+      ...sharedAssistants,
+      DEFAULT_ASSISTANTS_SETTINGS: { ...sharedAssistants.DEFAULT_ASSISTANTS_SETTINGS, ...settings },
+      ASSISTANTS_LOG_MAX_ENTRIES: 500,
+      ASSISTANTS_LOG_RETENTION_MS: 24 * 3600 * 1000,
+    },
     '../../core/logger': {
       log: () => {}, isPrivateLogContext: () => privacy.getStore() ?? false,
       withLogPrivacy: (incognito, run) => privacy.run(incognito, run),
@@ -692,16 +698,16 @@ test('navigator fixture evaluation rejects malformed accusations and absent cons
 
 test('capability evaluations accept only available IDs and finite bounded confidence; malformed output is retried', async () => {
   const catalogue = [{ id: 'read_file', name: 'Read file', desc: 'Read project configuration' }]
-  const valid = { helpful: true, id: 'read_file', evidence: 'Build app', capabilityEvidence: 'Read project configuration', confidence: 0.9 }
+  const valid = { helpful: true, id: 'read_file', evidence: 'read project configuration', capabilityEvidence: 'Read project configuration', confidence: 0.9 }
   for (const invalid of [
     { ...valid, id: 'invented_tool' }, { ...valid, confidence: '0.9' },
     { ...valid, confidence: 2 }, { ...valid, evidence: 'invented need' },
   ]) {
     const { llm, calls } = llmHarness([JSON.stringify(invalid), JSON.stringify(valid)])
-    assert.equal((await llm.judgeCapability('Build app', catalogue)).helpful, false)
-    assert.equal((await llm.judgeCapability('Build app', catalogue)).helpful, true)
+    assert.equal((await llm.judgeCapability('Build app and read project configuration', catalogue)).helpful, false)
+    assert.equal((await llm.judgeCapability('Build app and read project configuration', catalogue)).helpful, true)
     assert.equal(calls.length, 2, 'invalid result must not poison the verdict cache')
-    await llm.judgeCapability('Build app', catalogue)
+    await llm.judgeCapability('Build app and read project configuration', catalogue)
     assert.equal(calls.length, 2)
   }
 })

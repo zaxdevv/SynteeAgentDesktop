@@ -100,7 +100,7 @@ test('incognito task summary and delegated persistence are guarded', () => {
   const ipc = readFileSync(new URL('../src/main/ipc/taskSummary.ipc.ts', import.meta.url), 'utf8')
   const send = readFileSync(new URL('../src/main/ipc/chatSendEngine.ts', import.meta.url), 'utf8')
   assert.match(service, /context\.incognito \|\| !source \|\| source\.isIncognito/)
-  assert.match(send, /if \(!params\.incognito && !params\.sideChatParentId\)/)
+  assert.match(send, /if \(!params\.incognito && !recoveryRun && !params\.sideChatParentId\) \{\s*try \{\s*const state = getTaskSummaryState\(params\.chatId\)/)
   assert.match(ipc, /child\.isIncognito/)
 })
 

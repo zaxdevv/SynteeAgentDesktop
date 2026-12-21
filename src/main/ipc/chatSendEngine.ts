@@ -62,7 +62,7 @@ import { withAIUsageContext, type AIRequestUsage } from '../../core/ai/requestUs
 import { acceptAIUsage, getChatCost } from '../services/usageLedger'
 import { getGatewayModelsCache } from '../../core/tokens/gatewayModelsCache'
 import { getFileCacheSnapshot, mergeFileCache } from '../../core/context/fileReadCache'
-import { getMessagesAfterLatestCompactCached } from './historyCache'
+import * as historyCache from './historyCache'
 import { buildContextHistory, countToolCalls, formatReplyQuote } from './chatContextHelpers'
 import { buildContextUsagePayload, type ContextUsageBreakdown, type ContextUsagePayload } from '../../shared/contextUsage'
 import { slimMessageForUI } from './slimMessages'
@@ -91,10 +91,12 @@ import { buildExtensionsReport, getSystemPrompt } from './chatSystemPrompt'
 import { processAttachmentsAndStream } from './chatAttachments'
 import { createCompactDivider, emitChatCompacted, getLiveMessages, persistTailToolTrim } from './chatCompaction'
 import { autoNameChat, isChatTitleDefault } from './chatAutoTitle'
+import { assertPersistenceTaskCurrent, getPersistenceRecovery, persistenceChatBusy } from './persistenceRecovery'
+import type { PersistenceResumeRequest } from '../../shared/assistants'
 import {
   broadcastGoal, broadcastTaskSummary, cancelledDelegatedStarts, cancelledRegularStarts, chatStopImpl, drainQueue,
   emitQueueUpdate, ensureToolResults, failRunCleanup, flushRunIter, buildFinalIters,
-  refreshDelegationSummary, sendChatMessageProgrammatic, updateForegroundBusy, type IpcMainWindow,
+  refreshDelegationSummary, sendChatMessageProgrammatic, updateForegroundBusy, snapshotStoreKeys, hasRunCancellation, type IpcMainWindow,
 } from './chatRunSupport'
 import {
   activeRuns, activeRunMeta, chatQueues, compactRuns,
@@ -112,6 +114,7 @@ import {
 // Записи старше 30 минут считаются протухшими (runChatSend упал до saveMessage)
 // и отбрасываются — чтобы файлы-сироты не «спасались» вечно.
 const PENDING_ATTACH_TTL_MS = 30 * 60_000
+const CANCELLED_DURING_PREPARATION = 'Request cancelled during preparation'
 const pendingAttachmentPaths = new Map<string, Map<string, number>>()
 
   /**
@@ -133,6 +136,7 @@ async function runChatSendScoped(
       slashCommand?: { name: string; args: string }
       incognito?: boolean
       userMsgId?: string
+      resumePersistence?: PersistenceResumeRequest
       planningMode?: boolean
       askMode?: boolean
       imageMode?: boolean
@@ -165,8 +169,8 @@ async function runChatSendScoped(
        *  приёме запроса в очередь. Именно он уходит в workerData.orchestration —
        *  смена модели чата/настроек после постановки в очередь ран не меняет. */
     orchestrationRun?: OrchestrationRun
-    /** §resume — «Продолжить»: план и сделанное из прерванного рана. */
-    orchestrationResume?: unknown
+      /** §resume — «Продолжить»: план и сделанное из прерванного рана. */
+      orchestrationResume?: unknown
     },
     win: BrowserWindow | null,
     chatMode: ChatMode,
@@ -175,8 +179,9 @@ async function runChatSendScoped(
     history: Message[],
     assistantMsgId: string,
   ): Promise<{ userMsg: Message; assistantMsgId: string }> {
+    const recoveryRun = params.resumePersistence !== undefined
     let summaryTaskId: string | undefined
-    if (!params.incognito && !params.sideChatParentId) {
+    if (!params.incognito && !recoveryRun && !params.sideChatParentId) {
       try {
         const state = getTaskSummaryState(params.chatId)
         const latest = state.tasks[0]
@@ -186,23 +191,21 @@ async function runChatSendScoped(
         else if (!task.messageIds.includes(assistantMsgId)) task.messageIds.push(assistantMsgId)
         task.status = 'running'; task.updatedAt = Date.now(); summaryTaskId = task.id
         upsertTaskSummary(task)
-        updateTaskSummaryState(params.chatId, { newTaskRequested: false, selectedTaskId: task.id })
-        emitTaskSummary(params.chatId, getTaskSummaryState(params.chatId))
+        const updated = updateTaskSummaryState(params.chatId, { newTaskRequested: false, selectedTaskId: task.id })
+        emitTaskSummary(params.chatId, updated)
       } catch (e) { log('[task-summary] start failed: %s', (e as Error).message) }
     }
-    const storeData: Record<string, unknown> = {}
-      const storeKeys = [
-        'apiKey', 'apiEndpoint', 'providers', 'modelAssignments', 'customModels', 'mainModel',
-        'temperature', 'maxTokens', 'reasoningValue', 'agentSettings', 'agentPermissions', 'projectPermissions', 'chatApprovalAllowlist', 'integrations',
-        'voiceId', 'embeddingModel',
-        'imageProviderId', 'imageModelId', 'imageDefaultSize', 'imageDefaultQuality',
-        'contextSettings',
-        'customToolsEnabled', 'disabledTools',
-      ]
-    for (const k of storeKeys) {
-      const v = store.get(k)
-      if (v !== undefined) storeData[k] = v
-    }
+    const storeKeys = [
+      'apiKey', 'apiEndpoint', 'providers', 'modelAssignments', 'customModels', 'mainModel',
+      'temperature', 'maxTokens', 'reasoningValue', 'agentSettings', 'agentPermissions', 'projectPermissions', 'chatApprovalAllowlist', 'integrations',
+      'voiceId', 'embeddingModel',
+      'imageProviderId', 'imageModelId', 'imageDefaultSize', 'imageDefaultQuality',
+      'contextSettings',
+      'customToolsEnabled', 'disabledTools',
+    ]
+    // Каждый store.get заново читает и разбирает JSON. В worker передаём
+    // только прежний список ключей, не весь файл настроек.
+    const storeData = snapshotStoreKeys(store, storeKeys)
 
     // ── Per-chat модель + уровень мышления ────────────────────────────────────
     // Если у чата задана своя модель (chats.model_id/model_provider) —
@@ -241,7 +244,7 @@ async function runChatSendScoped(
     const mainAssignment = (storeData.modelAssignments as Array<{ role: string; modelId: string; providerId: string }> | undefined)
       ?.find(a => a.role === 'main')
     const modelId = mainAssignment?.modelId || (storeData.mainModel as string | undefined) || DEFAULT_SETTINGS.mainModel
-    const identityQuestion = !params.attachments?.length && !userMsg.replyTo?.length && !params.slashCommand
+    const identityQuestion = !params.resumePersistence && !params.attachments?.length && !userMsg.replyTo?.length && !params.slashCommand
       && !params.orchestrationRun && !params.orchestrationResume && !params.oneShotSkill
       && !params.oneShotAllowedTools && !params.oneShotMode && !params.imageMode && !params.planningMode
       ? modelIdentityQuestion(params.content) : undefined
@@ -258,7 +261,7 @@ async function runChatSendScoped(
     let currentWorkingMemory = ''
     let storedSummary = ''
     const memorySettings = getMemorySettings()
-    const chatMemoryEnabled = !localModelAnswer && getContextPreferences(dbChatId).sources.memory
+    const chatMemoryEnabled = !recoveryRun && !localModelAnswer && getContextPreferences(dbChatId).sources.memory
     const memoryAllowed = chatMemoryEnabled && !params.incognito
     if (chatMemoryEnabled && memorySettings.enabled && memorySettings.chat && (!params.incognito || params.sideChatParentId)) {
       try { currentWorkingMemory = getWorkingMemory(dbChatId) } catch { /* ok */ }
@@ -270,12 +273,13 @@ async function runChatSendScoped(
     // а saveMessage происходит только сейчас. Без этого БД (сортировка по
     // created_at ASC) поставит user2/user3 перед assistant1 — порядок
     // диалога сломается при перезаходе в чат.
-    userMsg.createdAt = Date.now()
-    if (!params.incognito) {
-      saveMessage(userMsg)
-    }
-    if (!params.incognito && getDelegatedRequest(params.chatId, assistantMsgId)) {
-      win?.webContents.send('chat:delegated-message', { message: slimMessageForUI(userMsg) })
+    if (!recoveryRun) {
+      userMsg.content = params.displayContent ?? params.content
+      userMsg.createdAt = Date.now()
+      if (!params.incognito) saveMessage(userMsg)
+      if (!params.incognito && getDelegatedRequest(params.chatId, assistantMsgId)) {
+        win?.webContents.send('chat:delegated-message', { message: slimMessageForUI(userMsg) })
+      }
     }
 
     // ── Очистка осиротевших файлов черновика ──────────────────────────────
@@ -284,7 +288,7 @@ async function runChatSendScoped(
     // ещё не в БД) передаём как extraKeepPaths. Раньше очистку вызывал
     // renderer ДО chat:send — из-за FIFO в IPC файл свежей отправки
     // удалялся до сохранения сообщения, и вложения «не доходили» до модели.
-    if (!params.incognito) {
+    if (!params.incognito && !recoveryRun) {
       const pending = pendingAttachmentPaths.get(params.chatId)
       if (pending) {
         for (const a of (params.attachments ?? [])) {
@@ -352,12 +356,19 @@ async function runChatSendScoped(
     // Full history is retained for UI/export/undo, but AI only needs the live
     // tail after the latest compact divider. Preserve the original ASC order.
     const historyStarted = perfMark()
-    // Ephemeral side/incognito sends must use their caller-provided history;
-    // persistent sends query scoped DB history and exclude the user row saved above.
-    const liveMessages = localModelAnswer ? [] : params.incognito
+    // Один срез на фактическом старте, а не при постановке в очередь. До
+    // фильтрации запоминаем статистику для UI и автоимени: выключенная история
+    // не означает, что это первое сообщение (автоимя может быть платным).
+    const getMessagesAfterLatestCompactCached = (chatId: string, excludeId: string) => {
+      history = historyCache.getMessagesAfterLatestCompactCached(chatId, excludeId)
+      return history
+    }
+    const liveMessages = localModelAnswer || recoveryRun ? [] : params.incognito
       ? getLiveMessages(history)
       : filterContextHistory(params.chatId, getMessagesAfterLatestCompactCached(params.chatId, userMsg.id), userMsg.id)
     perfEvent('chat.history.load', perfMark() - historyStarted)
+    let toolCallsInHistory: number | undefined
+    const historyToolCalls = () => (toolCallsInHistory ??= countToolCalls(history))
     const rawHistory = buildContextHistory(liveMessages)
     // §secrets — маскируем tool-результаты в истории: шаги в БД хранят output
     // тулов, и до фикса onStep-маскировки туда попадали сырые значения секретов
@@ -545,7 +556,7 @@ async function runChatSendScoped(
 
     // Freeze prompt inputs once per run so estimate and worker startup use the
     // same snapshot even if settings/memory change between asynchronous phases.
-    const sendSystemPrompt = localModelAnswer || params.sideChatParentId
+    const sendSystemPrompt = localModelAnswer || recoveryRun || params.sideChatParentId
       ? undefined
       : await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill, undefined,
         !!params.imageMode || params.slashCommand?.name === 'image' || getChatModes(dbChatId).imageMode)
@@ -613,7 +624,7 @@ async function runChatSendScoped(
         run.uiTokenBuf = ''
         // Plugins: message:delta (троттлинг 250мс внутри менеджера,
         // подписавшимся плагинам). Инкогнито не утекает.
-        if (!isIncognitoRun) {
+if (!recoveryRun && !isIncognitoRun) {
           try { getPluginManager().emitMessageDelta(run.chatId, text) } catch { /* ignore */ }
         }
       }
@@ -811,7 +822,7 @@ async function runChatSendScoped(
       } else {
         deleteStreamingBuffer(assistantMsgId)
       }
-      if (!params.incognito && !localModelAnswer) {
+        if (!params.incognito && !recoveryRun && !localModelAnswer) {
         // Fast-path: regex-извлечение для явного «запомни X» / «меня зовут X»
         // (мгновенно, без LLM). Фаза 3 добавляет LLM-extract на idle/compaction.
         const facts = extractMemoriesFromConversation(params.content, fullText)
@@ -851,14 +862,14 @@ async function runChatSendScoped(
       // сгенерировалось (fast-модель лежала / сеть) — ретрай на следующих
       // сообщениях, пока титул остаётся дефолтным. Ручной rename снимает
       // ретрай (титул перестаёт быть DEFAULT_CHAT_TITLE).
-      if (!params.incognito && !localModelAnswer && (history.length === 0 || isChatTitleDefault(params.chatId))) {
+      if (!params.incognito && !recoveryRun && !localModelAnswer && (history.length === 0 || isChatTitleDefault(params.chatId))) {
         autoNameChat(params.chatId, params.content, store, win)
       }
 
       // === Checkpoint/rewind: снимаем точку отката для этого turn'а ===
       // На каждый user prompt безусловно (даже без правок файлов) — позволяет
       // откатить чисто диалог. file_snapshots пишем только если есть правки.
-      if (!params.incognito) {
+      if (!params.incognito && !recoveryRun) {
         try {
           // §rollback-live — при Stop/краше воркера финальный fileSnapshots не
           // приходит: берём накопленный по ходу рана буфер (иначе чекпоинт
@@ -902,7 +913,7 @@ async function runChatSendScoped(
       emitRunStatus(win, params.chatId, 'done', assistantMsgId)
 
       // Plugins: agent:status 'finished' + chat:completed (подписавшимся).
-      if (!params.incognito) {
+      if (!params.incognito && !recoveryRun) {
         try {
           getPluginManager().emitAgentStatus(params.chatId, 'finished')
           getPluginManager().emitChatCompleted(params.chatId)
@@ -977,19 +988,19 @@ async function runChatSendScoped(
     const isIncognitoRun = !!params.incognito
     let mcpProjectId: string | undefined
     try {
-      const mgr = getMcpManager()
+      const mgr = recoveryRun ? undefined : getMcpManager()
       // projectId для scope-фильтрации MCP-серверов
-      if (chatWorkdir) {
+      if (mgr && chatWorkdir) {
         const found = getAllProjects().find(p => p.workdir === chatWorkdir)
         mcpProjectId = found?.id
       }
-      mcpTools = mgr.getActiveToolsForChat({
+      mcpTools = mgr?.getActiveToolsForChat({
         projectWorkdir: chatWorkdir,
         projectId: mcpProjectId,
         isIncognito: isIncognitoRun,
-      })
+      }) ?? []
       // Approval map: для каждого активного тула — требует ли подтверждение.
-      if (mcpTools.length) {
+      if (mgr && mcpTools.length) {
         const configs = new Map(mgr.getAllServers({ projectWorkdir: chatWorkdir, projectId: mcpProjectId }).map(c => [c.id, c]))
         for (const tool of mcpTools) {
           const config = configs.get(tool.serverId)
@@ -1007,7 +1018,7 @@ async function runChatSendScoped(
     // Approval map: тулы плагинов с requiresApproval:true требуют подтверждения.
     const pluginApprovalMap: Record<string, boolean> = {}
     try {
-      pluginTools = getPluginManager().getActiveToolsForChat({
+      pluginTools = recoveryRun ? [] : getPluginManager().getActiveToolsForChat({
         projectWorkdir: chatWorkdir,
         projectId: (() => {
           if (!chatWorkdir) return undefined
@@ -1045,9 +1056,7 @@ async function runChatSendScoped(
     // построения истории — для маскировки tool-результатов) и переиспользуется
     // здесь для workerData.
 
-    const wasDelegatedCancelled = cancelledDelegatedStarts.delete(assistantMsgId)
-    const wasRegularCancelled = cancelledRegularStarts.delete(assistantMsgId)
-    if (wasDelegatedCancelled || wasRegularCancelled) throw new Error('Request cancelled during preparation')
+    if (hasRunCancellation(assistantMsgId)) throw new Error(CANCELLED_DURING_PREPARATION)
     // ── Мини-агенты: снапшот настроек и briefing-continuity на старте воркера ──
     // Настройки передаём в workerData, чтобы глобальный Off действовал с ПЕРВОГО
     // раунда: attachAssistants() при выключенных мини-агентах вообще не шлёт
@@ -1057,9 +1066,25 @@ async function runChatSendScoped(
     // репозитория/изменённые файлы не менялись
     // (src/main/assistants/gitBriefingCache.ts). Воркер git больше не спавнит.
     // Within(...) — с бюджетом ожидания: старт чата не блокируется на git.
-    const briefingContinuity = !localModelAnswer && assistantsSettingsSnapshot.enabled && assistantsSettingsSnapshot.briefingEnabled
-      ? await getBriefingContinuityWithin(chatWorkdir)
-      : ''
+    const [briefingContinuity, gatewayTokenResult, codexToken] = await Promise.all([
+      !localModelAnswer && !recoveryRun && assistantsSettingsSnapshot.enabled && assistantsSettingsSnapshot.briefingEnabled
+        ? getBriefingContinuityWithin(chatWorkdir)
+        : Promise.resolve(''),
+      getGatewayAuthToken().catch(() => getAccessToken()),
+      getCodexAccessToken().catch(() => null),
+    ])
+    const gatewayToken = gatewayTokenResult
+    const codexAccountId = getCodexAccountId()
+    if (hasRunCancellation(assistantMsgId)) throw new Error(CANCELLED_DURING_PREPARATION)
+    const resume = params.resumePersistence
+    if (resume) {
+      await assertPersistenceTaskCurrent(app.getPath('userData'), userMsg, resume, getAssistantsSettings().persistenceMode)
+      if (hasRunCancellation(assistantMsgId)) throw new Error(CANCELLED_DURING_PREPARATION)
+    }
+    const workerAssistantsSettings = recoveryRun ? getAssistantsSettings() : assistantsSettingsSnapshot
+    if (recoveryRun && (!workerAssistantsSettings.enabled || !workerAssistantsSettings.persistenceMode?.enabled)) {
+      throw new Error('Возобновление Persistence Mode недоступно.')
+    }
     const worker = new Worker(workerPath, {
       workerData: {
         storeData,
@@ -1084,18 +1109,26 @@ async function runChatSendScoped(
         contextCalibration: exportCalibration(),
         // Свежий токен с авто-refresh: воркер не может рефрешить сам
         // (electron-store/tokenStore в worker_threads недоступны).
-        gatewayToken: await getGatewayAuthToken().catch(() => getAccessToken()),
+        gatewayToken,
         // ChatGPT-подписка (Codex): worker не умеет читать codexAuth
         // (electron-store + safeStorage живут в main), поэтому передаём токен
         // и account id снапшотом; refresh идёт round-trip'ом 'codex_token_refresh'.
-        codexToken: await getCodexAccessToken().catch(() => null),
-        codexAccountId: getCodexAccountId(),
+        codexToken,
+        codexAccountId,
         fileCacheSnapshot: getFileCacheSnapshot(params.chatId),
         workdir: chatWorkdir,
         // userData path — для fallback-поиска картинок-вложений в
         // draft-attachments, когда AI вызывает analyze_image с именем
         // файла-вложения (без полного пути).
         userDataPath: app.getPath('userData'),
+        taskGeneration: params.resumePersistence?.taskGeneration ?? (
+          assistantsSettingsSnapshot.enabled && assistantsSettingsSnapshot.persistenceMode?.enabled
+          && !params.incognito && !params.sideChatParentId && !getDelegatedRequest(params.chatId, assistantMsgId)
+          && !effectivePlanningMode && !effectiveAskMode && !params.imageMode && !getChatModes(params.chatId).imageMode
+          && !params.orchestrationRun && !params.slashCommand && !params.oneShotMode && !params.oneShotSkill
+          && !params.oneShotAllowedTools?.length && !userMsg.replyTo?.length && !userMsg.attachments?.length
+          && userMsg.content === params.content ? userMsg.id : undefined),
+        persistenceCheckpointId: params.resumePersistence?.checkpointId,
         verificationCommand,
         projectId: chatProjectId,
         mcpTools,
@@ -1107,7 +1140,7 @@ async function runChatSendScoped(
         // тулов и обратной маскировки значений в результатах.
         secretValues: secretValuesMap,
         // Мини-агенты: применяются воркером ДО первого раунда (см. ai-worker).
-        assistantsSettings: assistantsSettingsSnapshot,
+        assistantsSettings: workerAssistantsSettings,
         briefingContinuity,
         // §orchestration — замороженный снапшот ролей (planner/executor/reviewer).
         // undefined → воркер работает как обычно (ни фаз, ни инструкций).
@@ -1132,7 +1165,7 @@ async function runChatSendScoped(
     })
     run.worker = worker
     activeRuns.set(params.chatId, run)
-    if (!localModelAnswer) {
+    if (!localModelAnswer && !recoveryRun) {
       attachAssistants(params.chatId, worker, {
         projectWorkdir: chatWorkdir, projectId: chatProjectId, incognito: !!params.incognito, memoryAllowed,
       })
@@ -1140,9 +1173,8 @@ async function runChatSendScoped(
     }
     updateForegroundBusy()
 
-    // Plugins: хук chat:message — fire-and-forget, не блокирует чат.
-    // Инкогнито-чаты не отправляются плагинам (приватность).
-    if (!isIncognitoRun) {
+    // Plugins: publish new chat messages, never replay the original user event on recovery.
+    if (!isIncognitoRun && !recoveryRun) {
       try {
         getPluginManager().emitChatMessage(params.chatId, params.content ?? '', {
           role: 'user',
@@ -2514,7 +2546,7 @@ async function runChatSendScoped(
               scope: workerUsage.scope,
               compressed: contextCompressed,
               historyMessages: history.length,
-              toolCallsCount: countToolCalls(history),
+              toolCallsCount: historyToolCalls(),
               pricing: workerUsage.pricing ?? null,
               estimatedCostCents: workerUsage.estimatedCostCents ?? null,
               providerId: workerUsage.providerId,
@@ -2528,7 +2560,7 @@ async function runChatSendScoped(
         case 'done':
           // W1 feedback: реально вызванные тулы/скиллы рана (из шагов) —
           // точный сигнал для весов возможностей watcher'а.
-          {
+          if (!recoveryRun) {
             const runSteps = ((msg.collectedSteps as Array<Record<string, unknown>> | undefined) ?? run.bufferedSteps) as Array<Record<string, unknown>>
             const invokedTools: string[] = []
             const invokedSkills: string[] = []
@@ -2627,6 +2659,10 @@ async function runChatSendScoped(
             }
             if (!params.incognito) saveMessage(errorAssistantMsg)
             run.doneSent = true
+            if (run.streamCheckpointTimer) {
+              clearInterval(run.streamCheckpointTimer)
+              run.streamCheckpointTimer = null
+            }
             // Clean up request-scoped cancellation markers
             cancelledRegularStarts.delete(assistantMsgId)
             cancelledDelegatedStarts.delete(assistantMsgId)
@@ -2668,6 +2704,10 @@ async function runChatSendScoped(
       console.log('[chat.ipc] Worker CRASH: %s', err.message)
       log('[Worker] CRASH chatId=%s: %s', params.chatId, err.message)
       console.error('[Worker] CRASH:', err)
+      if (run.streamCheckpointTimer) {
+        clearInterval(run.streamCheckpointTimer)
+        run.streamCheckpointTimer = null
+      }
       sendDone(run.bufferedText, run.bufferedThinking, run.bufferedThinkingMs, run.bufferedSteps, buildFinalIters(run), run.bufferedTodo, undefined, undefined, 'error')
       emitRunStatus(win, params.chatId, 'error', assistantMsgId, err.message)
       win?.webContents.send(IPC_EVENTS.CHAT_STREAM_ERROR, {
@@ -2716,9 +2756,12 @@ async function runChatSendScoped(
 ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}`
       : undefined
 
-    let sideToolSchemas = getToolSchemas({
-      customToolsEnabled: store.get('customToolsEnabled', false) === true,
-      disabledTools: store.get('disabledTools', []) as string[],
+    // За время подготовки права могли измениться. Читаем настройки инструментов
+    // заново перед отправкой, одним снимком для схем и их оценки.
+    const toolPrefs = snapshotStoreKeys(store, ['customToolsEnabled', 'disabledTools'])
+    const toolSettings = getToolSettings({ get: (key, fallback) => toolPrefs[key] ?? fallback })
+    let sideToolSchemas = recoveryRun ? [] : getToolSchemas({
+      ...toolSettings,
       planningMode: effectivePlanningMode,
       askMode: effectiveAskMode,
       imageMode: !!params.imageMode || params.slashCommand?.name === 'image' || getChatModes(params.chatId).imageMode,
@@ -2761,12 +2804,13 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
 
     const systemPrompt = sideSystemPrompt ?? sendSystemPrompt ?? ''
 
-    // Final check: cancellation or premature completion during async preparation
-    const wasCancelled = cancelledDelegatedStarts.delete(assistantMsgId) || cancelledRegularStarts.delete(assistantMsgId)
-    if (wasCancelled || run.doneSent) {
+    // Final check: cancellation or premature completion during async preparation.
+    // Keep the cancellation marker for failRunCleanup, which emits the proper
+    // terminal `cancelled` status and releases this chat's slot exactly once.
+    if (hasRunCancellation(assistantMsgId) || run.doneSent) {
       disposeBrowserWorkerBroker(worker)
       void worker.terminate()
-      if (wasCancelled) throw new Error('Request cancelled during preparation')
+      if (hasRunCancellation(assistantMsgId)) throw new Error(CANCELLED_DURING_PREPARATION)
       return { userMsg, assistantMsgId }
     }
     // Goal runtime transport is scoped to this worker/run; no new UI send or IPC handler.
@@ -2810,7 +2854,7 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
         broadcastGoal(params.chatId, saved)
       }
     })
-    if (ctxSettings.tokenCounterEnabled) {
+    if (!recoveryRun && ctxSettings.tokenCounterEnabled) {
       // Калибровка привязана к паре provider:model. Ключ передаём явно: в main
       // параллельно живут разные чаты с разными моделями.
       setCalibrationModel(mainAssignment?.providerId ?? '', mainAssignment?.modelId ?? '')
@@ -2823,7 +2867,7 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
         ? filterSchemasForPhase(sideToolSchemas, orchestrationRun.resume ? 'executing' : 'planning')
         : sideToolSchemas
       const requestSchemas = initialMcpSchemas(initialPermittedSchemas, estimatedHistory,
-        ctxSettings.deferredMcpTools !== false && !isToolDisabled('discover_mcp_tools', getToolSettings(store)))
+        ctxSettings.deferredMcpTools !== false && !isToolDisabled('discover_mcp_tools', toolSettings))
       const requestSnapshot = computeRequestContextSnapshot([
         { role: 'system', content: systemPrompt ?? '' },
         ...estimatedHistory,
@@ -2838,7 +2882,7 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
           scope: 'next_request',
           compressed: contextCompressed,
           historyMessages: estimatedHistory.length,
-          toolCallsCount: countToolCalls(history),
+          toolCallsCount: historyToolCalls(),
         }),
         ...getChatCost(params.chatId),
       })
@@ -2926,6 +2970,7 @@ export async function chatSendHandler(store: Store, mainWindow: IpcMainWindow, p
     incognito?: boolean
     userMsgId?: string
     assistantMsgId?: string
+    resumePersistence?: PersistenceResumeRequest
     planningMode?: boolean
     askMode?: boolean
     imageMode?: boolean
@@ -2962,6 +3007,34 @@ export async function chatSendHandler(store: Store, mainWindow: IpcMainWindow, p
     orchestrationResume?: unknown
   }): Promise<{ userMsg: Message; assistantMsgId: string; queued?: boolean }> {
     const win = mainWindow.getWindow()
+    let recoveredTask: Message | undefined
+    if (params.resumePersistence !== undefined) {
+      const request = params.resumePersistence
+      const settings = getAssistantsSettings()
+      if (!request || typeof request.checkpointId !== 'string' || typeof request.taskGeneration !== 'string'
+        || !request.checkpointId || request.checkpointId.length > 200 || !request.taskGeneration || request.taskGeneration.length > 200
+        || typeof params.chatId !== 'string' || !params.chatId || params.chatId.length > 200
+        || !settings.enabled || !settings.persistenceMode?.enabled || params.incognito || params.sideChatParentId) {
+        throw new Error('Возобновление Persistence Mode недоступно.')
+      }
+      const recovery = await getPersistenceRecovery(app.getPath('userData'), params.chatId, settings.persistenceMode)
+      const currentSettings = getAssistantsSettings()
+      if (!recovery || !recovery.info.resume || recovery.info.resume.checkpointId !== request.checkpointId
+        || recovery.info.resume.taskGeneration !== request.taskGeneration || !currentSettings.enabled
+        || !currentSettings.persistenceMode?.enabled || persistenceChatBusy(params.chatId)) {
+        throw new Error(recovery?.info.reason ?? 'Сохранённый черновик отсутствует или checkpoint устарел.')
+      }
+      const recoveryChat = getDB().prepare('SELECT mode, is_incognito FROM chats WHERE id = ?').get(params.chatId) as
+        { mode: string; is_incognito: number } | undefined
+      const recoveryModes = getChatModes(params.chatId)
+      const recoveryGoal = getChatGoal(params.chatId)
+      if (!recoveryChat || recoveryChat.mode !== 'code' || recoveryChat.is_incognito || recoveryModes.askMode
+        || recoveryModes.planningMode || recoveryModes.imageMode || recoveryGoal?.status === 'running' || recoveryGoal?.status === 'paused') {
+        throw new Error('Возобновление доступно только в обычном режиме агента.')
+      }
+      recoveredTask = recovery.userMessage
+      params = { chatId: params.chatId, content: recoveredTask.content, resumePersistence: request }
+    }
 
     // Фаза 3: сбрасываем idle-extraction timer — пользователь снова активен.
     if (!params.incognito) cancelIdleExtraction(params.chatId)
@@ -3012,8 +3085,7 @@ export async function chatSendHandler(store: Store, mainWindow: IpcMainWindow, p
     }
 
     const attachments = params.attachments ?? []
-
-    const userMsg: Message = {
+    const userMsg: Message = recoveredTask ?? {
       id: params.userMsgId ?? uuid(),
       chatId: params.chatId,
       role: 'user',
@@ -3027,7 +3099,6 @@ export async function chatSendHandler(store: Store, mainWindow: IpcMainWindow, p
       attachments: attachments.length > 0 ? attachments : undefined,
       replyTo: params.replyTo,
     }
-    const history = params.incognito ? [] : getMessagesAfterLatestCompactCached(params.chatId, userMsg.id)
     const assistantMsgId = params.assistantMsgId ?? uuid()
 
     // Регистрируем пути вложений этой отправки как pending — защита от
@@ -3067,10 +3138,7 @@ export async function chatSendHandler(store: Store, mainWindow: IpcMainWindow, p
       log('[chat:send] chatId=%s уже работает (или идёт сжатие) — ставим в очередь', params.chatId)
       emitRunStatus(win, params.chatId, 'queued', assistantMsgId)
       const queued: QueuedSend = {
-        // Read history when the queued task actually starts: it must see the
-        // previous answer, which did not exist at enqueue time.
-        run: async () => { await runChatSend(store, params, win, chatMode, agentSettings, userMsg,
-          params.incognito ? [] : getMessagesAfterLatestCompactCached(params.chatId, userMsg.id), assistantMsgId) },
+        run: async () => { await runChatSend(store, params, win, chatMode, agentSettings, userMsg, [], assistantMsgId) },
         meta,
       }
       const q = chatQueues.get(params.chatId) ?? []
@@ -3101,14 +3169,14 @@ export async function chatSendHandler(store: Store, mainWindow: IpcMainWindow, p
     // результат немедленно, чтобы renderer вызвал addMessage(userMsg) +
     // initChatSend(chatId) и показал live-пузырь с прогрессом обработки
     // вложений. Без этого пользователь видит пустой чат всё время обработки.
-    void runChatSend(store, params, win, chatMode, agentSettings, userMsg, history, assistantMsgId)
+    void runChatSend(store, params, win, chatMode, agentSettings, userMsg, [], assistantMsgId)
       .catch((e) => failRunCleanup(win, params.chatId, assistantMsgId, e))
 
     // Git Sync — не входит в критический путь отправки. Сначала chat:send
     // возвращает результат и запускает AI-run, затем в следующем event-loop
     // тике фоном проверяем только репозиторий этого чата. Ошибка/таймаут Git
     // не влияет на текущий запрос и не останавливает его.
-    if (!params.incognito) {
+    if (!params.incognito && !recoveredTask) {
       setImmediate(() => {
         try {
           const workdir = getChatWorkdirContext(params.chatId).workdir

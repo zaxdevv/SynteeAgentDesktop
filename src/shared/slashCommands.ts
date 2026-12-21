@@ -418,10 +418,10 @@ Do not launch sub-agents unnecessarily and do not duplicate work between them.`,
  * Для поиска по кастомным командам используйте parseSlashCommandWithCustom.
  */
 export function parseSlashCommand(text: string): { command: SlashCommand; args: string } | null {
-  if (!text.startsWith('/')) return null
-  const spaceIdx = text.indexOf(' ')
-  const name = (spaceIdx === -1 ? text.slice(1) : text.slice(1, spaceIdx)).toLowerCase()
-  const args = spaceIdx === -1 ? '' : text.slice(spaceIdx + 1).trim()
+  const match = /^\/(\S+)(?:[ \t]+([^\r\n]*))?$/.exec(text)
+  if (!match) return null
+  const name = match[1].toLowerCase()
+  const args = (match[2] ?? '').trim()
   const command = SLASH_COMMANDS.find(c => c.name === name)
   if (!command) return null
   return { command, args }
@@ -435,14 +435,14 @@ export function parseSlashCommandWithCustom(
   text: string,
   customCommands: SlashCommand[],
 ): { command: SlashCommand; args: string } | null {
-  if (!text.startsWith('/')) return null
-  const spaceIdx = text.indexOf(' ')
-  const name = (spaceIdx === -1 ? text.slice(1) : text.slice(1, spaceIdx)).toLowerCase()
-  const args = spaceIdx === -1 ? '' : text.slice(spaceIdx + 1).trim()
+  const match = /^\/(\S+)(?:[ \t]+([^\r\n]*))?$/.exec(text)
+  if (!match) return null
+  const name = match[1].toLowerCase()
+  const args = (match[2] ?? '').trim()
   // Сначала builtin — они имеют приоритет (нельзя перекрыть /clear и т.д.).
-  const builtin = SLASH_COMMANDS.find(c => c.name === name)
+  const builtin = SLASH_COMMANDS.find(c => c.name.toLowerCase() === name)
   if (builtin) return { command: builtin, args }
-  const custom = customCommands.find(c => c.name === name)
+  const custom = customCommands.find(c => c.name.toLowerCase() === name)
   if (custom) return { command: custom, args }
   return null
 }
@@ -454,19 +454,29 @@ export function parseSlashCommandWithCustom(
 export function filterCommands(query: string, customCommands: SlashCommand[] = []): SlashCommand[] {
   if (!query.startsWith('/')) return []
   const q = query.slice(1).toLowerCase()
-  if (q.includes(' ')) return []
+  if (/\s/.test(q)) return []
   const all = [...SLASH_COMMANDS, ...customCommands]
-  // Dedup по name — builtin имеет приоритет (он первый в массиве).
+  // Dedup без учёта регистра — builtin имеет приоритет (он первый в массиве).
   const seen = new Set<string>()
-  const result: SlashCommand[] = []
+  const matches: Array<{ command: SlashCommand; rank: number }> = []
   for (const cmd of all) {
-    if (seen.has(cmd.name)) continue
-    if (cmd.name.startsWith(q)) {
-      seen.add(cmd.name)
-      result.push(cmd)
+    const name = cmd.name.toLowerCase()
+    if (seen.has(name)) continue
+    seen.add(name)
+    if (!q) matches.push({ command: cmd, rank: 2 })
+    else if (name === q) matches.push({ command: cmd, rank: 0 })
+    else if (name.startsWith(q)) matches.push({ command: cmd, rank: 1 })
+    else if (name.includes(q)) matches.push({ command: cmd, rank: 2 })
+    else {
+      // Поддерживаем быстрый посимвольный поиск: /gpl найдёт /goal-pause.
+      let qi = 0
+      for (const ch of name) if (ch === q[qi]) qi++
+      if (qi === q.length) matches.push({ command: cmd, rank: 2 })
     }
   }
-  return result
+  return matches
+    .sort((a, b) => a.rank - b.rank)
+    .map(({ command }) => command)
 }
 
 /**
@@ -549,7 +559,8 @@ export function resolveSlashContext(text: string, customCommands: SlashCommand[]
   if (!m) return null
   const name = m[1].toLowerCase()
   // Builtin имеет приоритет (как в parseSlashCommandWithCustom).
-  const command = SLASH_COMMANDS.find(c => c.name === name) ?? customCommands.find(c => c.name === name)
+  const command = SLASH_COMMANDS.find(c => c.name.toLowerCase() === name)
+    ?? customCommands.find(c => c.name.toLowerCase() === name)
   if (!command) return null
   const after = text.slice(m[0].length)
   const endsWithSpace = /\s$/.test(after)

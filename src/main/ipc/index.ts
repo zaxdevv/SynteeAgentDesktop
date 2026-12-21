@@ -4,6 +4,10 @@ import { app } from 'electron'
 import { promises as fs } from 'fs'
 import type Store from 'electron-store'
 import { DEFAULT_TOOL_SETTINGS, normalizeDisabledTools } from '../../shared/toolSettings'
+import {
+  DELEGATED_CONCURRENCY_SETTING, DELEGATED_CONCURRENCY_MIN, DELEGATED_CONCURRENCY_MAX,
+  isValidDelegatedConcurrency, normalizeDelegatedConcurrency,
+} from '../../shared/delegatedChatsSettings'
 import { getActivityManager } from '../managers/ActivityManager'
 import { getPluginManager } from '../../core/plugins/pluginManager'
 import type { MainWindow } from '../windows/MainWindow'
@@ -96,8 +100,13 @@ async function applyAutostart(enabled: boolean): Promise<void> {
 }
 
 function registerSettingsIPC({ store, hotkeyManager }: IPCContext): void {
-  ipcMain.handle('settings:get', (_, key: string) => store.get(key, DEFAULT_TOOL_SETTINGS[key as keyof typeof DEFAULT_TOOL_SETTINGS]))
+  ipcMain.handle('settings:get', (_, key: string) => key === DELEGATED_CONCURRENCY_SETTING
+    ? normalizeDelegatedConcurrency(store.get(key))
+    : store.get(key, DEFAULT_TOOL_SETTINGS[key as keyof typeof DEFAULT_TOOL_SETTINGS]))
   ipcMain.handle('settings:set', async (_, key: string, value: unknown) => {
+    if (key === DELEGATED_CONCURRENCY_SETTING && !isValidDelegatedConcurrency(value)) {
+      throw new Error(`Количество одновременных чатов должно быть целым числом от ${DELEGATED_CONCURRENCY_MIN} до ${DELEGATED_CONCURRENCY_MAX}`)
+    }
     if (key === 'autostart') await applyAutostart(value === true)
     if (key === 'customToolsEnabled') value = value === true
     if (key === 'disabledTools') value = normalizeDisabledTools(value)
@@ -131,7 +140,11 @@ function registerSettingsIPC({ store, hotkeyManager }: IPCContext): void {
       onMemorySettingsChanged()
     }
   })
-  ipcMain.handle('settings:getAll', () => ({ ...DEFAULT_TOOL_SETTINGS, ...store.store }))
+  ipcMain.handle('settings:getAll', () => {
+    const settings = store.store
+    return { ...DEFAULT_TOOL_SETTINGS, ...settings,
+      [DELEGATED_CONCURRENCY_SETTING]: normalizeDelegatedConcurrency(settings[DELEGATED_CONCURRENCY_SETTING]) }
+  })
   // Читаем состояние автозапуска из ОС при открытии настроек.
   ipcMain.handle('settings:autostartStatus', () => getAutostartState())
   ipcMain.handle('settings:reset', () => { store.clear(); return true })

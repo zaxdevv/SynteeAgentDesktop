@@ -21,6 +21,7 @@ interface ChatInputMenusProps {
   argPrefix?: string
   boxRef: React.RefObject<HTMLElement | null>
   onSelectCommand: (cmd: SlashCommand) => void
+  onHoverSlash?: (index: number) => void
   onCloseSlash: () => void
   onSelectMention: (item: MentionItem) => void
   onCloseMention: () => void
@@ -51,6 +52,7 @@ export function ChatInputMenus({
   argPrefix,
   boxRef,
   onSelectCommand,
+  onHoverSlash,
   onCloseSlash,
   onSelectMention,
   onCloseMention,
@@ -70,6 +72,7 @@ export function ChatInputMenus({
         query={slashQuery}
         anchorRef={anchor}
         onSelect={onSelectCommand}
+        onHover={onHoverSlash}
         onClose={onCloseSlash}
       />
 

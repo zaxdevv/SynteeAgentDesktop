@@ -30,8 +30,8 @@
   border-radius: 11px;
   border: 1px solid var(--border);
   background: var(--bg-tertiary);
-  color: var(--text-muted);
-  font-size: 10px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -43,11 +43,9 @@
   color: var(--text-primary);
 }
 .model-filter-pill--active {
-  background: var(--accent-bg);
-  border-color: var(--accent);
-  color: var(--accent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent),
-              0 0 10px color-mix(in srgb, var(--accent) 22%, transparent);
+  background: var(--accent-subtle);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--text-primary);
 }
 
 /* Иконочная пилюля capability — квадратная, подпись в тултипе */
@@ -80,58 +78,8 @@
 /* Счётчик «N из M» — только когда фильтры активны */
 .model-filter-count {
   margin-left: auto;
-  font-size: 9.5px;
+  font-size: var(--font-size-xs);
   font-weight: 500;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   white-space: nowrap;
-}
-
-/* Кнопка-воронка в строке поиска (рендерится родителем, стили тут — общие) */
-.model-filter-toggle {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background 0.14s, color 0.14s;
-}
-.model-filter-toggle:hover {
-  background: color-mix(in srgb, var(--text-secondary) 10%, transparent);
-  color: var(--text-primary);
-}
-.model-filter-toggle--open {
-  color: var(--accent);
-  background: var(--accent-subtle);
-}
-
-/* Точка-индикатор активных фильтров на воронке */
-.model-filter-toggle-dot {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 5px color-mix(in srgb, var(--accent) 70%, transparent);
-}
-
-/* Бейдж бесплатной модели в строках списка (оба пикера) */
-.model-free-badge {
-  font-size: 8px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  padding: 1px 4px;
-  border-radius: 4px;
-  flex-shrink: 0;
-  color: #4ade80;
-  background: color-mix(in srgb, #4ade80 14%, transparent);
-  border: 1px solid color-mix(in srgb, #4ade80 35%, transparent);
 }

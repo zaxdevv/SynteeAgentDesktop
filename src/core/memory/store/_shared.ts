@@ -7,6 +7,8 @@
  *   - внутренние хелперы (embedText, rowToItem, invalidateIdfCache, ensureMemoryIdf)
  */
 
+import { readFileSync, statSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { getDB } from '../../db/handle'
 import {
   getEmbedder,
@@ -73,6 +75,8 @@ export interface SearchMemoryParams {
   /** 'global' | 'project' | 'all' (default: 'all' = global + текущий проект) */
   scope?: MemoryScope | 'all'
   projectId?: string // для scope='project' или 'all'
+  chatId?: string // exact chat, never a sibling or a fork
+  branch?: string // exact Git branch; absent HEAD does not match branch-only notes
   limit?: number // default: 8 (для memory_items)
   minScore?: number // default: 0.01
   /**
@@ -86,6 +90,48 @@ export interface SearchMemoryParams {
   sources?: SearchSourceName[] | 'all'
   /** If true, search across ALL projects (not just current). Default: false. */
   crossProject?: boolean
+}
+
+/** A note with no branch is portable. Never infer a chat or a branch from
+ * the last active window: several requests can run in the same process. */
+export function memoryBranch(metadata?: Record<string, unknown> | null): string | undefined {
+  const name = metadata?.branch ?? metadata?.gitBranch
+  return typeof name === 'string' ? name.trim().replace(/^refs\/heads\//, '') || undefined : undefined
+}
+
+/** Read only small Git control files, including linked worktrees. No subprocess,
+ * no global cache: a checkout must take effect even when the chat stays open. */
+export function projectBranch(projectId?: string): string | undefined {
+  if (!projectId) return undefined
+  const project = getDB().prepare('SELECT workdir FROM projects WHERE id = ?').get(projectId) as { workdir?: string } | undefined
+  if (!project?.workdir) return undefined
+  let git = join(project.workdir, '.git')
+  try {
+    const entry = statSync(git)
+    if (entry.isFile() && entry.size < 4096) {
+      const target = /^gitdir: (.+)$/.exec(readFileSync(git, 'utf8').trim())?.[1]
+      if (!target) return undefined
+      git = resolve(project.workdir, target)
+    } else if (!entry.isDirectory()) return undefined
+    const head = join(git, 'HEAD')
+    const stat = statSync(head)
+    if (!stat.isFile() || stat.size > 4096) return undefined
+    return /^ref: refs\/heads\/(.+)$/.exec(readFileSync(head, 'utf8').trim())?.[1]
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') console.warn('[memory] Не удалось определить ветку проекта:', code)
+    return undefined
+  }
+}
+
+export function projectIdForChat(chatId?: string): string | undefined {
+  if (!chatId) return undefined
+  const row = getDB().prepare('SELECT project_id FROM chats WHERE id = ?').get(chatId) as { project_id: string | null } | undefined
+  return row?.project_id ?? undefined
+}
+
+export function isExplicitMemory(item: Pick<MemoryItem, 'source' | 'pinned'>): boolean {
+  return item.pinned || item.source === 'user_explicit' || item.source === 'user_manual'
 }
 
 export interface SearchResult {

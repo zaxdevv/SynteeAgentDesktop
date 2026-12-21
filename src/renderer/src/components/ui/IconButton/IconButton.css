@@ -1,33 +1,36 @@
 ﻿.icon-button {
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
   border: none;
   outline: none;
-  border-radius: 10px;
+  border-radius: var(--ui-control-radius);
   background: transparent;
   color: var(--text-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+  transition: background var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
 }
 
-.icon-button:hover {
-  background: var(--overlay-3);
+.icon-button:hover:not(:disabled) {
+  background: var(--ui-control-hover);
   color: var(--text-primary);
 }
 
 .icon-button:focus-visible {
-  box-shadow: 0 0 0 2px var(--overlay-4), 0 0 0 4px rgba(77,159,255,0.18);
+  outline: 2px solid var(--ui-focus-ring);
+  outline-offset: 2px;
+  box-shadow: none;
 }
 
 .icon-button--active {
-  background: rgba(77, 159, 255, 0.12);
+  background: var(--accent-subtle);
   color: var(--accent);
 }
 
-.icon-button--danger:hover {
-  background: rgba(255, 107, 107, 0.10);
-  color: #ff6b6b;
+.icon-button--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, #ff6b6b 12%, transparent);
+  color: #ff8585;
 }

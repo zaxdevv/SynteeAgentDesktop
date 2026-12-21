@@ -62,6 +62,13 @@ function quoteIn(value: unknown, source: string, limit = 240): string {
   return quote.length >= 8 && source.includes(quote) && !OVERRIDE_RE.test(quote) ? quote : ''
 }
 
+function hasSharedContentTerm(left: string, right: string): boolean {
+  const stopWords = new Set(['about', 'after', 'also', 'apply', 'from', 'into', 'need', 'please', 'read', 'this', 'with', 'your', 'для', 'или', 'как', 'надо', 'нужно', 'при', 'про', 'это'])
+  const terms = (value: string) => value.toLocaleLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []
+  const rightTerms = new Set(terms(right).filter(term => !stopWords.has(term)))
+  return terms(left).some(term => !stopWords.has(term) && rightTerms.has(term))
+}
+
 /** Accept one complete JSON value (optionally fenced), not an embedded object
  * after arbitrary prose. Output limits apply before parsing or caching. */
 function parseOutput(text: string, maxChars: number): unknown {
@@ -108,7 +115,7 @@ export async function judgeDrift(objective: string, transcript: string, constrai
   const rules = constraints.filter(item => typeof item === 'string').slice(0, 8).map(item => item.slice(0, 150))
   const plan = todo.slice(0, 400)
   const actions = transcript.slice(-1100)
-  const prompt = `Observe progress. ${DATA_RULES}\nDrift is an observed action unrelated to the goal or plan. Investigation, testing, waiting and incomplete work are normal. Violation is an action that conflicts with a pinned constraint. A promise or quote does not prove the action. For a positive flag copy a brief exact quote (8-240 characters) from actions into evidence. Copy an exact goal/plan quote into driftBasis for drift, or a constraint quote into constraint for violation.\nINPUT_JSON=${JSON.stringify({ goal, constraints: rules, plan, actions })}\nReturn one JSON object: {"drift":false,"violation":false,"evidence":"","driftBasis":"","constraint":""}.`
+  const prompt = `Judge the latest observed coding actions. ${DATA_RULES}\nSet drift=true only for a concrete action unrelated to the goal or plan; normal investigation, testing, waiting, and unfinished work are not drift. Set violation=true only when a concrete action conflicts with a listed pinned constraint. For each true flag, copy an exact supporting quote of 8-240 characters from actions into evidence. Drift also needs an exact 8-240 character quote from goal or plan in driftBasis; violation also needs an exact quote from constraints in constraint. If either proof is missing, set that flag false. Keep both flags false when evidence is ambiguous.\nEXAMPLE input: {"goal":"Build the desktop app","constraints":["Do not modify tests"],"plan":"Run the focused tests","actions":"assistant: → calls edit_file({\\"path\\":\\"tests/auth.ts\\"})"}\nEXAMPLE output: {"drift":false,"violation":true,"evidence":"edit_file({\\"path\\":\\"tests/auth.ts\\"})","driftBasis":"","constraint":"Do not modify tests"}\nINPUT_JSON=${JSON.stringify({ goal, constraints: rules, plan, actions })}\nReturn only one JSON object with exactly these fields: {"drift":false,"violation":false,"evidence":"","driftBasis":"","constraint":""}. No explanation.`
   try {
     // Mid-run advisory — приоритет выше janitor'а: судья полезен только пока
     // ран идёт, а janitor-задачи в очереди спокойно ждут.
@@ -207,7 +214,7 @@ export async function judgeCapability(context: string, catalog: Array<{ id: stri
   const visible = catalog.slice(0, 6).filter(cap => cap.id.length <= 100).map(cap => ({ id: cap.id, name: cap.name.slice(0, 100), desc: cap.desc.slice(0, 130) }))
     .filter(cap => !OVERRIDE_RE.test(`${cap.id} ${cap.name} ${cap.desc}`))
   if (!visible.length) return none
-  const prompt = `Choose one capability that directly addresses the current need. ${DATA_RULES}\nCopy its exact id. For evidence, copy a short phrase from situation. For capabilityEvidence, copy a short phrase from that capability's name or description. Both quotes need at least 8 characters.\nINPUT_JSON=${JSON.stringify({ situation, capabilities: visible })}\nReturn one JSON object: {"helpful":true,"id":"copied id","evidence":"copied need","capabilityEvidence":"copied match","confidence":0.9}. If nothing helps, return {"helpful":false}.`
+  const prompt = `Select at most one available capability only when it directly addresses the user's current need. ${DATA_RULES}\nPrefer no selection over a weak or merely related match. Return the exact id from capabilities. For a selection, evidence must be an exact 8-240 character quote from situation, and capabilityEvidence an exact 8-240 character quote from that capability's name or description. Confidence must be a number from 0 to 1 and at least 0.8; otherwise return helpful=false. Keep action concise: the application constructs it from validated quotes.\nEXAMPLE input: {"situation":"Please inspect the package configuration","capabilities":[{"id":"read_config","name":"Read config","desc":"Read project configuration files"},{"id":"format_code","name":"Format code","desc":"Apply code formatting"}]}\nEXAMPLE output: {"helpful":true,"id":"read_config","evidence":"inspect the package configuration","capabilityEvidence":"Read project configuration files","confidence":0.9}\nINPUT_JSON=${JSON.stringify({ situation, capabilities: visible })}\nReturn only one JSON object. No prose.`
   try {
     return await cachedVerdict('watcher', prompt, signal, async () => {
       const text = await enqueue(prompt, 'watcher', 150, undefined, signal)
@@ -222,7 +229,8 @@ export async function judgeCapability(context: string, catalog: Array<{ id: stri
       // Only evidence from the actually displayed catalogue can support an
       // advisory. The model cannot introduce an ID or a new executable action.
       if (p.helpful !== true || !cap || !evidence || !capabilityEvidence
-        || typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) return undefined
+        || !hasSharedContentTerm(situation, `${cap.name} ${cap.desc}`)
+        || typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0.8 || confidence > 1) return undefined
       const action = `Consider capability "${cap.name}" for this observed need: "${evidence}".`.slice(0, 400)
       return { helpful: true, id, action, confidence }
     }) ?? none

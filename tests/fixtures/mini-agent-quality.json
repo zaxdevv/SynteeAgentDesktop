@@ -1,0 +1,26 @@
+[
+  {
+    "id": "direct-capability-match",
+    "kind": "capability",
+    "situation": "Please inspect the package configuration",
+    "capability": { "id": "read_config", "name": "Read config", "desc": "Read project configuration files" },
+    "output": { "helpful": true, "id": "read_config", "evidence": "inspect the package configuration", "capabilityEvidence": "Read project configuration files", "confidence": 0.9 },
+    "selected": true
+  },
+  {
+    "id": "weak-capability-confidence",
+    "kind": "capability",
+    "situation": "Please inspect the package configuration",
+    "capability": { "id": "read_config", "name": "Read config", "desc": "Read project configuration files" },
+    "output": { "helpful": true, "id": "read_config", "evidence": "inspect the package configuration", "capabilityEvidence": "Read project configuration files", "confidence": 0.79 },
+    "selected": false
+  },
+  {
+    "id": "unrelated-capability",
+    "kind": "capability",
+    "situation": "Please inspect the package configuration",
+    "capability": { "id": "format_code", "name": "Format code", "desc": "Apply code formatting" },
+    "output": { "helpful": true, "id": "format_code", "evidence": "inspect the package configuration", "capabilityEvidence": "Apply code formatting", "confidence": 0.95 },
+    "selected": false
+  }
+]

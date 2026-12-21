@@ -167,6 +167,7 @@ function ipcFixture(getModels, catalog = {}) {
     '../services/codexAuth': {}, '../services/tokenStore': { hasTokens: () => false },
     './gateway.ipc': {}, '../services/gatewayClient': { getGatewayApiUrl: () => 'https://gateway.invalid' },
     '../services/lmStudioCatalog': { createLmStudioCatalog: () => ({}), LM_STUDIO_ID: 'lm-studio' },
+    '../services/synteeGatewayProviderState': load('src/main/services/synteeGatewayProviderState.ts'),
     '../services/providerModels': { listProviderModels: getModels },
   }, { setInterval: timer, setTimeout: timer })
   registerProviderIPC(store)

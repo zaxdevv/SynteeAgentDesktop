@@ -4,18 +4,18 @@ const cp = require('node:child_process')
 const path = require('node:path')
 const normalize = p => path.resolve(p).replace(/\\/g, '/').toLowerCase()
 // Explicit feature scope: concurrent edits by other chats remain identical in both programs.
-const changed = [
-  'src/core/agent/Agent.ts', 'src/core/agent/injectionGuard.ts', 'src/core/agent/toolDispatcher.ts',
-  'src/core/agent/types.ts', 'src/core/agent/utils.ts', 'src/core/db/migrations/index.ts',
-  'src/core/prompts/sections/codeModeSection.ts', 'src/shared/toolSchemas/index.ts',
-  'src/main/ipc/chat.ipc.ts', 'src/main/workers/ai-worker.ts',
-  'src/renderer/src/components/ui/ToolChain/ToolResultRenderer.tsx', 'src/renderer/src/hooks/useRunStatus.ts',
-  'src/shared/modes.ts', 'src/shared/toolMeta.ts',
-]
-const added = new Set([
+const scope = [
   'src/core/db/delegatedChats.ts', 'src/core/db/migrations/delegatedChats.ts',
-  'src/shared/toolSchemas/chats.ts', 'src/main/services/delegatedChats.ts', 'src/shared/delegatedChats.ts',
-].map(normalize))
+  'src/shared/toolSchemas/chats.ts', 'src/shared/delegatedChats.ts', 'src/shared/delegatedChatsSettings.ts',
+  'src/main/services/delegatedChats.ts', 'src/main/ipc/chat.ipc.ts', 'src/main/ipc/index.ts',
+  'src/renderer/src/components/settings/SettingsPreferences/SettingsPreferences.tsx',
+  'src/renderer/src/components/settings/SettingsPreferences/settingsFieldGroups.ts',
+]
+// Classify against the actual baseline: the original delegation modules now
+// exist in HEAD, while newly introduced settings may still be untracked.
+const tracked = new Set(cp.execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD', '--', ...scope], { encoding: 'utf8' }).split(/\r?\n/))
+const changed = scope.filter(p => tracked.has(p))
+const added = new Set(scope.filter(p => !tracked.has(p)).map(normalize))
 const original = new Map(changed.map(p => [normalize(p), cp.execFileSync('git', ['show', `HEAD:${p}`], { encoding: 'utf8' })]))
 function check(config, baseline) {
   const host = ts.createCompilerHost({})

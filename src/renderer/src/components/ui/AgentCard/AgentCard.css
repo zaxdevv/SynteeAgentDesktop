@@ -1,6 +1,6 @@
 /* AgentCard — sub-agent activity card, styled after the reference: a single
    inline header (iridescent orb · role name · task · live status) that expands
-   into a terse rail timeline of the agent's thoughts and tool calls. Minimal
+   into a terse rail timeline of the agent's tool calls. Minimal
    chrome, monochrome labels, file targets as chips. The orb carries all the
    color; the rest stays quiet so the log reads cleanly. */
 
@@ -81,13 +81,12 @@
 .agent-c__status--error { color: #f87171; }
 .agent-c__chevron {
   flex-shrink: 0;
-  margin-left: auto;
   color: var(--text-muted);
-  opacity: 0.55;
+  opacity: 0.7;
   transition: transform 0.2s ease, opacity 0.15s;
 }
 .agent-c__chevron--closed { transform: rotate(-90deg); }
-.agent-c__toggle:hover .agent-c__chevron { opacity: 0.9; }
+.agent-c__open:hover .agent-c__chevron { opacity: 1; }
 
 .agent-c__open {
   flex-shrink: 0;
@@ -102,10 +101,8 @@
   background: none;
   color: var(--text-muted);
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.15s, background 0.15s, color 0.15s;
+  transition: background 0.15s, color 0.15s;
 }
-.agent-c:hover .agent-c__open { opacity: 0.7; }
 .agent-c__open:hover { opacity: 1; background: var(--overlay-3); color: var(--text-primary); }
 .agent-c__open:focus-visible {
   opacity: 1;

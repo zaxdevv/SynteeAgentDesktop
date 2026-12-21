@@ -185,6 +185,7 @@ export default function AISettingsTab() {
   // Refresh lists after gateway models have been updated.
   const gatewayModels = useGatewayModelsStore((s) => s.models)
   const gatewayConnected = useAuthStore((s) => !!s.user)
+  const gatewayProviderPresent = providers.some((p) => p.id === GATEWAY_PROVIDER_ID)
   const openSettings = useNavStore((s) => s.openSettings)
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -275,7 +276,17 @@ export default function AISettingsTab() {
     )
   }
   const deleteProvider = async (id: string) => {
+    const name = getProviderMeta(id)?.name || providers.find((p) => p.id === id)?.name || id
+    const message = id === GATEWAY_PROVIDER_ID
+      ? 'Удалить Syntee Gateway из списка провайдеров? Его можно будет восстановить здесь позже. Активный запрос не будет перенаправлен.'
+      : `Удалить провайдер «${name}» из списка?`
+    if (!window.confirm(message)) return
     await window.syntee.providers.delete(id)
+    await load()
+  }
+
+  const restoreGateway = async () => {
+    await window.syntee.providers.restoreGateway()
     await load()
   }
 
@@ -391,7 +402,22 @@ export default function AISettingsTab() {
           </div>
           <div className="ai-providers">
             <div className="ai-providers-grid">
+              {!gatewayProviderPresent && matchesProvider(GATEWAY_PROVIDER_ID, 'Syntee Gateway', false) && (
+                <div className="provider-card provider-card--removed">
+                  <div className="provider-card-header">
+                    <span className="provider-name">Syntee Gateway</span>
+                    <span className="provider-status">Удалён</span>
+                  </div>
+                  <div className="provider-url">Аккаунт и остальные провайдеры сохранены</div>
+                  <div className="provider-card-footer">
+                    <button className="provider-btn provider-btn--save" onClick={() => void restoreGateway()}>
+                      Восстановить
+                    </button>
+                  </div>
+                </div>
+              )}
               {BUILTIN_PROVIDER_IDS.filter((id) =>
+                (id !== GATEWAY_PROVIDER_ID || gatewayProviderPresent) &&
                 matchesProvider(id, getProviderMeta(id).name, false)
               ).map((id) => {
                 const meta = getProviderMeta(id),
@@ -445,7 +471,7 @@ export default function AISettingsTab() {
                       >
                         Модели
                       </button>
-                      {configured && !hosted && (
+                      {((!hosted && configured) || (hosted && gatewayProviderPresent)) && (
                         <button
                           className="provider-btn provider-btn--delete"
                           onClick={() => void deleteProvider(id)}

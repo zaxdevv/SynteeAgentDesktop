@@ -24,6 +24,8 @@ import MessageFileChanges from '../MessageFileChanges/MessageFileChanges'
 import { collectFileChanges } from '../../../../../shared/fileChanges'
 import TodoChecklist from '../TodoChecklist/TodoChecklist'
 import AgentCard, { type AgentCardData } from '../AgentCard/AgentCard'
+import { useFileTabsStore } from '../../../store/fileTabs.store'
+import { useRightPanelTabsStore } from '../../../store/rightPanelTabs.store'
 import OrchestrationCard, { type OrchestrationRunStatus } from '../OrchestrationCard/OrchestrationCard'
 import type { OrchestrationProgress } from '../../../utils/orchestrationProgress'
 import ThinkingBlock from '../ThinkingBlock/ThinkingBlock'
@@ -137,6 +139,7 @@ interface MessageBubbleProps {
 // скролле — без кэша каждый remount карточки дёргал IPC agent.get.
 // Обновления приходят через agent:update (кэш актуализируется событием).
 const agentCardCache = new Map<string, AgentCardData>()
+const agentCardKey = (chatId: string, agentId: string) => JSON.stringify([chatId, agentId])
 
 // Module-level agent:update listener — ОБНОВЛЯЕТ кэш даже когда ни один
 // AgentCardLive не смонтирован (виртуализация скролла размонтирует компоненты,
@@ -145,9 +148,13 @@ const agentCardCache = new Map<string, AgentCardData>()
 let _agentCacheListenerInstalled = false
 if (!_agentCacheListenerInstalled) {
   _agentCacheListenerInstalled = true
-  window.syntee.on('agent:update', (updated: { id: string } & Record<string, unknown>) => {
+  window.syntee.on('agent:update', (updated: { id: string; chatId: string } & Record<string, unknown>) => {
+    const key = agentCardKey(updated.chatId, updated.id)
+    const prev = agentCardCache.get(key)
     const normalized = normalizeAgent(updated)
-    agentCardCache.set(updated.id, normalized)
+    if (prev && prev.status !== 'running' && prev.status !== 'pending' &&
+        (normalized.status === 'running' || normalized.status === 'pending')) return
+    agentCardCache.set(key, normalized)
     // Cap: agentCardCache — module-level Map, растёт бесконечно (все суб-агенты
     // за сессию). Ограничиваем 100 записями — UI достаёт старые из БД по IPC.
     if (agentCardCache.size > 100) {
@@ -163,7 +170,7 @@ if (!_agentCacheListenerInstalled) {
  * кэш хранил бы «частичные» объекты, и TS-касты в обработчиках были бы лживы.
  */
 function normalizeAgent(raw: Record<string, unknown> & { id: string }): AgentCardData {
-  const steps = (raw.steps as AgentCardData['steps']) ?? []
+  const steps = (raw.steps as AgentCardData['steps'])?.filter(s => s.type === 'tool_call' || s.type === 'tool_result') ?? []
   const lastToolCall = steps?.filter(s => s.type === 'tool_call').slice(-1)[0]
   const status = (raw.status as AgentCardData['status']) ?? 'pending'
   return {
@@ -182,52 +189,63 @@ function normalizeAgent(raw: Record<string, unknown> & { id: string }): AgentCar
   }
 }
 
-function AgentCardLive({ agentId, task }: {
+export function buildAgentPanelOpenDetail(agentId: string, chatId?: string | null): { agentId: string; chatId: string | null } | null {
+  // Открытие всегда адресуется стабильному id запуска. Текст задачи может
+  // совпадать у нескольких запусков и не должен участвовать в выборе.
+  if (typeof agentId !== 'string' || !agentId.trim()) return null
+  const detail = { agentId, chatId: typeof chatId === 'string' && chatId.trim() ? chatId : null }
+  // В изолированном CommonJS-контексте DTO должен быть обычным объектом
+  // принимающего контекста. В renderer возвращаем литерал без копирования.
+  const host = (globalThis as { exports?: object }).exports
+  return host ? Object.assign(Object.create(Object.getPrototypeOf(host)), detail) : detail
+}
+
+function AgentCardLive({ agentId, task, chatId }: {
   agentId: string
   task: string
+  chatId: string
 }) {
-  const [agent, setAgent] = useState<AgentCardData | null>(() => agentCardCache.get(agentId) ?? null)
+  const cacheKey = agentCardKey(chatId, agentId)
+  const [agent, setAgent] = useState<AgentCardData | null>(() => agentCardCache.get(cacheKey) ?? null)
   const [discoveredAt] = useState(() => Date.now())
 
   useEffect(() => {
     // IPC при cache-miss ИЛИ если кэш stale (статус non-terminal — агент
     // мог завершиться пока компонент был размонтирован виртуализатором).
-    const cached = agentCardCache.get(agentId)
-    const needsRefresh = !cached || cached.status === 'pending' || cached.status === 'running'
-    if (needsRefresh) {
-      window.syntee.agent.get(agentId).then((a: unknown) => {
-        if (a) {
-          if (agentCardCache.size > 200) evictOldest(agentCardCache, 150)
-          const normalized = normalizeAgent(a as Record<string, unknown> & { id: string })
-          agentCardCache.set(agentId, normalized)
-          setAgent(normalized)
-        }
-      })
-    }
-    const off = window.syntee.on('agent:update', (updated: { id: string } & Record<string, unknown>) => {
-      if (updated.id === agentId) {
-        const normalized = normalizeAgent(updated)
-        agentCardCache.set(agentId, normalized)
-        setAgent(normalized)
-      }
+    let disposed = false
+    const cached = agentCardCache.get(cacheKey)
+    const off = window.syntee.on('agent:update', (updated: { id: string; chatId: string }) => {
+      if (updated.id !== agentId || updated.chatId !== chatId) return
+      // Общий слушатель выше уже положил актуальную запись в кэш.
+      const current = agentCardCache.get(cacheKey)
+      if (current) setAgent(current)
     })
+    if (!cached || cached.status === 'pending' || cached.status === 'running') {
+      void window.syntee.agent.get(agentId).then((a: { id: string; chatId: string } & Record<string, unknown> | null) => {
+        if (disposed || !a || a.id !== agentId || a.chatId !== chatId || agentCardCache.get(cacheKey) !== cached) return
+        if (agentCardCache.size > 200) evictOldest(agentCardCache, 150)
+        const normalized = normalizeAgent(a)
+        agentCardCache.set(cacheKey, normalized)
+        setAgent(normalized)
+      }).catch(() => { /* agent:update продолжает работать */ })
+    }
     // agent:spawn — main эмитит сразу при регистрации записи (status='pending'),
     // ДО первого step. Без этого карточка рисует 'pending' + '…' пока не придёт
     // первый agent:update с реальной моделью.
-    const offSpawn = window.syntee.on('agent:spawn', (e: { agentId: string; model?: string; role?: string; task: string; ts: number }) => {
-      if (e.agentId !== agentId) return
-      if (!agentCardCache.has(agentId) || !agentCardCache.get(agentId)?.model) {
+    const offSpawn = window.syntee.on('agent:spawn', (e: { agentId: string; chatId: string; model?: string; role?: string; task: string; ts: number }) => {
+      if (e.agentId !== agentId || e.chatId !== chatId) return
+      if (!agentCardCache.has(cacheKey)) {
         const initial: AgentCardData = {
           id: agentId, task: e.task, status: 'pending',
           model: e.model ?? '…', stepsCount: 0,
           createdAt: e.ts, role: e.role, steps: [],
         }
-        agentCardCache.set(agentId, initial)
+        agentCardCache.set(cacheKey, initial)
         setAgent(initial)
       }
     })
-    return () => { off(); offSpawn() }
-  }, [agentId])
+    return () => { disposed = true; off(); offSpawn() }
+  }, [agentId, cacheKey, chatId])
 
   const status = (agent?.status ?? 'pending') as 'pending' | 'running' | 'done' | 'error' | 'cancelled'
   const currentTool = (agent?.steps as Array<{ type: string; toolName?: string }> | undefined)
@@ -251,10 +269,14 @@ function AgentCardLive({ agentId, task }: {
       }}
       live={status === 'pending' || status === 'running'}
       onClick={() => {
-        // Открываем правую панель и фокусируем конкретного агента.
-        // RightPanelHost слушает CustomEvent 'open-agent-panel' и прокидывает
-        // agentId в AgentPanel.focusAgentId → setSelected(agent.id).
-        window.dispatchEvent(new CustomEvent('open-agent-panel', { detail: { agentId } }))
+        const detail = buildAgentPanelOpenDetail(agentId, chatId)
+        if (!detail?.chatId || detail.chatId !== useChatStore.getState().currentChatId) return
+        // Host открывает панель, но хранит только id. Выбор сохраняем до её
+        // монтирования и активируем вкладку даже при повторном клике по тому же id.
+        useRightPanelTabsStore.getState().openPanel('agents')
+        useFileTabsStore.getState().setActiveFileTab(null)
+        useUIStore.getState().selectAgentRun({ chatId: detail.chatId, agentId: detail.agentId })
+        window.dispatchEvent(new CustomEvent('open-agent-panel', { detail }))
       }}
     />
   )
@@ -719,24 +741,23 @@ const MessageContent = memo(function MessageContent({
     // Карточка саб-агента — под своим spawn_agent.
     if (toolName === 'spawn_agent') {
       const taskArg = iter.call.toolArgs?.task as string | undefined
-      // Live: карточка есть сразу (agent:spawn). Матчинг по callId (точный),
-      // fallback — по тексту задачи.
+      // У сохранённого шага приоритет имеет id из его собственного результата.
+      // До результата связываем spawn только по callId, никогда по тексту задачи.
       const spawned = spawnedAgents?.find(a => a.callId && a.callId === iter.call.callId)
-        ?? spawnedAgents?.find(a => taskArg && a.task === taskArg)
-      // История: agentId лежит в парном tool_result.
-      const agentId = spawned?.agentId ?? iter.result?.content?.match(/\[AGENT:([^\]]+)\]/)?.[1]
+      const agentId = iter.result?.content?.match(/\[AGENT:([^\]]+)\]/)?.[1] ?? spawned?.agentId
       if (!agentId) return null
       return (
         <AgentCardLive
-          key={agentId}
+          key={agentCardKey(message.chatId, agentId)}
           agentId={agentId}
           task={taskArg ?? spawned?.task ?? ''}
+          chatId={message.chatId}
         />
       )
     }
 
     return null
-  }, [isStreaming, toolProgress, spawnedAgents])
+  }, [message.chatId, spawnedAgents])
 
   // Живой счётчик (§4.2): N файлов изменено · M команд выполнено.
   // Файлы считаем через collectFileChanges — он же учитывает правки внутри

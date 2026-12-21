@@ -29,12 +29,14 @@ import { DEFAULT_MCP_TOOL_TIMEOUT_SECONDS } from '../../shared/mcpTimeout'
 // SDK импортируется лениво через require, чтобы:
 //  1) не тащить ESM-парсер на статический анализ vite
 //  2) работать в CJS-сборке main без ESM-маркеров
+type McpToolDefinition = { name: string; description?: string; inputSchema?: Record<string, unknown> }
 type McpSdkClient = {
-  connect: (transport: unknown) => Promise<void>
+  connect: (transport: unknown, options?: RequestOptions) => Promise<void>
   close: () => Promise<void>
-  listTools: () => Promise<{ tools: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }> }>
+  listTools: (params?: undefined, options?: RequestOptions) => Promise<{ tools: McpToolDefinition[] }>
   callTool: (params: CallToolRequest['params'], schema: undefined, options: RequestOptions) => Promise<CallToolResult>
 }
+type McpConnectOptions = { signal: AbortSignal }
 
 interface TransportLike {
   start?: () => Promise<void>
@@ -60,6 +62,10 @@ export class McpClient {
   private _lastLogFlushAt = 0
   /** Pending-флаг: addLog накопил записи, но флэш отложен из-за троттла. */
   private _logFlushPending = false
+  /** Shared in-flight connect promise: repeated callers reuse the same handshake/catalog load. */
+  private connectPromise: Promise<void> | null = null
+  private connectAbort: AbortController | null = null
+  private disconnectPromise: Promise<void> | null = null
   /** Callbacks оповещают McpManager об изменениях статуса/тулов/логов. */
   onStatusChange?: (status: McpConnectionStatus, error?: string) => void
   onToolsChange?: (tools: McpToolRuntime[]) => void
@@ -158,8 +164,29 @@ export class McpClient {
    * Подключается к серверу и получает список тулов.
    * Повторный вызов при уже активном подключении — no-op.
    */
-  async connect(): Promise<void> {
-    if (this._status === 'connected' || this._status === 'connecting') return
+  async connect(options?: McpConnectOptions): Promise<void> {
+    if (this.disconnectPromise) await this.disconnectPromise
+    if (this.connectPromise) return this.connectPromise
+    if (this._status === 'connected') return
+
+    const controller = new AbortController()
+    this.connectAbort = controller
+    const cancelConnect = (): void => controller.abort(options?.signal?.reason)
+    if (options?.signal?.aborted) cancelConnect()
+    else options?.signal?.addEventListener('abort', cancelConnect, { once: true })
+
+    const operation = this.performConnect(controller)
+    this.connectPromise = operation
+    try {
+      await operation
+    } finally {
+      options?.signal?.removeEventListener('abort', cancelConnect)
+      if (this.connectPromise === operation) this.connectPromise = null
+      if (this.connectAbort === controller) this.connectAbort = null
+    }
+  }
+
+  private async performConnect(controller: AbortController): Promise<void> {
     this._connectStartedAt = Date.now()
     this.setStatus('connecting')
     const transportDesc = this.config.transport === 'stdio'
@@ -167,32 +194,57 @@ export class McpClient {
       : `${this.config.transport}: ${this.config.url ?? '(нет url)'}`
     this.addLog('info', `Начало подключения (${transportDesc})`)
     let timer: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
+    let rejectAbort: ((error: Error) => void) | undefined
+    const aborted = new Promise<never>((_, reject) => { rejectAbort = reject })
+    const onAbort = (): void => rejectAbort?.(new Error(timedOut
+      ? `Connection timeout (${McpClient.CONNECT_TIMEOUT_MS / 1000}s)`
+      : 'Connection cancelled'))
+    controller.signal.addEventListener('abort', onAbort, { once: true })
+    if (controller.signal.aborted) onAbort()
     try {
       await Promise.race([
-        this.doConnect(),
+        this.doConnect(controller.signal),
+        aborted,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Connection timeout (${McpClient.CONNECT_TIMEOUT_MS / 1000}s)`)), McpClient.CONNECT_TIMEOUT_MS)
+          timer = setTimeout(() => {
+            timedOut = true
+            controller.abort()
+            reject(new Error(`Connection timeout (${McpClient.CONNECT_TIMEOUT_MS / 1000}s)`))
+          }, McpClient.CONNECT_TIMEOUT_MS)
         }),
       ])
+      controller.signal.throwIfAborted()
       this.setStatus('connected')
       this.onToolsChange?.(this._tools)
       this.addLog('info', `Подключено успешно, тулов: ${this._tools.length}`)
       log('[MCP] connected:', this.config.name, 'tools:', this._tools.length)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      log('[MCP] connect error:', this.config.name, msg)
-      this.addLog('error', `Ошибка подключения: ${msg}`)
-      this.setStatus('error', msg)
-      // Частичный клейнап
-      try { await this.client?.close() } catch { /* ignore */ }
+      if (controller.signal.aborted && !timedOut) {
+        this.addLog('info', 'Подключение отменено')
+        this.setStatus('disconnected')
+      } else {
+        log('[MCP] connect error:', this.config.name, msg)
+        this.addLog('error', `Ошибка подключения: ${msg}`)
+        this.setStatus('error', msg)
+      }
+      const client = this.client
       this.client = null
+      this._tools = []
+      if (client) {
+        try { await client.close() } catch (closeError) {
+          log('[MCP] failed to close client after connect error:', this.config.name, closeError instanceof Error ? closeError.message : String(closeError))
+        }
+      }
     } finally {
       clearTimeout(timer)
+      controller.signal.removeEventListener('abort', onAbort)
     }
   }
 
-  /** Собственно логика подключения — вынесена, чтобы обернуть в Promise.race с таймаутом. */
-  private async doConnect(): Promise<void> {
+  /** Creates and initializes one transport; its tool catalog is retained until the server invalidates it. */
+  private async doConnect(signal: AbortSignal): Promise<void> {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { Client } = require('@modelcontextprotocol/sdk/client') as {
       Client: new (info: { name: string; version: string }, opts?: Record<string, unknown>) => McpSdkClient
@@ -200,7 +252,27 @@ export class McpClient {
     const transport = this.buildTransport()
     // clientInfo ОБЯЗАТЕЛЕН — серверы со строгой валидацией (Context7,
     // filesystem) отклоняют initialize- handshake если clientInfo undefined.
-    this.client = new Client({ name: 'SynteeHelper', version: '1.0.0' })
+    const sdkClient = new Client({
+      name: 'SynteeHelper',
+      version: '1.0.0',
+    }, {
+      listChanged: {
+        tools: {
+          autoRefresh: true,
+          onChanged: (error, tools) => {
+            if (this.client !== sdkClient) return
+            if (error) {
+              log('[MCP] tool catalog refresh failed:', this.config.name, error.message)
+              this.addLog('error', `Не удалось обновить список инструментов: ${error.message}`)
+              return
+            }
+            if (!tools) return
+            this.setTools(tools)
+          },
+        },
+      },
+    })
+    this.client = sdkClient
 
     // Захват stderr: если транспорт поддерживает stderr-стрим (stdio),
     // читаем вывод процесса для диагностики ошибок запуска (npx не нашёл
@@ -225,6 +297,7 @@ export class McpClient {
     // Подписываемся на обрывы транспорта
     if (transport) {
       transport.onclose = () => {
+        if (this.client !== sdkClient) return
         log('[MCP] transport onclose:', this.config.name)
         this.addLog('warn', 'Транспорт закрыт (сервер отключился)')
         this.setStatus('disconnected')
@@ -232,22 +305,18 @@ export class McpClient {
         this.onToolsChange?.([])
       }
       transport.onerror = (err: Error) => {
+        if (this.client !== sdkClient) return
         log('[MCP] transport onerror:', this.config.name, err.message)
         this.addLog('error', `Ошибка транспорта: ${err.message}`)
         this.setStatus('error', err.message)
       }
     }
     try {
-      await this.client.connect(transport)
-      const { tools } = await this.client.listTools()
-      this._tools = tools.map(t => ({
-        serverId: this.config.id,
-        serverName: this.config.name,
-        name: `mcp__${this.sanitizeName(this.config.name)}__${t.name}`,
-        shortName: t.name,
-        description: t.description ?? '',
-        inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
-      }))
+      await sdkClient.connect(transport, { signal })
+      signal.throwIfAborted()
+      const { tools } = await sdkClient.listTools(undefined, { signal })
+      signal.throwIfAborted()
+      this.setTools(tools)
     } catch (err) {
       // Если процесс упал и есть stderr — добавляем его к сообщению об ошибке,
       // чтобы пользователь видел реальную причину (а не "Connection closed").
@@ -262,17 +331,49 @@ export class McpClient {
     }
   }
 
-  /** Отключение и очистка. Безопасно вызывать многократно. */
-  async disconnect(): Promise<void> {
-    // Защита от повторных вызовов во время disconnect
-    if (this._status === 'disconnected' && !this.client) return
+  /** Отключение и очистка. Повторные вызовы разделяют один close. */
+  disconnect(): Promise<void> {
+    if (this.disconnectPromise) return this.disconnectPromise
+    if (this._status === 'disconnected' && !this.client && !this.connectPromise) return Promise.resolve()
 
-    this.addLog('info', 'Отключение (по запросу)')
-    try { await this.client?.close() } catch { /* ignore */ }
-    this.client = null
-    this._tools = []
-    this.setStatus('disconnected')
-    this.onToolsChange?.([])
+    this.connectAbort?.abort(new Error('MCP connection disconnected'))
+    const operation = (async (): Promise<void> => {
+      const pendingConnect = this.connectPromise
+      if (pendingConnect) await pendingConnect
+      const client = this.client
+      this.client = null
+      this._tools = []
+      if (client) {
+        try {
+          await client.close()
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          log('[MCP] disconnect failed:', this.config.name, message)
+          this.addLog('error', `Не удалось корректно закрыть соединение: ${message}`)
+        }
+      }
+      this.setStatus('disconnected')
+      this.onToolsChange?.([])
+    })()
+    this.disconnectPromise = operation
+    void operation.finally(() => {
+      if (this.disconnectPromise === operation) this.disconnectPromise = null
+    }).catch(error => {
+      log('[MCP] disconnect cleanup failed:', this.config.name, error instanceof Error ? error.message : String(error))
+    })
+    return operation
+  }
+
+  private setTools(tools: McpToolDefinition[]): void {
+    this._tools = tools.map(tool => ({
+      serverId: this.config.id,
+      serverName: this.config.name,
+      name: `mcp__${this.sanitizeName(this.config.name)}__${tool.name}`,
+      shortName: tool.name,
+      description: tool.description ?? '',
+      inputSchema: tool.inputSchema ?? { type: 'object', properties: {} },
+    }))
+    if (this._status === 'connected') this.onToolsChange?.(this._tools)
   }
 
   /**

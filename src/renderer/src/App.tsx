@@ -28,20 +28,8 @@ import { contrastText, withAlpha, hexToRgb, hslToHex } from './utils/colorUtils'
 import { startSystemAudioVisualizer } from './utils/systemAudioVisualizer'
 import { startThemeScheduler } from './utils/themeScheduler'
 import type { CustomTheme, Chat as ChatType, Message } from '../../shared/types'
-import ChatPage from './pages/Chat/ChatPage'
 import PageTransitionHost from './components/ui/PageTransitionHost/PageTransitionHost'
-// ── Lazy loading страниц — каждая страница грузится отдельным chunk'ом
-// только при открытии. Это убирает d3-force graph, Settings-компоненты,
-// Messenger и Login из основного бандла → минус ~200-400MB RAM.
-import './pages/Overlay/OverlayPage.css'
-import './pages/Voice/VoicePage.css'
-import './pages/Spotlight/SpotlightPage.css'
-import './pages/Settings/SettingsPage.css'
-import './pages/Memory/MemoryPage.css'
-import './pages/Messenger/MessengerPage.css'
-import './pages/Dots/DotsPage.css'
-import './pages/Login/LoginScreen.css'
-import './pages/Notifications/NotificationPage.css'
+// Page CSS follows the first import of its page chunk.
 // ── Восстановление после пересборки out/ на лету ─────────────────
 // Если приложение запущено, а out/renderer пересобрали (dev-watch или
 // повторный build), старый бандл ссылается на чанки со старыми хэшами,
@@ -79,9 +67,10 @@ const MemoryPage = lazyWithReload(() => import('./pages/Memory/MemoryPage'))
 const MessengerPage = lazyWithReload(() => import('./pages/Messenger/MessengerPage'))
 const DotsPage = lazyWithReload(() => import('./pages/Dots/DotsPage'))
 const LoginScreen = lazyWithReload(() => import('./pages/Login/LoginScreen'))
-// NotificationPage — НЕ lazy: import напрямую, чтобы overlay-окно не
-// показывало Suspense fallback (BootScreen) при первом уведомлении.
-import NotificationPage from './pages/Notifications/NotificationPage'
+// Page styles are imported by their lazy page modules so each route receives
+// its CSS with the same chunk (ChatPage.css, NotificationPage.css, etc.).
+const ChatPage = lazyWithReload(() => import('./pages/Chat/ChatPage'))
+const NotificationPage = lazyWithReload(() => import('./pages/Notifications/NotificationPage'))
 import BootScreen from './components/ui/BootScreen/BootScreen'
 import AppIcon from './components/ui/AppIcon/AppIcon'
 import './components/ui/BootScreen/BootScreen.css'
@@ -1717,7 +1706,7 @@ export default function App() {
   if (route === 'overlay') return <Suspense fallback={lazyFallback}><OverlayPage /></Suspense>
   if (route === 'voice') return <Suspense fallback={lazyFallback}><VoicePage /></Suspense>
   if (route === 'spotlight') return <Suspense fallback={lazyFallback}><SpotlightPage /></Suspense>
-  if (route === 'notifications') return <NotificationPage />
+  if (route === 'notifications') return <Suspense fallback={lazyFallback}><NotificationPage /></Suspense>
 
   return (
     <AnimatePresence mode="sync">
@@ -1771,7 +1760,10 @@ export default function App() {
               <div className="rp-chat-area">
                 {/* Chromium transitions rendered pixels, not cloned DOM or a
                     retained motion tree. Page portals unmount; chat stays alive. */}
-                <PageTransitionHost page={mainPage} chat={<ChatPage embedded />}>
+                <PageTransitionHost
+                  page={mainPage}
+                  chat={<Suspense fallback={pageFallback}><ChatPage embedded /></Suspense>}
+                >
                   <Suspense fallback={pageFallback}>
                     {mainPage === 'settings' ? <SettingsPage />
                       : mainPage === 'memory' ? <MemoryPage />

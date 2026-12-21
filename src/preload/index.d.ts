@@ -555,6 +555,8 @@ declare const synteeAPI: {
             };
             incognito?: boolean;
             userMsgId?: string;
+            /** Explicit recovery of the last task's saved draft; main validates it. */
+            resumePersistence?: import("../shared/assistants").PersistenceResumeRequest;
             planningMode?: boolean;
             askMode?: boolean;
             imageMode?: boolean;
@@ -805,6 +807,7 @@ declare const synteeAPI: {
         lmStudioStatus: () => Promise<boolean>;
         save: (provider: unknown) => Promise<any>;
         delete: (id: string) => Promise<any>;
+        restoreGateway: () => Promise<any>;
         testKey: (providerId: string, provider?: unknown) => Promise<any>;
         fetchModels: (providerId: string) => Promise<any>;
     };
@@ -1351,6 +1354,7 @@ declare const synteeAPI: {
     };
     assistants: {
         getSettings: () => Promise<import("../shared/assistants").AssistantsSettings>;
+        getPersistenceCheckpoint: (chatId: string) => Promise<import("../shared/assistants").PersistenceCheckpointStatus | null>;
         updateSettings: (patch: Partial<import("../shared/assistants").AssistantsSettings>) => Promise<import("../shared/assistants").AssistantsSettings>;
         getLog: (since?: number, limit?: number) => Promise<import("../shared/assistants").AssistantLogEntry[]>;
         getStats: () => Promise<import("../shared/assistants").AgentStatsMap>;

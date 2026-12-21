@@ -21,6 +21,7 @@
  */
 
 import Store from 'electron-store'
+import { createHash } from 'node:crypto'
 import { BrowserWindow } from 'electron'
 import { McpClient } from './McpClient'
 import {
@@ -43,6 +44,7 @@ import type {
 } from '../../shared/types'
 import { log } from '../logger'
 import { DEFAULT_MCP_TOOL_TIMEOUT_SECONDS, isMcpToolTimeout } from '../../shared/mcpTimeout'
+import { McpConnectionScheduler } from './mcpConnectionScheduler'
 
 type McpServerState = { enabled?: boolean; scope?: ExtensionScope; toolStates?: Record<string, McpToolState>; toolTimeoutSeconds?: number }
 
@@ -64,6 +66,7 @@ export class McpManager {
   private win: BrowserWindow | null = null
   /** Сигнатура последнего глобального конфига для hot-reload. */
   private globalConfigSignature = ''
+  private projectServerIds = new Map<string, Set<string>>()
   /** Кэш последних загруженных конфигов (для getAll без перечитывания). */
   private lastConfigs: McpServerConfig[] = []
   /** Флаг shutdown — блокирует новые подключения во время выхода. */
@@ -71,6 +74,12 @@ export class McpManager {
   /** Settles when currently-started lazy handshakes finish/observe shutdown. */
   private pendingConnections = new Set<Promise<McpClient | null>>()
   private pendingConnectionWaiters = new Set<() => void>()
+  /** One cancellable, shared connection flight per server. */
+  private connectionFlights = new Map<string, { signature: string; config: McpServerConfig; client: McpClient | null; controller: AbortController; promise: Promise<McpClient | null> }>()
+  private readonly connectionScheduler = new McpConnectionScheduler(3)
+  private clientSignatures = new Map<string, string>()
+  private clientDisposals = new Map<string, { client: McpClient; promise: Promise<void> }>()
+  private shutdownPromise: Promise<void> | null = null
 
   constructor(store: Store) {
     this.store = store
@@ -94,8 +103,8 @@ export class McpManager {
     this.globalConfigSignature = this.configSignature(configs)
     for (const config of configs) {
       if (!this.getServerEnabled(config)) continue
-      this.ensureConnected(config).catch(e => {
-        log('[MCP] warmup connect failed:', config.name, (e as Error).message)
+      this.startConnection(config, 'background').catch(error => {
+        log('[MCP] warmup connect failed:', config.name, error instanceof Error ? error.message : String(error))
       })
     }
   }
@@ -106,40 +115,45 @@ export class McpManager {
     const signature = this.configSignature(configs)
     if (signature === this.globalConfigSignature) return
     this.globalConfigSignature = signature
-    const currentIds = new Set(configs.map(config => config.id))
+    const configsById = new Map(configs.map(config => [config.id, config]))
+    for (const [serverId, flight] of this.connectionFlights) {
+      const config = configsById.get(serverId)
+      if (!serverId.startsWith('global:') || (config && this.getServerEnabled(config)
+        && this.getConfigSignature(config) === flight.signature)) continue
+      flight.controller.abort(new Error('Global MCP configuration changed'))
+    }
     for (const [serverId, client] of this.clients) {
       if (!serverId.startsWith('global:')) continue
-      this.clients.delete(serverId)
-      void client.disconnect()
-      if (!currentIds.has(serverId)) this.emitStatus(serverId, 'disconnected')
+      const config = configsById.get(serverId)
+      if (config && this.getServerEnabled(config) && this.clientSignatures.get(serverId) === this.getConfigSignature(config)) continue
+      void this.removeClient(serverId, client, new Error('Global MCP configuration changed')).catch(error => {
+        log('[MCP] changed global server cleanup failed:', serverId, error instanceof Error ? error.message : String(error))
+      })
     }
-    // Конфиг с тем же именем мог измениться (command/args/env/url), поэтому
-    // старый клиент тоже закрываем и поднимаем уже с новым конфигом.
     for (const config of configs) {
       if (!this.getServerEnabled(config)) {
         const client = this.clients.get(config.id)
-        this.clients.delete(config.id)
-        if (client) void client.disconnect()
+        if (client) void this.removeClient(config.id, client, new Error('MCP server disabled'))
         continue
       }
       this.lastConnectAttempt.delete(config.id)
-      this.ensureConnected(config).catch(error => {
-        log('[MCP] reloadGlobalServers connect failed:', config.name, (error as Error).message)
+      this.startConnection(config, 'background').catch(error => {
+        log('[MCP] reloadGlobalServers connect failed:', config.name, error instanceof Error ? error.message : String(error))
       })
     }
     this.emitServersChanged()
   }
 
+  private getConfigSignature(config: McpServerConfig): string {
+    const entries = (record?: Record<string, string>) => record && Object.keys(record).sort().map(key => [key, record[key]])
+    return createHash('sha256').update(JSON.stringify([
+      config.id, config.name, config.projectId, config.transport, config.command,
+      config.args, entries(config.env), config.url, entries(config.headers),
+    ])).digest('hex')
+  }
+
   private configSignature(configs: McpServerConfig[]): string {
-    return JSON.stringify(configs.map(config => ({
-      id: config.id,
-      transport: config.transport,
-      command: config.command,
-      args: config.args,
-      env: config.env,
-      url: config.url,
-      headers: config.headers,
-    })))
+    return createHash('sha256').update(configs.map(config => this.getConfigSignature(config)).join(':')).digest('hex')
   }
 
   /** Загружает все конфиги серверов (глобальные + проектные). */
@@ -153,20 +167,32 @@ export class McpManager {
    * Вызывается extensionsWatcher'ом при изменении файла.
    */
   reloadProjectServers(workdir: string, projectId?: string): void {
-    const configs = this.loadConfigs(workdir, projectId)
-    for (const config of configs) {
-      if (config.source !== 'project') continue
-      if (!this.getServerEnabled(config)) {
-        const disabledClient = this.clients.get(config.id)
-        this.clients.delete(config.id)
-        if (disabledClient) void disabledClient.disconnect()
-        continue
+    if (this.isShuttingDown) return
+    const configs = this.loadConfigs(workdir, projectId).filter(config => config.source === 'project')
+    const projectKey = projectId ?? workdir
+    const next = new Map(configs.map(config => [config.id, config]))
+    const previous = new Set(this.projectServerIds.get(projectKey) ?? [])
+    for (const [id, client] of this.clients) {
+      if (client.config.source === 'project' && client.config.projectId === projectId) previous.add(id)
+    }
+    for (const [id, flight] of this.connectionFlights) {
+      if (flight.config.source === 'project' && flight.config.projectId === projectId) previous.add(id)
+    }
+    for (const id of previous) {
+      const config = next.get(id)
+      const signature = config ? this.getConfigSignature(config) : undefined
+      const flight = this.connectionFlights.get(id)
+      if (!config || !this.getServerEnabled(config)
+        || (flight && flight.signature !== signature)
+        || (this.clientSignatures.has(id) && this.clientSignatures.get(id) !== signature)) {
+        void this.disconnect(id).catch(error => log('[MCP] project server cleanup failed:', id, error instanceof Error ? error.message : String(error)))
       }
-      const existing = this.clients.get(config.id)
-      if (existing && (existing.status === 'connected' || existing.status === 'connecting')) continue
-      this.lastConnectAttempt.delete(config.id)
-      this.ensureConnected(config).catch(e => {
-        log('[MCP] reloadProjectServers connect failed:', config.name, (e as Error).message)
+    }
+    this.projectServerIds.set(projectKey, new Set(next.keys()))
+    for (const config of configs) {
+      if (!this.getServerEnabled(config)) continue
+      this.startConnection(config, 'background').catch(error => {
+        log('[MCP] reloadProjectServers connect failed:', config.name, error instanceof Error ? error.message : String(error))
       })
     }
     this.emitServersChanged(projectId)
@@ -320,15 +346,9 @@ export class McpManager {
       this.store.set('mcpGlobalState', all)
     }
     if (!enabled) {
-      // Выключили — сначала убираем клиента из реестра, чтобы завершившийся
-      // handshake не мог вернуть его в состояние connected.
-      const client = this.clients.get(config.id)
-      this.clients.delete(config.id)
-      if (client) {
-        void client.disconnect().finally(() => this.emitStatus(config.id, 'disconnected'))
-      } else {
-        this.emitStatus(config.id, 'disconnected')
-      }
+      void this.stopConnection(config.id, new Error('MCP server disabled')).catch(error => {
+        log('[MCP] disable cleanup failed:', config.name, error instanceof Error ? error.message : String(error))
+      })
     } else {
       // Включили — запускаем подключение в фоне (fire-and-forget), чтобы
       // статус/логи обновились сразу, а не при следующем chat:send.Cooldown не
@@ -370,9 +390,9 @@ export class McpManager {
   deleteGlobalServer(id: string): void {
     const name = id.startsWith('global:') ? id.slice('global:'.length) : id
     deleteGlobalServerFromFile(name)
-    const client = this.clients.get(id)
-    this.clients.delete(id)
-    if (client) void client.disconnect()
+    void this.stopConnection(id, new Error('Global MCP server removed')).catch(error => {
+      log('[MCP] delete global server cleanup failed:', name, error instanceof Error ? error.message : String(error))
+    })
     this.globalConfigSignature = ''
     this.reloadGlobalServers()
     // Чистим runtime-состояние
@@ -397,22 +417,14 @@ export class McpManager {
       await this.disconnect(serverId)
       return
     }
-    const existing = this.clients.get(serverId)
-    if (existing) {
-      await existing.disconnect()
-      this.clients.delete(serverId)
-    }
+    await this.stopConnection(serverId, new Error('MCP reconnect requested'))
     this.lastConnectAttempt.delete(serverId)
-    await this.ensureConnected(config)
+    await this.startConnection(config, 'interactive')
   }
 
   /** Отключение. */
   async disconnect(serverId: string): Promise<void> {
-    const client = this.clients.get(serverId)
-    if (client) {
-      await client.disconnect()
-      this.clients.delete(serverId)
-    }
+    await this.stopConnection(serverId, new Error('MCP disconnect requested'))
   }
 
   /**
@@ -421,97 +433,134 @@ export class McpManager {
    * отключает все активные клиенты с таймаутом SHUTDOWN_TIMEOUT_MS.
    * Безопасно вызывать многократно (идемпотентен).
    */
-  async disconnectAll(): Promise<void> {
-    // Блокируем новые подключения, затем дождёмся всех текущих handshake.
+  disconnectAll(): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise
     this.isShuttingDown = true
-
-    if (this.clients.size === 0) {
-      this.lastConnectAttempt.clear()
-      return
-    }
-
-    const promises: Promise<void>[] = []
-    for (const [serverId, client] of this.clients) {
-      promises.push(client.disconnect().catch(err => {
-        log('[McpManager] disconnectAll: failed to disconnect %s: %s', serverId, err instanceof Error ? err.message : String(err))
-      }))
-    }
-
-    // Гарантированное завершение за SHUTDOWN_TIMEOUT_MS
-    let timeout: ReturnType<typeof setTimeout> | undefined
-    try {
-      const timeoutPromise = new Promise<void>((resolve) => {
-        timeout = setTimeout(() => {
-          log('[McpManager] disconnectAll: timeout reached, forcing cleanup')
-          resolve()
-        }, McpManager.SHUTDOWN_TIMEOUT_MS)
+    for (const flight of this.connectionFlights.values()) flight.controller.abort(new Error('MCP application shutdown'))
+    const clients = [...this.clients.entries()]
+    const operation = (async (): Promise<void> => {
+      const closing = clients.map(async ([serverId, client]) => {
+        try { await client.disconnect() }
+        catch (error) { log('[McpManager] disconnectAll: failed to disconnect %s: %s', serverId, error instanceof Error ? error.message : String(error)) }
       })
-
-      await Promise.race([
-        Promise.allSettled([...promises, ...this.pendingConnections]),
-        timeoutPromise,
-      ])
-    } finally {
-      if (timeout) clearTimeout(timeout)
-      this.clients.clear()
-      this.lastConnectAttempt.clear()
-    }
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          Promise.allSettled([...closing, ...this.pendingConnections]),
+          new Promise<void>(resolve => {
+            timeout = setTimeout(() => {
+              log('[McpManager] disconnectAll: timeout reached, forcing cleanup')
+              resolve()
+            }, McpManager.SHUTDOWN_TIMEOUT_MS)
+          }),
+        ])
+      } finally {
+        if (timeout) clearTimeout(timeout)
+        this.clients.clear()
+        this.clientSignatures.clear()
+        this.lastConnectAttempt.clear()
+      }
+    })()
+    this.shutdownPromise = operation
+    void operation.finally(() => {
+      if (this.shutdownPromise === operation) this.shutdownPromise = null
+    }).catch(error => log('[McpManager] shutdown cleanup failed:', error instanceof Error ? error.message : String(error)))
+    return operation
   }
 
-  /** Lazy-подключение: создаёт клиент если нет, подключает. */
-  private async ensureConnected(config: McpServerConfig): Promise<McpClient | null> {
-    // Блокируем новые подключения во время shutdown
-    if (this.isShuttingDown) return null
-    if (this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) return null
-    let client = this.clients.get(config.id)
-    if (client && client.status === 'connected') return client
-    // Cooldown после неудачной попытки: без него сломанный/недоступный
-    // сервер (например npx резолвит несуществующий флаг несколько секунд
-    // и падает) переподключался бы заново при КАЖДОМ chat:send — это
-    // синхронно блокировало весь чат на время попытки (до 15с таймаута
-    // McpClient) при каждом отправленном сообщении.
-    if (client && client.status === 'error') {
-      const lastAttempt = this.lastConnectAttempt.get(config.id) ?? 0
-      if (Date.now() - lastAttempt < McpManager.RECONNECT_COOLDOWN_MS) {
-        return null
-      }
+  private removeClient(serverId: string, client: McpClient, reason: Error): Promise<void> {
+    if (this.clients.get(serverId) === client) {
+      this.clients.delete(serverId)
+      this.clientSignatures.delete(serverId)
     }
-    if (!client) {
-      client = new McpClient(config)
-      client.onStatusChange = (status, error) => {
-        if (this.clients.get(config.id) !== client) return
-        this.emitStatus(config.id, status, error)
-      }
-      client.onToolsChange = () => {
-        if (this.clients.get(config.id) !== client) return
-        this.emitToolsUpdated(config.id)
-      }
-      client.onLogChange = () => {
-        if (this.clients.get(config.id) !== client) return
-        this.emitLogs(config.id)
-      }
+    const flight = this.connectionFlights.get(serverId)
+    if (flight?.client === client) flight.controller.abort(reason)
+    const existing = this.clientDisposals.get(serverId)
+    if (existing?.client === client) return existing.promise
+    const disposal = client.disconnect().finally(() => {
+      if (this.clientDisposals.get(serverId)?.client === client) this.clientDisposals.delete(serverId)
+      this.emitStatus(serverId, 'disconnected')
+    })
+    this.clientDisposals.set(serverId, { client, promise: disposal })
+    return disposal
+  }
+
+  private startConnection(config: McpServerConfig, priority: 'interactive' | 'background'): Promise<McpClient | null> {
+    if (this.isShuttingDown || this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) return Promise.resolve(null)
+    const signature = this.getConfigSignature(config)
+    const connected = this.clients.get(config.id)
+    if (connected?.status === 'connected' && this.clientSignatures.get(config.id) === signature) return Promise.resolve(connected)
+    const current = this.connectionFlights.get(config.id)
+    if (current?.signature === signature && !current.controller.signal.aborted) {
+      if (priority === 'interactive') this.connectionScheduler.promote(current.controller.signal)
+      return current.promise
+    }
+    if (current) current.controller.abort(new Error('MCP configuration changed'))
+    let disposal = this.clientDisposals.get(config.id)?.promise
+    if (connected) disposal = this.removeClient(config.id, connected, new Error('MCP configuration changed'))
+
+    const controller = new AbortController()
+    const flight = { signature, config, client: null as McpClient | null, controller, promise: Promise.resolve(null) as Promise<McpClient | null> }
+    const connecting = this.connectionScheduler.run(async () => {
+      if (disposal) await disposal
+      if (controller.signal.aborted || this.isShuttingDown || this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) return null
+      const client = new McpClient(config)
+      flight.client = client
+      client.onStatusChange = (status, error) => { if (this.clients.get(config.id) === client) this.emitStatus(config.id, status, error) }
+      client.onToolsChange = () => { if (this.clients.get(config.id) === client) this.emitToolsUpdated(config.id) }
+      client.onLogChange = () => { if (this.clients.get(config.id) === client) this.emitLogs(config.id) }
       this.clients.set(config.id, client)
-    }
-    this.lastConnectAttempt.set(config.id, Date.now())
-    const connecting = (async (): Promise<McpClient | null> => {
-      await client.connect()
-      // Shutdown or disable may happen while the handshake is in flight.
-      if (this.isShuttingDown || this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) {
-        if (this.clients.get(config.id) === client) this.clients.delete(config.id)
+      this.clientSignatures.set(config.id, signature)
+      this.lastConnectAttempt.set(config.id, Date.now())
+      await client.connect({ signal: controller.signal })
+      if (controller.signal.aborted || this.isShuttingDown || this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) {
+        if (this.clients.get(config.id) === client) {
+          this.clients.delete(config.id)
+          this.clientSignatures.delete(config.id)
+        }
         await client.disconnect()
         this.emitStatus(config.id, 'disconnected')
         return null
       }
       return client
-    })()
+    }, controller.signal, priority).catch(error => {
+      if (controller.signal.aborted) return null
+      throw error
+    })
+    flight.promise = connecting
+    this.connectionFlights.set(config.id, flight)
     this.pendingConnections.add(connecting)
-    try {
-      return await connecting
-    } finally {
+    void connecting.finally(() => {
+      if (this.connectionFlights.get(config.id) === flight) this.connectionFlights.delete(config.id)
       this.pendingConnections.delete(connecting)
       for (const notify of this.pendingConnectionWaiters) notify()
       this.pendingConnectionWaiters.clear()
+    }).catch(error => log('[MCP] connection cleanup failed:', config.name, error instanceof Error ? error.message : String(error)))
+    return connecting
+  }
+
+  private async stopConnection(serverId: string, reason: Error): Promise<void> {
+    const flight = this.connectionFlights.get(serverId)
+    if (flight) flight.controller.abort(reason)
+    const client = this.clients.get(serverId)
+    if (client) await this.removeClient(serverId, client, reason)
+    if (flight) await flight.promise
+    else if (!client) this.emitStatus(serverId, 'disconnected')
+  }
+
+  /** Lazy-подключение: создаёт клиент если нет, подключает. */
+  private async ensureConnected(config: McpServerConfig): Promise<McpClient | null> {
+    if (this.isShuttingDown || this.disabledServerIds.has(config.id) || !this.getServerEnabled(config)) return null
+    const signature = this.getConfigSignature(config)
+    const client = this.clients.get(config.id)
+    if (client?.status === 'connected' && this.clientSignatures.get(config.id) === signature) return client
+    const flight = this.connectionFlights.get(config.id)
+    if (flight?.signature === signature && !flight.controller.signal.aborted) return flight.promise
+    if (client?.status === 'error') {
+      const lastAttempt = this.lastConnectAttempt.get(config.id) ?? 0
+      if (Date.now() - lastAttempt < McpManager.RECONNECT_COOLDOWN_MS) return null
     }
+    return this.startConnection(config, 'interactive')
   }
 
   // ── Агрегация тулов для чата ──────────────────────────────────────────────
@@ -562,7 +611,9 @@ export class McpManager {
       } else {
         // Не подключён (или ещё коннектится/упал) — не ждём. Запускаем/
         // продолжаем подключение в фоне для будущих сообщений.
-        this.ensureConnected(config).catch(() => { /* лог уже пишется внутри */ })
+        this.ensureConnected(config).catch(error => {
+          log('[MCP] lazy connect failed:', config.name, error instanceof Error ? error.message : String(error))
+        })
       }
     }
     return out

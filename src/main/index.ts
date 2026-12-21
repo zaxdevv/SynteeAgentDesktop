@@ -60,9 +60,7 @@ import { registerMemoryIPC } from './ipc/memory.ipc'
 import { registerProviderIPC } from './ipc/providers.ipc'
 import { registerDebugIPC } from './ipc/debug.ipc'
 import { registerImageIPC } from './ipc/image.ipc'
-import {
-  shutdownSidecar, sidecarHealth, addSidecarFailureHandler,
-} from '../core/sidecar/sidecarClient'
+import { shutdownSidecar, addSidecarFailureHandler } from '../core/sidecar/sidecarClient'
 import { installRustTokenCounter } from '../core/tokens/rustTokenCounter'
 import { stopSemanticIndexer } from '../core/memory/semanticIndex'
 import { projectMapManager } from '../core/projectMap/mapBuilder'
@@ -287,11 +285,14 @@ function maybeRestartForSidecarFailure(): void {
   }
 }
 
+const mainBootStartedAt = performance.now()
+
 app.whenReady().then(async () => {
   configurePerformanceDiagnostics(join(app.getPath('userData'), 'logs'))
   const stopPerformanceSampling = startPerformanceSampling()
   app.once('before-quit', stopPerformanceSampling)
   electronApp.setAppUserModelId('com.synteehelper.app')
+  console.info(`[boot] main ready in ${Math.round(performance.now() - mainBootStartedAt)}ms`)
 
   // ── syntee-plugin:// — файлы UI плагинов (iframe-панели) ──
   protocol.handle('syntee-plugin', handlePluginProtocol)
@@ -448,13 +449,6 @@ app.whenReady().then(async () => {
   // Token counting for the whole app runs on the sidecar's native cl100k_base
   // instead of the pure-JS BPE that used to block the main thread.
   installRustTokenCounter()
-  try {
-    const health = await sidecarHealth()
-    if (!health.ok) throw new Error('Rust sidecar health check returned not-ok')
-    log('[sidecar] Rust sidecar ready')
-  } catch (error) {
-    log('[sidecar] Rust sidecar startup unavailable: %s', error instanceof Error ? error.message : String(error))
-  }
   registerCommandsIPC()
   registerMentionsIPC()
   // Защищённые переменные (секреты юзера → system prompt)

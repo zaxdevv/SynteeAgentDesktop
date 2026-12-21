@@ -526,6 +526,14 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       // Прокидываем chatId и колбэки рабочей памяти
       agent.messageId = msgId
       agent.chatId = chatId
+      const persistenceData = workerData as Record<string, unknown>
+      if (!incognito && !isSubAgent && typeof persistenceData.taskGeneration === 'string') {
+        agent.taskGeneration = persistenceData.taskGeneration
+      }
+      // The main send handler validates the checkpoint and restores the original user input.
+      if (typeof persistenceData.persistenceCheckpointId === 'string') {
+        agent.resumePersistence = { checkpointId: persistenceData.persistenceCheckpointId }
+      }
       // Персист мини-агентов (конституция + recall-архив): main-чат, не
       // инкогнито — инкогнито не должен оставлять след на диске.
       agent.persistAssistantState = !incognito && !isSubAgent

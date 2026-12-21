@@ -2,16 +2,21 @@ import { useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import type { ModelCapability, ModelMeta } from '../../../../../shared/types'
 import AppIcon from '../AppIcon/AppIcon'
-import { CAP_LABELS } from '../../../utils/modelFormat'
 import {
   CAP_ICONS,
+  matchesCaps,
   PRICE_FILTERS,
   PRICE_FILTER_LABELS,
   type PriceFilter,
 } from '../../../utils/modelFilters'
 import './ModelFilterBar.css'
 
-const ALL_CAPS: ModelCapability[] = ['vision', 'video', 'audio_input', 'audio_output', 'tools', 'reasoning', 'code', 'image_gen', 'embedding', 'tts', 'stt']
+export const CAP_NAMES: Record<ModelCapability, string> = {
+  vision: 'Анализ изображений', video: 'Видео', audio_input: 'Аудиовход', audio_output: 'Аудиовыход',
+  tools: 'Инструменты', reasoning: 'Рассуждения', code: 'Код', image_gen: 'Создание изображений',
+  embedding: 'Эмбеддинги', tts: 'Синтез речи', stt: 'Распознавание речи',
+}
+const ALL_CAPS = Object.keys(CAP_NAMES) as ModelCapability[]
 
 interface ModelFilterBarProps {
   /** Загруженные модели — из них выводятся доступные capability-фильтры. */
@@ -38,8 +43,8 @@ export default function ModelFilterBar({
 }: ModelFilterBarProps) {
   // Какие caps реально встречаются в текущих моделях — пустые кнопки не рисуем.
   const availableCaps = useMemo(
-    () => ALL_CAPS.filter(c => models.some(m => m.capabilities.includes(c))),
-    [models]
+    () => ALL_CAPS.filter(c => activeCaps.includes(c) || models.some(m => matchesCaps(m, [c]))),
+    [models, activeCaps]
   )
 
   const hasActive = activeCaps.length > 0 || priceFilter !== 'any'
@@ -79,7 +84,9 @@ export default function ModelFilterBar({
                       type="button"
                       className={`model-filter-pill model-filter-pill--icon ${active ? 'model-filter-pill--active' : ''}`}
                       onClick={() => toggleCap(cap)}
-                      title={CAP_LABELS[cap]}
+                      title={CAP_NAMES[cap]}
+                      aria-label={CAP_NAMES[cap]}
+                      aria-pressed={active}
                       whileTap={{ scale: 0.88 }}
                       transition={{ type: 'spring', stiffness: 500, damping: 30 }}
                     >
@@ -99,6 +106,7 @@ export default function ModelFilterBar({
                     key={f}
                     type="button"
                     className={`model-filter-pill ${active ? 'model-filter-pill--active' : ''}`}
+                    aria-pressed={active}
                     onClick={() => onPriceChange(active ? 'any' : f)}
                     whileTap={{ scale: 0.92 }}
                     transition={{ type: 'spring', stiffness: 500, damping: 30 }}
@@ -112,6 +120,7 @@ export default function ModelFilterBar({
                   type="button"
                   className="model-filter-reset"
                   onClick={reset}
+                  aria-label="Сбросить фильтры"
                   title="Сбросить фильтры"
                   initial={{ opacity: 0, scale: 0.8 }}
                   animate={{ opacity: 1, scale: 1 }}

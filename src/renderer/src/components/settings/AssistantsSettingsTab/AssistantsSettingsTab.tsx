@@ -7,8 +7,9 @@ import Stepper from '../../ui/Stepper/Stepper'
 import AppIcon, { type IconName } from '../../ui/AppIcon/AppIcon'
 import { SectionTitle, Group, Field } from '../SettingsPrimitives'
 import { useToast } from '../../ui/Toast/Toast'
-import type { AssistantsSettings, AssistantLogEntry, AssistantRole, AgentStatsMap, AssistantHardwareAssessment, AssistantRuntimeStatus } from '../../../../../shared/assistants'
-import { ASSISTANT_MODEL_OPTIONS, DEFAULT_ASSISTANTS_SETTINGS } from '../../../../../shared/assistants'
+import { useChatStore } from '../../../store/chat.store'
+import type { AssistantsSettings, AssistantLogEntry, AssistantRole, AgentStatsMap, AssistantHardwareAssessment, AssistantRuntimeStatus, PersistenceCheckpointStatus } from '../../../../../shared/assistants'
+import { ASSISTANT_MODEL_OPTIONS, AUTO_REVIEW_MAX_PASSES, DEFAULT_ASSISTANTS_SETTINGS, normalizeAutoReviewSettings, normalizePersistenceModeSettings } from '../../../../../shared/assistants'
 import './AssistantsSettingsTab.css'
 
 type SetupPhase = { phase: string; percent: number }
@@ -85,9 +86,18 @@ const logDate = new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short', 
 const memoryFormat = new Intl.NumberFormat('ru', { maximumFractionDigits: 1 })
 const contextLabel = (size: number) => `${Math.round(size / 1024)}K токенов`
 
+const CHECKPOINT_STATUS: Record<PersistenceCheckpointStatus['status'], string> = {
+  ready: 'Сохранён', running: 'Запущен', completed: 'Завершён', failed: 'Ошибка',
+  cancelled: 'Остановлен', exhausted: 'Лимит исчерпан', approval_required: 'Нет подтверждения', blocked: 'Требуется сверка',
+}
+
 export default function AssistantsSettingsTab() {
   const addToast = useToast(s => s.add)
   const reduceMotion = useReducedMotion()
+  const chatId = useChatStore(state => state.currentChatId)
+  const [checkpointState, setCheckpointState] = useState<{ chatId: string; value: PersistenceCheckpointStatus | null; failed?: boolean } | null>(null)
+  const [resuming, setResuming] = useState(false)
+  const resumeInFlight = useRef(false)
   const [s, setS] = useState<AssistantsSettings>(DEFAULT_ASSISTANTS_SETTINGS)
   const [loaded, setLoaded] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -201,6 +211,45 @@ export default function AssistantsSettingsTab() {
   const profileApplied = recommendation && s.modelSize === recommendation.modelSize
     && s.ctxSize === recommendation.ctxSize && s.device === recommendation.device
   const locked = !loaded || saving
+  const review = normalizeAutoReviewSettings(s.autoReview)
+  const persistence = normalizePersistenceModeSettings(s.persistenceMode)
+  const persistenceEnabled = loaded && s.enabled && persistence.enabled
+  const currentCheckpoint = checkpointState?.chatId === chatId ? checkpointState : null
+  const checkpoint = currentCheckpoint?.value
+  useEffect(() => {
+    if (!chatId || !persistenceEnabled) return
+    let disposed = false
+    let pending = false
+    const inspect = async () => {
+      if (pending) return
+      pending = true
+      try {
+        const value = await window.syntee.assistants.getPersistenceCheckpoint(chatId)
+        if (!disposed) setCheckpointState({ chatId, value })
+      } catch {
+        if (!disposed) setCheckpointState({ chatId, value: null, failed: true })
+      } finally { pending = false }
+    }
+    void inspect()
+    const timer = setInterval(() => { if (!document.hidden) void inspect() }, 3000)
+    return () => { disposed = true; clearInterval(timer) }
+  }, [chatId, persistenceEnabled])
+
+  const resumeCheckpoint = async () => {
+    if (!chatId || !checkpoint?.resume || !persistenceEnabled || Date.now() >= checkpoint.deadlineAt || resumeInFlight.current) return
+    resumeInFlight.current = true
+    setResuming(true)
+    try {
+      await window.syntee.chat.send({ chatId, content: '', resumePersistence: checkpoint.resume })
+      setCheckpointState(state => state?.chatId === chatId ? null : state)
+      addToast('Проверка черновика запущена в исходном чате', 'success')
+    } catch {
+      addToast('Не удалось возобновить проверку. Проверьте состояние исходного чата.', 'error')
+    } finally {
+      resumeInFlight.current = false
+      setResuming(false)
+    }
+  }
   const modelLocked = locked || !s.enabled || setup !== null
   const isReady = status?.serverState === 'ready'
 
@@ -397,6 +446,69 @@ export default function AssistantsSettingsTab() {
             </div>
           )
         })}
+      </Group>
+
+      <Group id="assistants-review" icon="compass" title="Автопроверка"
+        note={!loaded ? undefined : !s.enabled ? 'Мини-агенты выключены' : review.enabled ? 'Включена' : 'Выключена'}>
+        <Field id="auto-review-enabled" label="Проверять результат перед ответом"
+          description="Основная модель сверит ответ с задачей и результатами инструментов. Она может исправить текст и точечно поправить уже изменённые файлы. Это требует дополнительных токенов.">
+          <Toggle aria-label="Автопроверка" value={review.enabled} disabled={locked || !s.enabled}
+            onChange={enabled => upd({ autoReview: { ...review, enabled } })} />
+        </Field>
+        <Field id="auto-review-passes" label="Максимум проходов"
+          description={`От 1 до ${AUTO_REVIEW_MAX_PASSES}. Первый проход проверяет результат, следующие — исправления. Если всё в порядке или нет прогресса, агент остановится раньше.`}>
+          <div role="group" aria-label="Максимум проходов автопроверки" aria-live="polite">
+            <Stepper value={review.maxPasses} min={1} max={AUTO_REVIEW_MAX_PASSES} disabled={locked || !s.enabled || !review.enabled}
+              onChange={maxPasses => upd({ autoReview: { ...review, maxPasses } })} />
+          </div>
+        </Field>
+        <p className="settings-card-intro">
+          Для обычных задач агента, без режима плана, активной цели и оркестрации. Проверка не повторяет команды и внешние действия. Её можно прервать кнопкой «Стоп».
+        </p>
+      </Group>
+
+      <Group id="assistants-persistence" icon="clock" title="Persistence Mode"
+        note={!loaded ? undefined : !s.enabled ? 'Мини-агенты выключены' : persistence.enabled ? 'Включён' : 'Выключен'}>
+        <Field id="persistence-enabled" label="Сохранять ход работы и проверять черновик"
+          description="Для обычных текстовых задач. Первый проход может читать проект и править файлы после подтверждения. Следующие проходы работают только с текстом.">
+          <Toggle aria-label="Persistence Mode" value={persistence.enabled} disabled={locked || !s.enabled}
+            onChange={enabled => upd({ persistenceMode: { ...persistence, enabled } })} />
+        </Field>
+        <Field id="persistence-mode" label="Профиль ограничений"
+          description="Обычный профиль: до 3 проходов, 60 секунд и 40K токенов. Расширенный профиль позволяет настроить пределы, но не снимает жёсткие потолки.">
+          <Select value={persistence.mode} disabled={locked || !s.enabled || !persistence.enabled}
+            options={[{ value: 'simple', label: 'Обычный' }, { value: 'advanced', label: 'Расширенный' }]}
+            onChange={mode => upd({ persistenceMode: normalizePersistenceModeSettings({ ...persistence, mode: mode as 'simple' | 'advanced' }) })} />
+        </Field>
+        {persistence.mode === 'advanced' && <>
+          <Field label="Максимум проходов" description="От 1 до 5; следующий запрос не отправляется после достижения лимита.">
+            <Stepper value={persistence.maxPasses} min={1} max={5} disabled={locked || !s.enabled || !persistence.enabled}
+              onChange={maxPasses => upd({ persistenceMode: { ...persistence, maxPasses } })} />
+          </Field>
+          <Field label="Максимум времени, сек." description="От 5 до 120 секунд от начала исходного запуска, включая время до восстановления.">
+            <Stepper value={Math.floor(persistence.maxDurationMs / 1000)} min={5} max={120} step={5}
+              disabled={locked || !s.enabled || !persistence.enabled}
+              onChange={seconds => upd({ persistenceMode: { ...persistence, maxDurationMs: seconds * 1000 } })} />
+          </Field>
+          <Field label="Максимум токенов" description="Бюджет на контекст и ответ резервируется до запроса. На провайдерах без лимита генерации режим недоступен.">
+            <Stepper value={persistence.maxTokens} min={1000} max={240000} step={1000} disabled={locked || !s.enabled || !persistence.enabled}
+              onChange={maxTokens => upd({ persistenceMode: { ...persistence, maxTokens } })} />
+          </Field>
+        </>}
+        {persistenceEnabled && <Field label="Контрольная точка текущего чата"
+          description="После остановки или перезапуска можно один раз проверить сохранённый черновик до истечения исходного лимита. Инструменты не запускаются.">
+          <div>
+            <p role="status" className="settings-card-intro">
+              {!chatId ? 'Сначала выберите исходный чат.' : currentCheckpoint?.failed ? 'Не удалось прочитать checkpoint.' :
+                !currentCheckpoint ? 'Проверяю состояние…' : !checkpoint ? 'Нет checkpoint для последней задачи.' :
+                  `${CHECKPOINT_STATUS[checkpoint.status]} · ${checkpoint.pass}/${checkpoint.passLimit}. ${checkpoint.reason ?? 'Черновик доступен для проверки.'}`}
+            </p>
+            {checkpoint?.resume && <button type="button" className="settings-btn"
+              disabled={locked || resuming} onClick={() => void resumeCheckpoint()}>
+              {resuming ? 'Запускаю…' : 'Возобновить проверку черновика'}
+            </button>}
+          </div>
+        </Field>}
       </Group>
 
       <Group id="assistants-advanced" icon="settings" title="Параметры контекста">

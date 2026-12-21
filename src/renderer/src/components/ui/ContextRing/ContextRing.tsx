@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useId } from 'react'
 import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import type { ContextInfo } from '../../../hooks/useContextCounter'
@@ -38,7 +38,13 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
   const [managerChatId, setManagerChatId] = useState<string | null>(null)
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null)
   const [panelPos, setPanelPos] = useState({ bottom: 0, left: 0 })
+  const panelId = useId()
+  const panelRef = useRef<HTMLDivElement>(null)
   const ringRef = useRef<HTMLButtonElement>(null)
+  const closePanel = () => {
+    setPanelOpen(false)
+    ringRef.current?.focus()
+  }
   const accountId = useAuthStore(state => state.user?.id)
   const [accountCost, setAccountCost] = useState<{ id: string; cents: number | null } | null>(null)
   const [accountLoading, setAccountLoading] = useState(false)
@@ -106,13 +112,17 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
 
   useEffect(() => {
     if (!panelOpen) return
-    const handler = (e: MouseEvent) => {
+    panelRef.current?.focus({ preventScroll: true })
+    const outside = (e: Event) => {
       if (ringRef.current?.contains(e.target as Node)) return
-      const panel = document.getElementById('ctx-panel')
-      if (!panel?.contains(e.target as Node)) setPanelOpen(false)
+      if (!panelRef.current?.contains(e.target as Node)) setPanelOpen(false)
     }
-    document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
+    document.addEventListener('mousedown', outside)
+    document.addEventListener('focusin', outside)
+    return () => {
+      document.removeEventListener('mousedown', outside)
+      document.removeEventListener('focusin', outside)
+    }
   }, [panelOpen])
 
   return (
@@ -123,10 +133,15 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
         onClick={() => { setTooltipPos(null); if (!info && chatId) { setManagerChatId(chatId); return }; if (panelOpen) setPanelOpen(false); else openPanel() }}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
-        title=""
+        type="button"
+        aria-label={info ? `Контекст: ${info.source === 'real' ? '' : 'около '}${Math.round(percent)}%` : 'Управлять контекстом'}
+        aria-haspopup="dialog"
+        aria-expanded={panelOpen && !!info}
+        aria-controls={panelOpen && info ? panelId : undefined}
+        onKeyDown={event => { if (event.key === 'Escape') { setPanelOpen(false); setTooltipPos(null) } }}
       >
         <svg width={SIZE} height={SIZE} viewBox={`0 0 ${SIZE} ${SIZE}`}>
-          <circle cx={SIZE/2} cy={SIZE/2} r={R} fill="none" stroke="rgba(255,255,255,0.1)" strokeWidth={STROKE} />
+          <circle cx={SIZE/2} cy={SIZE/2} r={R} fill="none" stroke="var(--border)" strokeWidth={STROKE} />
           <circle
             cx={SIZE/2} cy={SIZE/2} r={R} fill="none"
             stroke={color} strokeWidth={STROKE} strokeLinecap="round"
@@ -147,7 +162,7 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
           style={{ left: tooltipPos.x, top: tooltipPos.y - 40 }}
         >
           {info.source === 'real' ? '✓ ' : '≈ '}
-          {formatNum(info.total)} / {formatNum(info.limit)} tok
+          {formatNum(info.total)} / {formatNum(info.limit)} ток.
           <span className="ctx-tooltip-pct"> {percent.toFixed(1)}%</span>
         </div>,
         document.body
@@ -158,9 +173,18 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
         <AnimatePresence>
           {panelOpen && info && (
             <motion.div
-              id="ctx-panel"
+              id={panelId}
+              ref={panelRef}
+              onKeyDown={event => {
+                if (event.key !== 'Escape') return
+                event.stopPropagation()
+                closePanel()
+              }}
               className="ctx-panel"
-              style={{ bottom: panelPos.bottom, left: panelPos.left }}
+              role="dialog"
+              aria-label="Сведения о контексте"
+              tabIndex={-1}
+              style={{ bottom: panelPos.bottom, left: panelPos.left, maxHeight: `calc(100vh - ${panelPos.bottom + 8}px)` }}
               initial={{ opacity: 0, y: 12, scale: 0.96 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 12, scale: 0.96 }}
@@ -168,8 +192,8 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
             >
               <div className="ctx-panel-header">
                 <span className="ctx-panel-title">{info.scope === 'next_request' ? 'Следующий запрос' : 'Контекст запроса'}</span>
-                <span className="ctx-panel-model">{info.modelId}</span>
-                <button className="ctx-panel-close" onClick={() => setPanelOpen(false)}>✕</button>
+                <span className="ctx-panel-model" title={info.modelId}>{info.modelId}</span>
+                <button type="button" className="ctx-panel-close" aria-label="Закрыть сведения о контексте" onClick={closePanel}>✕</button>
               </div>
 
               <div className="ctx-bar-wrap">
@@ -180,53 +204,53 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
               </div>
               <div className="ctx-bar-label">
                 {info.source === 'real' ? '✓' : '≈'} {formatNum(info.total)} / {formatNum(info.limit)} токенов ({percent.toFixed(1)}%)
-                <span>{info.source === 'real' ? ' по данным API' : ' оценка'}</span>
+                <span>{info.source === 'real' ? ' по данным API' : ' оценка'}{info.compressed ? ' · после сжатия' : ''}</span>
               </div>
 
               <div className="ctx-rows">
                 {info.systemPrompt > 0 && (
                   <div className="ctx-row">
                     <span className="ctx-row-label">Системный промпт</span>
-                    <span className="ctx-row-val">≈ {formatNum(info.systemPrompt)} tok</span>
+                    <span className="ctx-row-val">≈ {formatNum(info.systemPrompt)} ток.</span>
                   </div>
                 )}
                 {info.history > 0 && (
                   <div className="ctx-row">
-                    <span className="ctx-row-label">История и ввод</span>
-                    <span className="ctx-row-val">≈ {formatNum(info.history)} tok</span>
+                    <span className="ctx-row-label">{info.currentInput ? 'История' : 'История и ввод'}</span>
+                    <span className="ctx-row-val">≈ {formatNum(info.history)} ток.</span>
                   </div>
                 )}
                 {(info.breakdown?.toolResults ?? 0) > 0 && (
                   <div className="ctx-row">
                     <span className="ctx-row-label">Результаты инструментов</span>
-                    <span className="ctx-row-val">≈ {formatNum(info.breakdown.toolResults ?? 0)} tok</span>
+                    <span className="ctx-row-val">≈ {formatNum(info.breakdown.toolResults ?? 0)} ток.</span>
                   </div>
                 )}
                 {info.toolCallsTokens > 0 && (
                   <div className="ctx-row ctx-row-indent">
                     <span className="ctx-row-label">Схемы инструментов</span>
                     <span className="ctx-row-val">
-                      ≈ {formatNum(info.toolCallsTokens)} tok
+                      ≈ {formatNum(info.toolCallsTokens)} ток.
                     </span>
                   </div>
                 )}
                 {(info.breakdown?.protocol ?? 0) > 0 && (
                   <div className="ctx-row">
                     <span className="ctx-row-label">Служебные токены</span>
-                    <span className="ctx-row-val">≈ {formatNum(info.breakdown.protocol ?? 0)} tok</span>
+                    <span className="ctx-row-val">≈ {formatNum(info.breakdown.protocol ?? 0)} ток.</span>
                   </div>
                 )}
                 {info.currentInput > 0 && (
                   <div className="ctx-row">
                     <span className="ctx-row-label">Черновик</span>
-                    <span className="ctx-row-val">≈ {formatNum(info.currentInput)} tok</span>
+                    <span className="ctx-row-val">≈ {formatNum(info.currentInput)} ток.</span>
                   </div>
                 )}
                 {info.breakdown?.cacheReadTokens != null && info.breakdown.cacheReadTokens > 0 && (
                   <div className="ctx-row ctx-row-indent">
                     <span className="ctx-row-label">↳ Кэш (чтение)</span>
                     <span className="ctx-row-val">
-                      {formatNum(info.breakdown.cacheReadTokens)} tok
+                      {formatNum(info.breakdown.cacheReadTokens)} ток.
                     </span>
                   </div>
                 )}
@@ -234,17 +258,21 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
                   <div className="ctx-row ctx-row-indent">
                     <span className="ctx-row-label">↳ Кэш (запись)</span>
                     <span className="ctx-row-val">
-                      {formatNum(info.breakdown.cacheWriteTokens)} tok
+                      {formatNum(info.breakdown.cacheWriteTokens)} ток.
                     </span>
                   </div>
                 )}
-                {info.reserved > 0 && <div className="ctx-row ctx-row-reserved">
-                  <span className="ctx-row-label">Резерв ответа</span>
-                  <span className="ctx-row-val">{formatNum(info.reserved)} tok</span>
-                </div>}
                 <div className="ctx-row ctx-row-total">
-                  <span className="ctx-row-label">Итого</span>
+                  <span className="ctx-row-label">Входные токены</span>
                   <span className="ctx-row-val">{formatNum(info.total)} / {formatNum(info.limit)}</span>
+                </div>
+                <div className="ctx-row ctx-row-reserved">
+                  <span className="ctx-row-label">Резерв на ответ</span>
+                  <span className="ctx-row-val">{formatNum(info.reserved)}</span>
+                </div>
+                <div className="ctx-row ctx-row-reserved">
+                  <span className="ctx-row-label">Свободно с учётом резерва</span>
+                  <span className="ctx-row-val">{formatNum(Math.max(0, info.limit - info.total - info.reserved))}</span>
                 </div>
               </div>
 
@@ -310,7 +338,9 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
 
               {info.warning && (
                 <div className={`ctx-alert${info.critical ? ' ctx-alert-crit' : ''}`}>
-                  {info.critical ? '⚠ Контекст почти заполнен' : '⚠ Контекст заметно вырос'}
+                  {info.total > info.limit ? 'Превышен размер окна контекста'
+                    : info.total + info.reserved > info.limit ? 'Для ответа осталось меньше резерва'
+                    : info.critical ? 'Контекст почти заполнен' : 'Контекст заметно вырос'}
                 </div>
               )}
             </motion.div>

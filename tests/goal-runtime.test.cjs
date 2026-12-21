@@ -200,6 +200,8 @@ const { Agent } = load('src/core/agent/Agent.ts', {
   },
   './goalRuntime': { GoalRuntime },
   './goalEvaluator': goalEvaluatorMock,
+  './persistenceMode': load('src/core/agent/persistenceMode.ts'),
+  './review/autoReview': load('src/core/agent/review/autoReview.ts'),
 }, anyStub())
 
 function makeAgent(goal) {

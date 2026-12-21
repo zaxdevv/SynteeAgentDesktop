@@ -63,8 +63,9 @@ test('billing panel shows incomplete totals even when every accepted request lac
   const { renderToStaticMarkup } = require('react-dom/server')
   let state = 0
   const states = [true, null, null, { bottom: 0, left: 0 }, null, false]
+  let ref = 0
   const { default: ContextRing } = load('src/renderer/src/components/ui/ContextRing/ContextRing.tsx', {
-    react: { useState: initial => [states[state++] ?? initial, () => {}], useRef: current => ({ current }), useEffect: () => {} },
+    react: { useState: initial => [states[state++] ?? initial, () => {}], useRef: current => ({ current }), useId: () => `test-panel-${ref++}`, useEffect: () => {} },
     'react-dom': { createPortal: children => children },
     'framer-motion': { motion: { div: ({ children, id, className, style }) => React.createElement('div', { id, className, style }, children) }, AnimatePresence: ({ children }) => children },
     '../AppIcon/AppIcon': { default: () => null, __esModule: true },
@@ -176,7 +177,7 @@ test('the latest measurement wins and a foreign chat never leaks in', () => {
   }
   const { useContextCounter } = load('src/renderer/src/hooks/useContextCounter.ts', {
     react,
-    '@shared/constants': { IPC_EVENTS: { CONTEXT_USAGE: 'usage', CHAT_COMPACTED: 'compact' } },
+    '@shared/constants': { IPC_EVENTS: { CONTEXT_USAGE: 'usage', CHAT_RUN_STATUS: 'run', CHAT_COMPACTED: 'compact' } },
     '@shared/contextUsage': contextUsage,
   }, {
     window: { syntee: {
@@ -228,7 +229,7 @@ test('draft tokens only change the idle next-request estimate', () => {
   const events = new Map()
   const hooks = hookRuntime()
   const { useContextCounter } = load('src/renderer/src/hooks/useContextCounter.ts', {
-    react: hooks.react, '@shared/constants': { IPC_EVENTS: { CONTEXT_USAGE: 'usage' } },
+    react: hooks.react,     '@shared/constants': { IPC_EVENTS: { CONTEXT_USAGE: 'usage', CHAT_RUN_STATUS: 'run', CHAT_COMPACTED: 'compact' } },
     '@shared/contextUsage': contextUsage,
   }, {
     setTimeout: fn => { fn(); return 1 },
@@ -254,4 +255,62 @@ test('draft tokens only change the idle next-request estimate', () => {
   events.get('usage')({ ...event, source: 'estimate', scope: 'next_request' })
   value = render()
   assert.equal(value.total, 800 + contextUsage.estimateDraftTokens('draft '.repeat(100)))
+})
+
+test('context ring ignores stale, cancelled and wrong-model usage, then accepts the next run', () => {
+  const events = new Map()
+  const hooks = hookRuntime()
+  const effectCleanups = []
+  let effectIndex = 0
+  const react = { ...hooks.react, useEffect: effect => {
+    effectIndex++
+    const dispose = effect()
+    if (dispose) effectCleanups.push(dispose)
+  } }
+  const { useContextCounter } = load('src/renderer/src/hooks/useContextCounter.ts', {
+    react, '@shared/constants': { IPC_EVENTS: { CONTEXT_USAGE: 'usage', CHAT_RUN_STATUS: 'run', CHAT_COMPACTED: 'compact' } },
+    '@shared/contextUsage': contextUsage,
+  }, { setTimeout: fn => { fn(); return 1 }, clearTimeout: () => {}, window: { syntee: {
+    on: (name, fn) => { events.set(name, fn); return () => events.delete(name) }, context: { calculate: async () => {} },
+  } } })
+  const options = { chatId: 'a', currentInput: '', modelId: 'model-a', providerId: 'provider-a', isRunning: false }
+  const baseTs = Date.now()
+  const render = () => { effectIndex = 0; return hooks.render(useContextCounter, options) }
+  try {
+    let value = render()
+    const usage = events.get('usage')
+    usage({ chatId: 'a', source: 'estimate', scope: 'next_request', projection: true, modelId: 'model-a', providerId: 'provider-a', estimated: 1000, limit: 2000, ts: baseTs, breakdown: { history: 1000, system: 0, tools: 0, current: 0 } })
+    value = render()
+    assert.equal(value.total, 1000 + contextUsage.estimateDraftTokens(''))
+    options.currentInput = 'new draft'
+    value = render()
+    assert.equal(value.currentInput, contextUsage.estimateDraftTokens('new draft'), 'draft changes are derived immediately')
+    usage({ chatId: 'a', source: 'estimate', scope: 'next_request', modelId: 'model-old', providerId: 'provider-a', estimated: 99, limit: 100, ts: baseTs + 1, breakdown: { history: 99, system: 0, tools: 0, current: 0 } })
+    value = render()
+    assert.equal(value.total, 1000 + contextUsage.estimateDraftTokens('new draft'))
+
+    const run = events.get('run')
+    run({ chatId: 'a', status: 'running', msgId: 'run-1', ts: baseTs + 2 })
+    options.isRunning = true
+    value = render()
+    usage({ chatId: 'a', source: 'real', scope: 'request', modelId: 'model-a', providerId: 'provider-a', estimated: 700, limit: 2000, ts: baseTs + 3, breakdown: { history: 700, system: 0, tools: 0, current: 0 } })
+    value = render()
+    assert.equal(value.total, 700)
+    run({ chatId: 'a', status: 'cancelled', msgId: 'run-1', ts: baseTs + 4 })
+    options.isRunning = false
+    value = render()
+    usage({ chatId: 'a', source: 'real', scope: 'request', modelId: 'model-a', providerId: 'provider-a', estimated: 99, limit: 100, ts: baseTs + 5, breakdown: { history: 99, system: 0, tools: 0, current: 0 } })
+    value = render()
+    assert.equal(value, null, 'cancelled worker reports cannot restore an in-flight snapshot')
+
+    usage({ chatId: 'a', source: 'estimate', scope: 'next_request', projection: true, modelId: 'model-a', providerId: 'provider-a', estimated: 600, limit: 2000, ts: baseTs + 6, breakdown: { history: 600, system: 0, tools: 0, current: 0 } })
+    value = render()
+    assert.equal(value.total, 600 + contextUsage.estimateDraftTokens('new draft'))
+    options.modelId = 'model-b'
+    value = render()
+    assert.equal(value, null, 'changing model immediately invalidates its previous limit')
+    events.get('usage')({ chatId: 'a', source: 'estimate', scope: 'next_request', projection: true, modelId: 'model-b', providerId: 'provider-a', estimated: 500, limit: 5000, ts: baseTs + 7, breakdown: { history: 500, system: 0, tools: 0, current: 0 } })
+    value = render()
+    assert.equal(value.total, 500 + contextUsage.estimateDraftTokens('new draft'))
+  } finally { effectCleanups.forEach(dispose => dispose()) }
 })

@@ -558,6 +558,8 @@ const synteeAPI = {
       slashCommand?: { name: string; args: string }
       incognito?: boolean
       userMsgId?: string
+      /** Explicit recovery of the last task's saved draft; main validates it. */
+      resumePersistence?: import('../shared/assistants').PersistenceResumeRequest
       planningMode?: boolean
       askMode?: boolean
       imageMode?: boolean
@@ -882,6 +884,7 @@ const synteeAPI = {
     lmStudioStatus: () => ipcRenderer.invoke('providers:lmStudioStatus') as Promise<boolean>,
     save: (provider: unknown) => ipcRenderer.invoke('providers:save', provider),
     delete: (id: string) => ipcRenderer.invoke('providers:delete', id),
+    restoreGateway: () => ipcRenderer.invoke('providers:restoreGateway'),
     testKey: (providerId: string, provider?: unknown) => ipcRenderer.invoke('providers:testKey', providerId, provider),
     fetchModels: (providerId: string) => ipcRenderer.invoke('providers:fetchModels', providerId),
   },
@@ -1375,6 +1378,8 @@ const synteeAPI = {
 
   assistants: {
     getSettings: () => ipcRenderer.invoke('assistants:getSettings') as Promise<import('../shared/assistants').AssistantsSettings>,
+    getPersistenceCheckpoint: (chatId: string) =>
+      ipcRenderer.invoke('assistants:getPersistenceCheckpoint', chatId) as Promise<import('../shared/assistants').PersistenceCheckpointStatus | null>,
     updateSettings: (patch: Partial<import('../shared/assistants').AssistantsSettings>) =>
       ipcRenderer.invoke('assistants:updateSettings', patch) as Promise<import('../shared/assistants').AssistantsSettings>,
     getLog: (since?: number, limit?: number) => ipcRenderer.invoke('assistants:getLog', since, limit) as Promise<import('../shared/assistants').AssistantLogEntry[]>,

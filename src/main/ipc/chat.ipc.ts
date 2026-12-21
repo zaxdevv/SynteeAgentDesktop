@@ -86,7 +86,11 @@ import { registerProjectsIPC } from './projects.ipc'
 import { registerCheckpointIPC } from './chatCheckpoint.ipc'
 import { registerForkIPC } from './chatFork.ipc'
 import {} from './mentions.ipc'
-import { initializeDelegatedChats } from '../services/delegatedChats'
+import {
+  cancelWaitingDelegations, delegatedChatDeleted, delegatedQueueRemoved,
+  initializeDelegatedChats, setDelegatedConcurrency, shutdownDelegatedChats,
+} from '../services/delegatedChats'
+import { DELEGATED_CONCURRENCY_SETTING } from '../../shared/delegatedChatsSettings'
 import { getDelegatedRequest } from '../../core/db/delegatedChats'
 
 // Разбитые модули chat.ipc (рефакторинг — код перенесён как есть).
@@ -234,10 +238,14 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
       run.worker.terminate()
       run.doneSent = true
       activeRuns.delete(chatId)
+    } else {
+      const preparing = activeRunMeta.get(chatId)
+      if (preparing && getDelegatedRequest(chatId, preparing.msgId)) cancelledDelegatedStarts.add(preparing.msgId)
     }
     activeRunMeta.delete(chatId)
     updateForegroundBusy()
     chatQueues.delete(chatId)
+    delegatedChatDeleted(chatId)
     cancelIdleExtraction(chatId)
     // Archivist может дописывать факты уже после удаления чата — отменяем и
     // ставим томбстон, чтобы строки памяти не «воскресли» для мёртвого чата.
@@ -421,6 +429,12 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
   // Programmatic-API для main-модулей (DotManager) + IPC-регистрация.
   setChatSendImpl((params) => chatSendHandler(store, mainWindow, params))
   initializeDelegatedChats()
+  setDelegatedConcurrency(store.get(DELEGATED_CONCURRENCY_SETTING))
+  const unsubscribeDelegation = store.onDidChange(DELEGATED_CONCURRENCY_SETTING, setDelegatedConcurrency)
+  app.once('before-quit', () => {
+    shutdownDelegatedChats()
+    unsubscribeDelegation()
+  })
   // Reserved response IDs are main-only; renderer may not overwrite stored messages.
   ipcMain.handle('chat:send', (_, params: Parameters<typeof chatSendHandler>[2]) => chatSendHandler(store, mainWindow, { ...params, assistantMsgId: undefined }))
 
@@ -592,10 +606,9 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     if (queue && index >= 0) {
       queue.splice(index, 1)
       if (!queue.length) chatQueues.delete(chatId)
-      // Mark it cancelled even after removing from FIFO: drainQueue may already
-      // have shifted this request and be inside async preparation.
-      if (getDelegatedRequest(chatId, requestId)) cancelledDelegatedStarts.add(requestId)
-      else cancelledRegularStarts.add(requestId)
+      // An item removed synchronously from the FIFO will never enter preparation.
+      // There is no worker to consume a cancellation marker for this ID.
+      delegatedQueueRemoved(chatId, requestId)
       emitQueueUpdate(win, chatId)
       // Do not emit a chat-wide terminal event: another request may still run.
       return true
@@ -624,10 +637,9 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
       const run = activeRuns.get(chatId)
       if (run) {
         stopRun(run)
-        // activeRuns/activeRunMeta уже сброшены в sendDone; этот delete —
-        // подстраховка на случай если sendDone был no-op (doneSent=true).
-        activeRuns.delete(chatId)
-        activeRunMeta.delete(chatId)
+        // sendDone may already have moved the next request into this slot.
+        if (activeRuns.get(chatId) === run) activeRuns.delete(chatId)
+        if (activeRunMeta.get(chatId)?.msgId === run.msgId) activeRunMeta.delete(chatId)
         emitQueueUpdate(win, chatId)
       } else {
         // Прекращаем подготовку конкретного запроса. Meta оставляем до того,
@@ -640,22 +652,32 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
           else cancelledRegularStarts.add(meta.msgId)
           emitQueueUpdate(win, chatId)
           emitRunStatus(win, chatId, 'cancelled', meta.msgId)
-        } else if (chatQueues.has(chatId)) {
-          chatQueues.delete(chatId)
-          emitQueueUpdate(win, chatId)
-          emitRunStatus(win, chatId, 'cancelled')
+        } else {
+          cancelWaitingDelegations(chatId)
+          const queue = chatQueues.get(chatId)
+          if (queue) {
+            chatQueues.delete(chatId)
+            for (const item of queue) delegatedQueueRemoved(chatId, item.meta.msgId)
+            emitQueueUpdate(win, chatId)
+            emitRunStatus(win, chatId, 'cancelled')
+          }
         }
       }
     } else {
-      // Legacy: останавливаем все активные запуски
-      const chatIds = new Set<string>()
-      for (const [cid, run] of activeRuns) {
-        chatIds.add(cid)
-        stopRun(run)
+      // Remove waiters before stopRun/sendDone can dispatch another request.
+      cancelWaitingDelegations()
+      const chatIds = new Set([...activeRuns.keys(), ...activeRunMeta.keys(), ...chatQueues.keys()])
+      for (const [cid, queue] of chatQueues) {
+        for (const item of queue) delegatedQueueRemoved(cid, item.meta.msgId)
       }
-      activeRuns.clear()
-      activeRunMeta.clear()
       chatQueues.clear()
+      for (const [cid, meta] of activeRunMeta) {
+        if (activeRuns.has(cid)) continue
+        if (getDelegatedRequest(cid, meta.msgId)) cancelledDelegatedStarts.add(meta.msgId)
+        else cancelledRegularStarts.add(meta.msgId)
+        emitRunStatus(win, cid, 'cancelled', meta.msgId)
+      }
+      for (const run of activeRuns.values()) stopRun(run)
       for (const cid of chatIds) emitQueueUpdate(win, cid)
     }
   })
@@ -677,8 +699,9 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     if (!q) return false
     const idx = q.findIndex(item => item.meta.queueId === queueId)
     if (idx === -1) return false
-    q.splice(idx, 1)
+    const [removed] = q.splice(idx, 1)
     if (q.length === 0) chatQueues.delete(chatId)
+    delegatedQueueRemoved(chatId, removed.meta.msgId)
     emitQueueUpdate(mainWindow.getWindow(), chatId)
     return true
   })
@@ -848,18 +871,32 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
       return { error: 'Сжатие уже идёт — дождитесь завершения.' }
     }
 
-    // Итог компакции для терминального run-статуса в finally
-    // (done/cancelled/error) — сайдбар-бейдж после завершения сжатия.
-    let compactOutcome: 'done' | 'cancelled' | 'error' = 'done'
+    // Резервируем слот до чтения истории и любых async-операций. Только
+    // владелец слота может записать результат и разблокировать очередь.
+    const controller = new AbortController()
+    const { signal } = controller
+    compactRuns.set(chatId, controller)
+    let compactOutcome: 'done' | 'cancelled' | 'error' = 'error'
+
+    // Stop должен освободить чат, даже если провайдер не завершил Promise.
+    // Поздние токены и завершение старого запроса не принадлежат новому запуску.
+    const cancellable = async <T>(work: Promise<T>): Promise<T> => {
+      let abort: () => void
+      const stopped = new Promise<never>((_, reject) => {
+        abort = () => reject(signal.reason)
+        if (signal.aborted) abort()
+        else signal.addEventListener('abort', abort, { once: true })
+      })
+      try { return await Promise.race([work, stopped]) }
+      finally { signal.removeEventListener('abort', abort!) }
+    }
 
     try {
+      updateForegroundBusy()
+      emitRunStatus(mainWindow.getWindow(), chatId, 'compacting')
       const storeData: Record<string, unknown> = {}
       const storeKeys = [
-        'apiKey', 'apiEndpoint', 'providers', 'modelAssignments', 'customModels',
-        'temperature', 'maxTokens', 'reasoningValue', 'agentSettings', 'agentPermissions', 'projectPermissions', 'chatApprovalAllowlist', 'integrations',
-        'voiceId', 'embeddingModel',
-        'imageProviderId', 'imageModelId', 'imageDefaultSize', 'imageDefaultQuality',
-        'contextSettings',
+        'modelAssignments', 'customModels', 'cachedModels', 'mainModel', 'summaryModel', 'contextSettings',
       ]
       for (const k of storeKeys) {
         const v = store.get(k)
@@ -869,83 +906,70 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
 
       // Manual compaction still needs full-history statistics for UI.
       const history = getMessagesCached(chatId)
-      const liveMessages = getLiveMessages(history)
+      // Учитываем видимость, но не подмешиваем старые закрепления из-за
+      // divider: иначе повторный /compact мог бы снова сжать старый контекст.
+      const live = getLiveMessages(history)
+      const liveIds = new Set(live.map(m => m.id))
+      const liveMessages = filterContextHistory(chatId, live).filter(m => liveIds.has(m.id))
       const rawHistory = buildContextHistory(liveMessages)
       if (rawHistory.length === 0) {
-        return { error: 'Чат пуст — нечего сжимать.' }
+        return { error: 'Нет новых сообщений для сжатия.' }
       }
 
-      let storedSummary = ''
-      try { storedSummary = getChatSummary(chatId) } catch { /* ok */ }
-
+      // Не перезаписываем резюме с нуля при ошибке чтения из БД.
+      const storedSummary = getChatSummary(chatId)
       const realContextWindow = getModelContextWindow(storeData)
-      const rollingSettings = { ...ctxSettings, contextLimitTokens: realContextWindow }
-      // Ключ калибровки оценки для пост-сжатого снапшота (см. context:calculate).
-      const calibration = calibrationKey(
-        (storeData.modelAssignments as Array<{ role: string; providerId?: string }> | undefined)?.find(a => a.role === 'main')?.providerId,
-        (storeData.modelAssignments as Array<{ role: string; modelId?: string }> | undefined)?.find(a => a.role === 'main')?.modelId,
-      )
-
-      // AbortController для отмены /compact пользователем (Stop-кнопка).
-      // chat:compact:cancel зовёт controller.abort() → streamChat разрывает
-      // стрим и onDone'ит с partial-текстом; summaryFn возвращает partial;
-      // applyRollingWindowAsync возвращает CompressResult; но пост-awaits
-      // guard'ы ниже НЕ пускают запись summary/divider в БД — чат остаётся
-      // байт-идентичным состоянию до компакции.
-      const controller = new AbortController()
-      compactRuns.set(chatId, controller)
-      updateForegroundBusy()
-      // Статус для сайдбара/табов: чат «сжимает контекст» (спиннер в списке
-      // чатов). Терминальный статус эмитится в finally ниже.
-      emitRunStatus(mainWindow.getWindow(), chatId, 'compacting')
+      const assignments = storeData.modelAssignments as Array<{ role: string; providerId?: string; modelId?: string }> | undefined
+      const main = assignments?.find(a => a.role === 'main')
+      const summary = assignments?.find(a => a.role === 'summary')
+      const calibration = calibrationKey(main?.providerId, main?.modelId)
+      const mainModel = main?.modelId || storeData.mainModel
+      const summaryModel = summary?.modelId || storeData.summaryModel || mainModel
+      const sameModel = (summary?.providerId || '') === (main?.providerId || '') && summaryModel === mainModel
 
       const summaryFn = async (systemPrompt: string, userContent: string): Promise<string> => {
         const aiClient = new AIClient(store, { chatId, source: 'compaction' })
-        let result = ''
-        // Сигнал рендереру: начало стрима резюме (сброс накопленного текста
-        // в compacting-индикаторе). Только manual /compact — авто-компакция
-        // идёт перед AI-ответом, индикатора нет, стримить бессмысленно.
         const sender = event.sender
-        if (!sender.isDestroyed()) {
-          sender.send(IPC_EVENTS.CHAT_COMPACT_STREAM, { chatId, start: true })
-        }
-        const streamOpts = {
-          onToken: (t: string) => {
-            result += t
-            if (!sender.isDestroyed()) {
-              sender.send(IPC_EVENTS.CHAT_COMPACT_STREAM, { chatId, chunk: t })
+        const roles = sameModel ? ['summary'] as const : ['summary', 'main'] as const
+        for (const role of roles) {
+          signal.throwIfAborted()
+          // У каждой попытки свой буфер и свой start: partial первой модели
+          // не попадает ни в новое резюме, ни в предпросмотр второй попытки.
+          let text = ''
+          let done = false
+          let closed = false
+          let failure: Error | undefined
+          if (!sender.isDestroyed()) sender.send(IPC_EVENTS.CHAT_COMPACT_STREAM, { chatId, start: true })
+          try {
+            await aiClient.streamChat([{ role: 'user', content: userContent }], {
+              onToken: chunk => {
+                if (closed || done || failure || signal.aborted || compactRuns.get(chatId) !== controller) return
+                text += chunk
+                if (!sender.isDestroyed()) sender.send(IPC_EVENTS.CHAT_COMPACT_STREAM, { chatId, chunk })
+              },
+              onDone: full => { done = true; text = full ?? text },
+              // streamChat может вызвать onError ПОСЛЕ токенов и вернуть fulfilled Promise.
+              onError: error => { failure = error ?? new Error('stream failed') },
+            }, role, systemPrompt, signal)
+            signal.throwIfAborted()
+            if (failure) throw failure
+            if (!done || !text.trim()) throw new Error('empty or incomplete summary')
+            return text.trim()
+          } catch (error) {
+            const err = error as { name?: string; code?: string; message?: string } | null
+            if (signal.aborted || err?.name === 'AbortError' || err?.name === 'CanceledError'
+              || err?.code === 'ABORT_ERR' || err?.code === 'ERR_CANCELED'
+              || /^(?:aborted|cancelled|canceled)$/i.test(err?.message ?? String(error))) {
+              controller.abort()
+              throw error
             }
-          },
-          onDone: () => {},
-          onError: () => {},
+            log('[chat:compact] chatId=%s role=%s failed: %s', chatId, role, err?.message ?? String(error))
+            if (role === 'main' || sameModel) throw error
+          } finally {
+            closed = true
+          }
         }
-        try {
-          await aiClient.streamChat(
-            [{ role: 'user', content: userContent }],
-            streamOpts,
-            'summary',
-            systemPrompt,
-            controller.signal,
-          )
-          // streamChat вызывает onError() и возвращается БЕЗ throw —
-          // result остаётся пустым. Проверяем и бросаем, чтобы catch
-          // переключил на main-модель, а при повторном пустом результате —
-          // applyRollingWindowAsync активировал механический fallback.
-          if (!result) throw new Error('summary model returned empty')
-        } catch {
-          // Если summary-модель не сработала — fallback на main (модель чата)
-          if (controller.signal.aborted) throw new Error('aborted')
-          result = ''
-          await aiClient.streamChat(
-            [{ role: 'user', content: userContent }],
-            streamOpts,
-            'main',
-            systemPrompt,
-            controller.signal,
-          )
-          if (!result) throw new Error('main model returned empty')
-        }
-        return result
+        throw new Error('No summary model')
       }
 
       // forceCompress=true — форсируем сжатие даже если порог токенов
@@ -953,38 +977,32 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
       // по целым обменам (не разрезая Message); если вся live-история —
       // свежий хвост (1 сообщение, повторный /compact, /compact last на
       // одном обмене) — вернёт compressed=false → сообщим пользователю.
-      const tokensBefore = await estimateMessagesTokensAsync(rawHistory)
-      // /compact [full|last] [фокус...] — режим + свободный фокус для резюме.
+      const historyTokens = await cancellable(estimateMessagesTokensAsync(rawHistory))
+      signal.throwIfAborted()
+      const rollingSettings = { ...ctxSettings, contextLimitTokens: realContextWindow, signal, historyTokens }
       const { mode: compactMode, focus } = parseCompactArgs(args)
-      log('[chat:compact] chatId=%s mode=%s focus=%s', chatId, compactMode, focus ? `"${focus.slice(0, 80)}"` : '—')
-      const result = await applyRollingWindowAsync(rawHistory, rollingSettings, summaryFn, storedSummary || undefined, true, compactMode, focus || undefined)
+      log('[chat:compact] chatId=%s mode=%s hasFocus=%s', chatId, compactMode, !!focus)
+      const result = await cancellable(applyRollingWindowAsync(rawHistory, rollingSettings, summaryFn, storedSummary || undefined, true, compactMode, focus || undefined))
+      signal.throwIfAborted()
       if (!result.compressed) {
-        compactOutcome = 'error'
+        if (result.reason === 'summary_failed') {
+          return { error: 'Не удалось получить новое резюме. История не изменена. Проверьте модель сжатия и повторите попытку.' }
+        }
+        if (result.reason === 'incomplete_tools') {
+          return { error: 'В последнем сообщении неполная пара вызова и результата инструмента. История не изменена.' }
+        }
+        if (result.reason === 'no_savings') return { error: 'Сжатие не уменьшает контекст. История не изменена.' }
         return { error: 'Сжимать нечего — вся история уже в свежем хвосте контекста.' }
       }
 
-      // Пост-сжатый footprint = tail + summary (summary живёт в system prompt
-      // следующих запросов). Без слагаемого summary «сэкономлено ~X» в
-      // divider'е и toast'е завышено.
-      const tokensAfter = await estimateMessagesTokensAsync(result.messages)
-        + (result.summaryContent ? estimateTokens(result.summaryContent) : 0)
-
-      // ═══════ Guard от user-initiated cancel ═══════
-      // Если пользователь нажал Stop во время LLM-стрима summaryFn,
-      // controller.signal.aborted=true. В этом случае НЕ применяем
-      // результат к чату: не пишем summary, не вставляем divider, не шлём
-      // CONTEXT_USAGE/CHAT_COMPACTED. Чат остаётся байт-идентичен
-      // состоянию до компакции (прежнее summary в chat_summaries на месте,
-      // новый divider не вставлен, getLiveMessages следующего chat:send
-      // вернёт то же live-подмножество что и раньше).
-      //
-      // Проверку делаем ДВАЖДЫ — перед транзакцией и внутри неё перед
-      // commit — чтобы закрыть race-окно между setChatSummary и
-      // saveMessage(divider) (abort прилетает между двумя writes).
-      if (controller.signal.aborted) {
-        log('[chat:compact] aborted chatId=%s — summary & divider NOT applied', chatId)
-        compactOutcome = 'cancelled'
-        return { cancelled: true, error: 'Сжатие отменено' }
+      // Учитываем предыдущее резюме с обеих сторон trim-only операции.
+      const tokensBefore = historyTokens + estimateTokens(storedSummary)
+      const nextSummary = result.summaryContent ?? storedSummary
+      const tokensAfter = await cancellable(estimateMessagesTokensAsync(result.messages)) + estimateTokens(nextSummary)
+      signal.throwIfAborted()
+      if (tokensAfter >= tokensBefore) return { error: 'Сжатие не уменьшает контекст. История не изменена.' }
+      if (compactRuns.get(chatId) !== controller || getMessagesCached(chatId) !== history || getChatSummary(chatId) !== storedSummary) {
+        return { error: 'Контекст чата изменился во время сжатия. Повторите /compact.' }
       }
 
       // Видимый разделитель «Контекст сжат» ставится на ГРАНИЦУ middle|tail
@@ -1001,32 +1019,25 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
         removedCount: result.removedCount,
         tokensBefore,
         tokensAfter,
-        summaryContent: result.summaryContent ?? '',
+        summaryContent: nextSummary,
         createdAt: compactDividerCreatedAt(result.messages, liveMessages),
         modeLabel: focus ? `${compactMode} + фокус` : compactMode,
       })
 
-      // Атомарная транзакция: summary + divider коммитятся вместе. Если abort
-      // прилетит между двумя writes — rollback отменит оба. Defense-in-depth
-      // поверх основного guard'а выше.
-      const db = getDB()
-      const tx = db.transaction(() => {
+      // Синхронная граница фиксации: либо применены все изменения, либо ни одно.
+      // Ниже нет await: Stop не может подтвердить отмену уже записанного результата.
+      const updatedHistory = getDB().transaction(() => {
+        signal.throwIfAborted()
         if (result.summaryContent) setChatSummary(chatId, result.summaryContent)
-        // Персистентный трим tail'а: без него ужатые tool-результаты жили бы
-        // только в текущем контексте — следующий chat:send пересобрал бы из БД
-        // полный вес мега-хода. saveMessage ниже инвалидирует кэш истории.
-        const trimmedMsgs = persistTailToolTrim(result.messages, liveMessages)
-        if (trimmedMsgs > 0) {
-          log('[chat:compact] chatId=%s: персистентный трим tool_steps в %d Message', chatId, trimmedMsgs)
-        }
+        signal.throwIfAborted()
+        if (result.toolTrims?.length) persistTailToolTrim(result.toolTrims, liveMessages)
+        signal.throwIfAborted()
+        clearChatLastUsage(chatId)
         saveMessage(divider)
-      })
-      if (controller.signal.aborted) {
-        log('[chat:compact] aborted (pre-tx) chatId=%s — summary & divider NOT applied', chatId)
-        compactOutcome = 'cancelled'
-        return { cancelled: true, error: 'Сжатие отменено' }
-      }
-      tx()
+        signal.throwIfAborted()
+        return getMessages(chatId)
+      })()
+      compactOutcome = 'done'
 
       // Пишем summary в chat_summaries (перезаписывает старое, как при
       // авто-компакции). Это нужно для будущего system prompt AI.
@@ -1066,12 +1077,14 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
       // из устаревшего promptTokens (до-сжатия), и индикатор контекста
       // покажет старое значение. Эмитим пост-сжатый estimate честно как
       // 'estimate' (в UI «≈»): provider usage после сжатия ещё не существует.
-      clearChatLastUsage(chatId)
       if (ctxSettings.tokenCounterEnabled) {
-        try {
-          const contextWindow = realContextWindow
-          const sysPrompt = await getSystemPrompt(store, chatId)
-          const snapshot = buildSnapshotFromEstimate(result.messages, contextWindow, {
+        // Подсчёт для UI не удерживает слот и не может затереть оценку нового хода.
+        const calculation = Symbol()
+        contextCalculations.set(chatId, calculation)
+        void getSystemPrompt(store, chatId).then(sysPrompt => {
+          if (contextCalculations.get(chatId) !== calculation || activeRuns.has(chatId)
+            || activeRunMeta.has(chatId) || compactRuns.has(chatId)) return
+          const snapshot = buildSnapshotFromEstimate(result.messages, realContextWindow, {
             systemPrompt: sysPrompt,
             currentMsgTokens: 0,
             includeToolSchemas: true,
@@ -1095,23 +1108,28 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
             }),
             ...getChatCost(chatId),
           })
-        } catch (e) {
+        }).catch(e => {
           log('[chat:compact] post-compact CONTEXT_USAGE emit failed: %s', (e as Error).message)
-        }
+        }).finally(() => {
+          if (contextCalculations.get(chatId) === calculation) contextCalculations.delete(chatId)
+        })
       }
 
-      const win = mainWindow.getWindow()
-      emitChatCompacted(win, {
-        chatId,
-        dividerMessageId: divider.id,
-        removedCount: result.removedCount,
-        tokensBefore,
-        tokensAfter,
-        trigger: 'manual',
-      })
+      try {
+        emitChatCompacted(mainWindow.getWindow(), {
+          chatId,
+          dividerMessageId: divider.id,
+          removedCount: result.removedCount,
+          tokensBefore,
+          tokensAfter,
+          trigger: 'manual',
+        })
+      } catch (e) {
+        log('[chat:compact] post-commit notification failed: %s', (e as Error).message)
+      }
 
       return {
-        messages: slimMessagesForUI(getMessages(chatId)),
+        messages: slimMessagesForUI(updatedHistory),
         stats: {
           removedCount: result.removedCount,
           tokensBefore,
@@ -1123,22 +1141,25 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
         },
       }
     } catch (e) {
-      log('[chat:compact] error chatId=%s: %s', chatId, (e as Error).message)
-      compactOutcome = 'error'
-      return { error: `Ошибка сжатия контекста: ${(e as Error).message}` }
+      if (compactOutcome !== 'done' && (signal.aborted || (e as Error)?.name === 'AbortError')) {
+        compactOutcome = 'cancelled'
+        log('[chat:compact] cancelled chatId=%s', chatId)
+        return { cancelled: true, error: 'Сжатие отменено' }
+      }
+      const message = (e as Error)?.message ?? String(e)
+      log('[chat:compact] error chatId=%s: %s', chatId, message)
+      return { error: `Ошибка сжатия контекста: ${message}` }
     } finally {
-      // Всегда убираем AbortController из map — даже на cancel/error/early-return.
-      // Без этого повторный /compact после cancel думал бы что он ещё активен.
-      compactRuns.delete(chatId)
-      updateForegroundBusy()
-      // Терминальный статус для сайдбара (гасим «compacting»-спиннер, ставим
-      // бейдж ✓/✗/— как unread). Эмитим ПОСЛЕ compactRuns.delete, чтобы
-      // renderer не видел «compacting» у уже свободного чата.
-      emitRunStatus(mainWindow.getWindow(), chatId, compactOutcome)
-      // Запускаем накопленные запросы из очереди (если во время сжатия пришли
-      // новые chat:send — они стояли в chatQueues, т.к. compactRuns.has
-      // блокировал их старт). drainQueue безопасен при пустой очереди.
-      drainQueue(mainWindow.getWindow(), chatId)
+      if (compactRuns.get(chatId) === controller) {
+        compactRuns.delete(chatId)
+        updateForegroundBusy()
+        try {
+          emitRunStatus(mainWindow.getWindow(), chatId, compactOutcome)
+        } catch (e) {
+          log('[chat:compact] terminal status failed chatId=%s: %s', chatId, (e as Error).message)
+        }
+        drainQueue(mainWindow.getWindow(), chatId)
+      }
     }
   })
 

@@ -177,8 +177,28 @@ test('resolveSlashContext согласован с parseSlashCommandWithCustom', 
   }
 })
 
-test('filterCommands по-прежнему закрывается на пробел (меню имён)', () => {
+test('filterCommands закрывается после аргумента и ищет по вхождению/подпоследовательности', () => {
   assert.equal(filterCommands('/compact la').length, 0)
   assert.equal(filterCommands('/compact la ').length, 0)
   assert.equal(filterCommands('/compact').length, 1)
+  assert.equal(filterCommands('/ompa').some(command => command.name === 'compact'), true)
+  assert.equal(filterCommands('/gpa').some(command => command.name === 'goal-pause'), true)
+})
+
+test('slash parser требует команду в начале, обрезает аргументы и отклоняет неизвестные команды', () => {
+  assert.equal(parseSlashCommandWithCustom('путь /clear', []), null)
+  assert.equal(parseSlashCommandWithCustom('/unknown аргумент', []), null)
+  assert.equal(parseSlashCommandWithCustom('/clear\nкод', []), null)
+  assert.equal(parseSlashCommandWithCustom('/goal   сохранить  это ', []).args, 'сохранить  это')
+})
+
+test('custom-команды сопоставляются без учёта регистра и не дублируют builtin', () => {
+  const custom = [
+    { name: 'MyCmd', label: '/MyCmd', description: '', icon: 'x', systemPrompt: () => '' },
+    { name: 'CLEAR', label: '/CLEAR', description: 'custom', icon: 'x', systemPrompt: () => '' },
+  ]
+  assert.equal(parseSlashCommandWithCustom('/mycmd arg', custom).command.name, 'MyCmd')
+  assert.equal(parseSlashCommandWithCustom('/clear', custom).command.source, 'builtin')
+  assert.equal(filterCommands('/mycmd', custom)[0].name, 'MyCmd')
+  assert.equal(filterCommands('/clear', custom).filter(command => command.name.toLowerCase() === 'clear').length, 1)
 })

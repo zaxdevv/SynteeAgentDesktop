@@ -13,7 +13,7 @@ import { getGatewayModelsCache, GATEWAY_PROVIDER_ID } from './gatewayModelsCache
 import { BUILTIN_MODELS } from '../../shared/data/builtinModels'
 import { IMAGE_TOKEN_COST } from '../../shared/imageFormat'
 import type { ModelPrice } from './ModelPricing'
-import { API_OVERHEAD_TOKENS, contextPct, contextStatus } from '../../shared/contextUsage'
+import { API_OVERHEAD_TOKENS, contextBudget, contextPct, contextStatus } from '../../shared/contextUsage'
 import type { ModelMeta } from '../../shared/types'
 
 // ─── Кэшированный энкодер ──────────────────────────────────────────────────────
@@ -347,11 +347,12 @@ export const HARD_LIMIT_TARGET_PCT = 80
 export const ROLLING_TRIGGER_PCT = 92
 
 export function getHardLimitTokens(contextWindow: number): number {
-  return Math.floor(contextWindow * HARD_LIMIT_PCT / 100)
+  const { inputLimit, reserved } = contextBudget(contextWindow)
+  return Math.min(inputLimit, Math.floor((inputLimit + reserved) * HARD_LIMIT_PCT / 100))
 }
 
 export function getHardLimitTargetTokens(contextWindow: number): number {
-  return Math.floor(contextWindow * HARD_LIMIT_TARGET_PCT / 100)
+  return Math.floor(contextBudget(contextWindow).inputLimit * HARD_LIMIT_TARGET_PCT / 100)
 }
 
 // ─── Снапшоты использования ───────────────────────────────────────────────────
@@ -364,6 +365,8 @@ export interface RealUsage {
 }
 
 export interface UsageSnapshot {
+  projection?: boolean
+  draftScale?: number
   estimated: number
   /** Uncalibrated token estimate for comparison with the same request's provider usage. */
   calibrationBaseTokens?: number
@@ -625,8 +628,9 @@ export function computeRequestContextSnapshot(
   calibration?: string,
 ): UsageSnapshot {
   const system = messages[0]?.role === 'system' ? messages[0] : undefined
-  return computeContextSnapshot(system ? messages.slice(1) : messages, limit, {
-    systemPrompt: typeof system?.content === 'string' ? system.content : undefined,
+  const systemPrompt = typeof system?.content === 'string' ? system.content : undefined
+  return computeContextSnapshot(systemPrompt ? messages.slice(1) : messages, limit, {
+    systemPrompt,
     includeToolSchemas: true,
     toolSchemas,
     calibrationKey: calibration,
@@ -646,15 +650,13 @@ export function buildSnapshotFromEstimate(
     calibrationKey?: string
   } = {},
 ): UsageSnapshot {
-  // Тонкая обёртка: history=messages (без system), system/tools/current — опциями.
-  return computeContextSnapshot(messages, limit, {
-    systemPrompt: opts.systemPrompt,
-    currentMsgTokens: opts.currentMsgTokens,
-    includeToolSchemas: opts.includeToolSchemas,
-    toolSchemas: opts.toolSchemas,
-    toolResultTokens: opts.toolResultTokens,
-    calibrationKey: opts.calibrationKey,
-  })
+  // History-only previews (including the post-compression preview) can
+  // receive the renderer draft. A worker's next round already contains it.
+  return {
+    ...computeContextSnapshot(messages, limit, opts),
+    projection: !opts.currentMsgTokens,
+    draftScale: estimateCalibrationFactor(opts.calibrationKey),
+  }
 }
 
 /** Tariff estimate from provider token usage, never an authoritative invoice.

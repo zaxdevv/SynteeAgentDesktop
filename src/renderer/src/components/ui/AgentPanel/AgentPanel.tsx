@@ -1,16 +1,16 @@
-import { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react'
-import { motion, AnimatePresence } from 'framer-motion'
+import { useState, useEffect, useMemo, memo } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
-import AppIcon, { type IconName } from '../AppIcon/AppIcon'
+import AppIcon from '../AppIcon/AppIcon'
 import AgentOrb from '../AgentOrb/AgentOrb'
 import ToolChain from '../ToolChain/ToolChain'
 import { getSubagentRole } from '../../../../../shared/subagent-roles'
-import { getToolMeta } from '../../../../../shared/toolMeta'
+import type { ToolStep } from '../../../../../shared/types'
 import { normalizeMathDelimiters } from '@shared/mathNormalize'
-import { whileHoverSm, whileTapSm, springHover } from '../../../utils/motionPresets'
+import { useUIStore } from '../../../store/ui.store'
+import { sanitizeVisibleText, visibleArgs } from './visibleAgentData'
 import '../MessageBubble/MessageBubble.css'
 import './AgentPanel.css'
 
@@ -23,6 +23,7 @@ interface AgentStep {
   success?: boolean
   timestamp: number
   imageUrl?: string
+  diff?: string
 }
 
 interface AgentRecord {
@@ -39,8 +40,6 @@ interface AgentRecord {
   finishedAt?: number
   error?: string
   role?: string
-  thinking?: string
-  thinkingMs?: number
   statusText?: string
 }
 
@@ -51,7 +50,7 @@ interface AgentPanelProps {
   isVisible?: boolean
 }
 
-const STATUS_LABEL: Record<string, string> = {
+const STATUS_LABEL = {
   pending: 'Ожидает', running: 'Работает', done: 'Готово',
   error: 'Ошибка', cancelled: 'Отменён',
 }
@@ -59,9 +58,6 @@ const STATUS_LABEL: Record<string, string> = {
 const REMARK_PLUGINS = [remarkGfm, remarkMath] as const
 const REHYPE_PLUGINS = [[rehypeKatex, { errorColor: 'var(--danger, #e5484d)' }]] as const
 
-// Memoized ReactMarkdown — не перерендериваем если текст не изменился.
-// Текст нормализуем (\(...\) / \[...\] → $ / $$) — remark-math понимает
-// только долларовые разделители.
 const MemoizedResult = memo(function MemoizedResult({ text }: { text: string }) {
   return (
     <ReactMarkdown
@@ -71,7 +67,11 @@ const MemoizedResult = memo(function MemoizedResult({ text }: { text: string }) 
       {normalizeMathDelimiters(text)}
     </ReactMarkdown>
   )
-}, (prev, next) => prev.text === next.text)
+})
+
+function isLive(agent: AgentRecord) {
+  return agent.status === 'running' || agent.status === 'pending'
+}
 
 function elapsed(a: AgentRecord) {
   const ms = (a.finishedAt ?? Date.now()) - a.createdAt
@@ -86,413 +86,221 @@ function pluralSteps(n: number): string {
   return `${n} шагов`
 }
 
-export default function AgentPanel({ focusAgentId, currentChatId, isVisible = true }: AgentPanelProps) {
-  const [agents, setAgents] = useState<AgentRecord[]>([])
-  const [expanded, setExpanded] = useState<Set<string>>(new Set())
-  const scrollRef = useRef<HTMLDivElement>(null)
-
-  // Загружаем список и подписываемся на обновления с debounce
-  // Приостанавливаем подписку когда таб скрыт (isVisible=false)
+// Клик открывает именно этот запуск. Список нужен только при обычном
+// открытии вкладки или по кнопке «Все запуски», не как fallback для get().
+function useAgentRecords(currentChatId: string, agentId: string | null, isVisible: boolean) {
+  const [agents, setAgents] = useState<AgentRecord[] | null>(null)
   useEffect(() => {
-    if (!isVisible) return // Не подписываемся когда таб не виден
-
-    window.syntee.agent.list().then(setAgents)
-
-    // Буфер для batch обновлений — не на каждый IPC вызываем setAgents
-    const pendingUpdates = new Map<string, AgentRecord>()
-    let timer: ReturnType<typeof setTimeout> | null = null
-
-    const flush = () => {
-      timer = null
-      if (pendingUpdates.size === 0) return
-      const updates = new Map(pendingUpdates)
-      pendingUpdates.clear()
-      setAgents(prev => {
-        const next = [...prev]
-        for (const [id, u] of updates) {
-          const idx = next.findIndex(a => a.id === id)
-          if (idx === -1) next.push(u)
-          else next[idx] = u
-        }
-        return next
-      })
+    if (!isVisible) return
+    let disposed = false
+    let cleared = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const records = new Map<string, AgentRecord>()
+    const matches = (a: AgentRecord) => a.chatId === currentChatId && (!agentId || a.id === agentId)
+    const publish = () => {
+      timer = undefined
+      if (!disposed) setAgents([...records.values()])
     }
 
-    const off = window.syntee.on('agent:update', (updated: unknown) => {
-      const u = updated as AgentRecord
-      pendingUpdates.set(u.id, u)
-      if (!timer) timer = setTimeout(flush, 200)
+    // Подписка до IPC: запоздалый снимок не затирает шаги и финальный статус.
+    const offUpdate = window.syntee.on('agent:update', (a: AgentRecord) => {
+      if (disposed || !matches(a)) return
+      const previous = records.get(a.id)
+      if (previous && !isLive(previous) && isLive(a)) return
+      records.set(a.id, a)
+      if (!timer) timer = setTimeout(publish, 120)
     })
-    return () => { off(); if (timer) clearTimeout(timer) }
-  }, [isVisible])
-
-  // focusAgentId → раскрываем карточку (без снятия фильтра по чату)
-  useEffect(() => {
-    if (focusAgentId) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setExpanded(prev => {
-        if (prev.has(focusAgentId)) return prev
-        return new Set(prev).add(focusAgentId)
-      })
-    }
-  }, [focusAgentId])
-
-  // ВСЕГДА фильтруем по currentChatId — показываем только агентов активного чата
-  const filteredAgents = useMemo(
-    () => currentChatId ? agents.filter(a => a.chatId === currentChatId) : [],
-    [agents, currentChatId]
-  )
-
-  // Сортировка: активные сверху, потом по времени
-  const sorted = useMemo(() => {
-    return [...filteredAgents].sort((a, b) => {
-      const rank = (s: string) => s === 'running' ? 0 : s === 'pending' ? 1 : 2
-      if (rank(a.status) !== rank(b.status)) return rank(a.status) - rank(b.status)
-      return b.createdAt - a.createdAt
+    const offClear = window.syntee.on('agent:overviewCleared', ({ chatId }: { chatId: string }) => {
+      if (chatId !== currentChatId || disposed) return
+      cleared = true
+      records.clear()
+      clearTimeout(timer)
+      publish()
     })
-  }, [filteredAgents])
 
-  // Дерево: корневые и дочерние
-  const roots = useMemo(
-    () => sorted.filter(a => a.parentId === null || !agents.find(p => p.id === a.parentId)),
-    [sorted, agents]
-  )
-  const childrenOf = useCallback(
-    (parentId: string) => sorted.filter(a => a.parentId === parentId),
-    [sorted]
-  )
-
-  // Авто-раскрытие running/pending агентов
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setExpanded(prev => {
-      let changed = false
-      const next = new Set(prev)
-      for (const a of sorted) {
-        if ((a.status === 'running' || a.status === 'pending') && !next.has(a.id)) {
-          next.add(a.id)
-          changed = true
-        }
+    const snapshot: Promise<AgentRecord[]> = agentId
+      ? window.syntee.agent.get(agentId).then((a: AgentRecord | null) => a ? [a] : [])
+      : window.syntee.agent.list()
+    void snapshot.catch(() => []).then(rows => {
+      if (disposed || cleared) return
+      for (const a of rows) {
+        if (matches(a) && !records.has(a.id)) records.set(a.id, a)
       }
-      return changed ? next : prev
+      clearTimeout(timer)
+      publish()
     })
-  }, [sorted])
+    return () => {
+      disposed = true
+      clearTimeout(timer)
+      offUpdate()
+      offClear()
+    }
+  }, [currentChatId, agentId, isVisible])
+  return agents
+}
 
-  // Sticky-автоскролл: скроллим вниз ТОЛЬКО если пользователь уже был внизу.
-  // Иначе стриминг токенов/thinking/steps будет дёргать скролл и мешать
-  // просмотру вышестоящих карточек. Проверяем «у дна» по scroll-позиции
-  // с допуском 40px (учитывает появление новых элементов без точной
-  // синхронизации с rAF).
-  const stickToBottomRef = useRef(true)
+export default function AgentPanel({ currentChatId, isVisible = true }: AgentPanelProps) {
+  // focusAgentId в Host не содержит chatId и остаётся прежним после возврата
+  // к списку. Источник выбора — пара из UI, а не последний фокус хоста.
+  const detail = useUIStore(s => s.selectedAgentRun)
+  const selectRun = useUIStore(s => s.selectAgentRun)
+  const otherChat = detail && detail.chatId && detail.chatId !== currentChatId
+  const agentId = detail && !otherChat ? detail.agentId : null
 
-  const handleScroll = useCallback(() => {
-    const el = scrollRef.current
-    if (!el) return
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight
-    stickToBottomRef.current = distance < 40
-  }, [])
-
-  const scrollToBottom = useCallback(() => {
-    requestAnimationFrame(() => {
-      if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight
-    })
-  }, [])
-
-  const hasRunning = sorted.some(a => a.status === 'running' || a.status === 'pending')
-  useEffect(() => {
-    if (hasRunning && stickToBottomRef.current) scrollToBottom()
-  }, [sorted, hasRunning, scrollToBottom])
-
-  const toggleExpand = useCallback((id: string) => {
-    setExpanded(prev => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }, [])
-
-  const handleCancel = useCallback(async (id: string) => {
-    await window.syntee.agent.cancel(id)
-  }, [])
-
-  // Empty: чат не выбран
-  if (!currentChatId) {
-    return (
-      <div className="agent-panel agent-panel--tab-content">
+  return (
+    <div className="agent-panel agent-panel--tab-content">
+      {currentChatId ? (
+        <AgentRuns
+          key={JSON.stringify([currentChatId, agentId])}
+          currentChatId={currentChatId}
+          agentId={agentId}
+          isVisible={isVisible}
+          onSelect={id => selectRun(id ? { chatId: currentChatId, agentId: id } : null)}
+        />
+      ) : (
         <div className="agent-panel__empty">
           <AppIcon name="git-branch" size="lg" tone="muted" />
           <p>Откройте чат</p>
           <p className="agent-panel__empty-hint">Агенты привязаны к активному чату</p>
         </div>
-      </div>
-    )
-  }
-
-  // Empty: нет агентов в чате
-  if (filteredAgents.length === 0) {
-    return (
-      <div className="agent-panel agent-panel--tab-content">
-        <div className="agent-panel__empty">
-          <AppIcon name="git-branch" size="lg" tone="muted" />
-          <p>В этом чате нет агентов</p>
-          <p className="agent-panel__empty-hint">Агенты запускаются через spawn_agent в основном чате</p>
-        </div>
-      </div>
-    )
-  }
-
-  return (
-    <div className="agent-panel agent-panel--tab-content">
-      <div className="agent-panel__stream" ref={scrollRef} onScroll={handleScroll}>
-        {roots.map(agent => (
-          <div key={agent.id}>
-            <AgentStreamCard
-              agent={agent}
-              expanded={expanded.has(agent.id)}
-              onToggle={() => toggleExpand(agent.id)}
-              onCancel={handleCancel}
-            />
-            {childrenOf(agent.id).map(child => (
-              <div key={child.id} className="agent-panel__child">
-                <div className="agent-panel__child-line" />
-                <AgentStreamCard
-                  agent={child}
-                  expanded={expanded.has(child.id)}
-                  onToggle={() => toggleExpand(child.id)}
-                  onCancel={handleCancel}
-                />
-              </div>
-            ))}
-          </div>
-        ))}
-      </div>
+      )}
     </div>
   )
 }
 
-// ── Карточка агента в потоке ────────────────────────────────────────────
-const AgentStreamCard = memo(function AgentStreamCard({ agent, expanded, onToggle, onCancel }: {
-  agent: AgentRecord
-  expanded: boolean
-  onToggle: () => void
-  onCancel: (id: string) => void
+// Контейнер прокрутки меняется только при переходе к другому чату/запуску.
+// Ни события соседних агентов, ни обновление результата не двигают scrollTop.
+function AgentRuns({ currentChatId, agentId, isVisible, onSelect }: {
+  currentChatId: string
+  agentId: string | null
+  isVisible: boolean
+  onSelect: (id: string | null) => void
 }) {
-  const isLive = agent.status === 'running' || agent.status === 'pending'
-  const currentTool = (agent.steps ?? []).filter(s => s.type === 'tool_call').slice(-1)[0]?.toolName
-  const roleMeta = agent.role ? getSubagentRole(agent.role) : null
-  const hasThinking = !!(agent.thinking && agent.thinking.trim())
-  const toolSteps = (agent.steps ?? []).filter(s => s.type === 'tool_call' || s.type === 'tool_result')
-
-  // Показывать live-статус ("Думаю...", "Rate limit...") в хедере когда агент работает
-  const statusText = isLive ? agent.statusText : null
-
-  return (
-    <div className={`agent-stream-card agent-stream-card--${agent.status}${isLive ? ' agent-stream-card--live' : ''}`}>
-      <div className={`agent-stream-card__stripe agent-stream-card__stripe--${agent.status}`} />
-      <div className="agent-stream-card__main">
-        {/* Заголовок — всегда виден */}
-        <div className="agent-stream-card__header" onClick={onToggle}>
-          <div className="agent-stream-card__status-icon">
-            <AgentOrb role={agent.role} status={agent.status} size={18} />
-          </div>
-          <span className="agent-stream-card__task" title={agent.task}>{agent.task}</span>
-          {statusText ? (
-            <span className="agent-stream-card__status-text">{statusText}</span>
-          ) : currentTool && isLive ? (
-            <span className="agent-stream-card__current-tool" title={currentTool}>
-              <AppIcon name={getToolMeta(currentTool).icon as IconName} size="xs" style={{ color: getToolMeta(currentTool).color }} />
-              {currentTool}
-            </span>
-          ) : null}
-          {roleMeta && (
-            <span className="agent-stream-card__role-badge" style={{ color: roleMeta.color }}>
-              {roleMeta.nameEn}
-            </span>
+  const agents = useAgentRecords(currentChatId, agentId, isVisible)
+  if (agentId) {
+    const agent = agents?.[0]
+    return (
+      <>
+        <div className="agent-run-detail__toolbar">
+          <button type="button" className="agent-run-detail__back" onClick={() => onSelect(null)}>
+            <AppIcon name="chevronLeft" size="xs" />Все запуски
+          </button>
+          {agent && isLive(agent) && (
+            <button type="button" className="agent-stream-card__cancel" onClick={() => void window.syntee.agent.cancel(agent.id)}>
+              <AppIcon name="x" size="xs" />Остановить
+            </button>
           )}
-          <span className={`agent-stream-card__badge agent-stream-card__badge--${agent.status}`}>
-            {STATUS_LABEL[agent.status]}
-          </span>
-          <AppIcon
-            name="chevronDown"
-            size="xs"
-            tone="muted"
-            className={expanded ? 'agent-stream-card__chevron' : 'agent-stream-card__chevron agent-stream-card__chevron--closed'}
-          />
         </div>
-
-        {/* Раскрытое тело */}
-        <AnimatePresence initial={false}>
-          {expanded && (
-            <motion.div
-              className="agent-stream-card__body"
-              initial={{ height: 0, opacity: 0 }}
-              animate={{ height: 'auto', opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              transition={{ duration: 0.22, ease: [0.4, 0, 0.2, 1] }}
-            >
-              {/* Задача — что было запрошено у агента */}
-              <div className="agent-stream-card__task-block">
-                <div className="agent-stream-card__section-label">Задача</div>
-                <div className="agent-stream-card__task-text">{agent.task}</div>
-              </div>
-
-              {/* Мета-строка */}
-              <div className="agent-stream-card__meta">
-                <span className="agent-stream-card__meta-model">{agent.model}</span>
-                <span className="agent-stream-card__meta-dot">·</span>
-                <span>{pluralSteps(toolSteps.length)}</span>
-                <span className="agent-stream-card__meta-dot">·</span>
-                <span>{elapsed(agent)}</span>
-                {hasThinking && agent.thinkingMs ? (
-                  <>
-                    <span className="agent-stream-card__meta-dot">·</span>
-                    <span className="agent-stream-card__meta-thinking">
-                      <AppIcon name="brain" size="xs" tone="muted" />
-                      {(agent.thinkingMs / 1000).toFixed(1)}с
-                    </span>
-                  </>
-                ) : null}
-              </div>
-
-              {/* Thinking / Мышление — рассуждения агента. Пока агент работает
-                  (и когда тулов нет) — отдельным блоком; после финиша
-                  рассуждение уезжает первой строкой в ленту ToolChain, чтобы
-                  вместе с ходом работы сворачивалось в одну строку. */}
-              {hasThinking && (isLive || toolSteps.length === 0) && (
-                <ThinkingBlock
-                  text={agent.thinking!}
-                  isLive={isLive}
-                  thinkingMs={agent.thinkingMs}
-                />
-              )}
-
-              {/* Live-индикатор "Думаю..." когда running и нет steps и нет thinking */}
-              {isLive && toolSteps.length === 0 && !hasThinking && (
-                <div className="agent-stream-card__waiting">
-                  <div className="agent-stream-card__shimmer-line" />
-                  <div className="agent-stream-card__shimmer-line agent-stream-card__shimmer-line--short" />
-                </div>
-              )}
-
-              {/* ToolChain — тул-вызовы с diff, аргументами, результатами */}
-              {toolSteps.length > 0 && (
-                <div className="agent-stream-card__steps">
-                  <ToolChain
-                    steps={toolSteps as never}
-                    mode="detailed"
-                    isRunning={agent.status === 'running'}
-                    thinkingText={isLive ? undefined : agent.thinking}
-                    thinkingMs={isLive ? undefined : agent.thinkingMs}
-                  />
-                </div>
-              )}
-
-              {/* Итог — markdown-рендеринг (стримится live) */}
-              {agent.result && (
-                <div className="agent-stream-card__result">
-                  <div className="agent-stream-card__result-label">
-                    Итог
-                    {isLive && <span className="agent-stream-card__result-streaming">пишет…</span>}
-                  </div>
-                  <div className="agent-stream-card__result-text selectable">
-                    <MemoizedResult text={agent.result} />
-                  </div>
-                </div>
-              )}
-
-              {/* Ошибка */}
-              {agent.error && (
-                <div className="agent-stream-card__error">{agent.error}</div>
-              )}
-
-              {/* Отмена */}
-              {agent.status === 'running' && (
-                <motion.button
-                  className="agent-stream-card__cancel"
-                  onClick={(e) => { e.stopPropagation(); onCancel(agent.id) }}
-                  whileHover={whileHoverSm}
-                  whileTap={whileTapSm}
-                  transition={springHover}
-                >
-                  <AppIcon name="x" size="xs" />
-                  Остановить
-                </motion.button>
-              )}
-            </motion.div>
+        <div className="agent-panel__stream">
+          {agent ? <AgentRunDetail agent={agent} /> : (
+            <div className="agent-panel__empty">{agents ? 'Запуск недоступен в этом чате' : 'Загрузка запуска…'}</div>
           )}
-        </AnimatePresence>
+        </div>
+      </>
+    )
+  }
+
+  if (!agents?.length) {
+    return (
+      <div className="agent-panel__empty">
+        <AppIcon name="git-branch" size="lg" tone="muted" />
+        <p>{agents ? 'В этом чате нет агентов' : 'Загрузка запусков…'}</p>
+        {agents && <p className="agent-panel__empty-hint">Агенты запускаются через spawn_agent в основном чате</p>}
       </div>
+    )
+  }
+
+  const sorted = [...agents].sort((a, b) => Number(isLive(b)) - Number(isLive(a)) || b.createdAt - a.createdAt)
+  const ids = new Set(sorted.map(a => a.id))
+  const children = new Map<string | null, AgentRecord[]>()
+  for (const a of sorted) {
+    const parent = a.parentId && ids.has(a.parentId) ? a.parentId : null
+    const siblings = children.get(parent) ?? []
+    siblings.push(a)
+    children.set(parent, siblings)
+  }
+  const renderRuns = (parent: string | null): React.ReactNode => children.get(parent)?.map(agent => (
+    <div key={agent.id} className={parent ? 'agent-panel__child' : undefined}>
+      <button type="button" className="agent-stream-card agent-stream-card--link" onClick={() => onSelect(agent.id)}>
+        <AgentHeader agent={agent} link />
+      </button>
+      {renderRuns(agent.id)}
     </div>
+  ))
+  return <div className="agent-panel__stream">{renderRuns(null)}</div>
+}
+
+function AgentHeader({ agent, link }: { agent: AgentRecord; link?: boolean }) {
+  const role = agent.role ? getSubagentRole(agent.role) : null
+  const task = sanitizeVisibleText(agent.task).trim() || 'Субагент'
+  return (
+    <span className="agent-stream-card__header">
+      <AgentOrb role={agent.role} status={agent.status} size={18} />
+      <span className="agent-stream-card__task" title={task}>{task}</span>
+      {role && <span className="agent-stream-card__role-badge" style={{ color: role.color }}>{role.nameEn}</span>}
+      <span className={`agent-stream-card__badge agent-stream-card__badge--${agent.status}`}>
+        {STATUS_LABEL[agent.status]}
+      </span>
+      {link && <AppIcon name="chevronRight" size="xs" tone="muted" />}
+    </span>
   )
-}, (prev, next) => {
-  // Кастомный comparator: перерендериваем только если реально что-то изменилось
-  return prev.agent.id === next.agent.id
-    && prev.agent.status === next.agent.status
-    && prev.agent.steps.length === next.agent.steps.length
-    && prev.agent.result === next.agent.result
-    && prev.agent.thinking === next.agent.thinking
-    && prev.agent.statusText === next.agent.statusText
-    && prev.agent.summary === next.agent.summary
-    && prev.agent.error === next.agent.error
-    && prev.agent.thinkingMs === next.agent.thinkingMs
-    && prev.expanded === next.expanded
-})
+}
 
-// ── Thinking-блок — рассуждения агента (раскрываемый) ────────────────────
-const ThinkingBlock = memo(function ThinkingBlock({ text, isLive, thinkingMs }: {
-  text: string
-  isLive: boolean
-  thinkingMs?: number
-}) {
-  const [showThinking, setShowThinking] = useState(true)
-
-  // При live — всегда раскрыто. При завершении — авто-сворачивание через 2с
-  const wasLiveRef = useRef(false)
-  useEffect(() => {
-    if (isLive) {
-      wasLiveRef.current = true
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setShowThinking(true)
-    } else if (wasLiveRef.current && !isLive) {
-      const t = setTimeout(() => setShowThinking(false), 2000)
-      return () => clearTimeout(t)
-    }
-    return undefined
-  }, [isLive])
+function AgentRunDetail({ agent }: { agent: AgentRecord }) {
+  const actions = useMemo(() => (agent.steps ?? [])
+    .filter((step): step is AgentStep & ToolStep => step.type !== 'thought' &&
+      (step.type === 'tool_call' || step.type === 'tool_result'))
+    .map(step => ({
+      id: step.id, type: step.type, timestamp: step.timestamp, success: step.success,
+      toolName: sanitizeVisibleText(step.toolName), toolArgs: visibleArgs(step.toolArgs),
+      content: sanitizeVisibleText(step.content), diff: sanitizeVisibleText(step.diff),
+      imageUrl: sanitizeVisibleText(step.imageUrl),
+    })), [agent.steps])
+  const result = sanitizeVisibleText(agent.result).trim()
+  const summary = sanitizeVisibleText(agent.summary).trim()
+  const error = sanitizeVisibleText(agent.error).trim()
+  const live = isLive(agent)
+  const statusText = live && sanitizeVisibleText(agent.statusText).trim()
 
   return (
-    <div className="agent-stream-card__thinking">
-      <button
-        className="agent-stream-card__thinking-toggle"
-        onClick={(e) => { e.stopPropagation(); setShowThinking(s => !s) }}
-      >
-        <AppIcon
-          name="chevronDown"
-          size="xs"
-          tone="muted"
-          className={showThinking ? 'agent-stream-card__thinking-chevron' : 'agent-stream-card__thinking-chevron agent-stream-card__thinking-chevron--closed'}
-        />
-        <AppIcon name="brain" size="xs" tone="muted" />
-        <span>Мышление</span>
-        {isLive && <span className="agent-stream-card__thinking-live">думаю…</span>}
-        {!isLive && thinkingMs ? <span className="agent-stream-card__thinking-time">{(thinkingMs / 1000).toFixed(1)}с</span> : null}
-      </button>
-      <AnimatePresence initial={false}>
-        {showThinking && (
-          <motion.div
-            className="agent-stream-card__thinking-body"
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: 'auto', opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.2, ease: [0.4, 0, 0.2, 1] }}
-          >
-            <div className={`agent-stream-card__thinking-text selectable${isLive ? ' agent-stream-card__thinking-text--live' : ''}`}>
-              {text}
-            </div>
-          </motion.div>
+    <article className={`agent-stream-card agent-run-detail${live ? ' agent-stream-card--live' : ''}`}>
+      <AgentHeader agent={agent} />
+      <div className="agent-stream-card__body">
+        <div className="agent-stream-card__task-block">
+          <div className="agent-stream-card__section-label">Задача</div>
+          <div className="agent-stream-card__task-text selectable">{sanitizeVisibleText(agent.task)}</div>
+        </div>
+        <div className="agent-stream-card__meta">
+          <span className="agent-stream-card__meta-model">{sanitizeVisibleText(agent.model)}</span>
+          <span className="agent-stream-card__meta-dot">·</span>
+          <span>{pluralSteps(actions.length)}</span>
+          <span className="agent-stream-card__meta-dot">·</span>
+          <span>{elapsed(agent)}</span>
+          {statusText && <span className="agent-stream-card__status-text">{statusText}</span>}
+        </div>
+        {actions.length > 0 && (
+          <section className="agent-run-detail__actions" aria-label="Действия агента">
+            <ToolChain steps={actions} mode="detailed" isRunning={live} />
+          </section>
         )}
-      </AnimatePresence>
-    </div>
+        {live && !actions.length && !result && (
+          <div className="agent-stream-card__waiting">
+            <div className="agent-stream-card__shimmer-line" />
+            <div className="agent-stream-card__shimmer-line agent-stream-card__shimmer-line--short" />
+          </div>
+        )}
+        {(result || summary) && (
+          <div className="agent-stream-card__result">
+            <div className="agent-stream-card__result-label">
+              Итог{live && <span className="agent-stream-card__result-streaming">пишет…</span>}
+            </div>
+            <div className="agent-stream-card__result-text selectable">
+              <MemoizedResult text={result || summary} />
+            </div>
+          </div>
+        )}
+        {error && <div className="agent-stream-card__error">{error}</div>}
+      </div>
+    </article>
   )
-}, (prev, next) => prev.text === next.text && prev.isLive === next.isLive && prev.thinkingMs === next.thinkingMs)
+}
