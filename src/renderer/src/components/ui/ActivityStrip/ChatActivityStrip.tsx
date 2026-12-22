@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { motion } from 'framer-motion'
 import ActivityStrip, { type ActivityItem } from './ActivityStrip'
 import { useChatStore } from '../../../store/chat.store'
+import { usePersistenceCheckpoint } from '../../../hooks/useAgentEvents'
 import { isCodeMapPhaseTerminal, isCodeMapSemanticSettled, isCodeMapStateUsable, type CodeMapProgress } from '../../../../../shared/projectMap'
 
 const ASSIST_LABELS: Record<string, string> = {
@@ -39,6 +40,10 @@ export default function ChatActivityStrip() {
   // пока идёт его индексация (карта и/или семантика). Когда у активного всё
   // готово — прогресс других проектов снова показывается.
   const activeProjectId = useChatStore(s => s.activeProjectId)
+  const currentChatId = useChatStore(s => s.currentChatId)
+  const persistenceAllowed = useChatStore(s => !!s.chats.find(chat => chat.id === currentChatId && !chat.isIncognito))
+  const persistenceRunStatus = useChatStore(s => currentChatId ? s.runStatusByChat[currentChatId]?.status : undefined)
+  const persistence = usePersistenceCheckpoint(currentChatId, persistenceAllowed)
   // Стартуем с false: чужие скрыты, пока статус активного не подтверждён —
   // иначе стартовый флуд событий чужих проектов успевает прорваться.
   const activeDoneRef = useRef(false)
@@ -113,6 +118,26 @@ export default function ChatActivityStrip() {
     })
   }
 
+  if (persistence?.unavailable) {
+    items.push({ id: 'persistence', state: 'error', label: 'Не удалось прочитать Persistence checkpoint' })
+  } else if (persistence?.enabled && persistence.value) {
+    const checkpoint = persistence.value
+    const interrupted = checkpoint.resume !== null && persistenceRunStatus !== 'running' && persistenceRunStatus !== 'queued'
+    items.push({
+      id: 'persistence',
+      state: checkpoint.status === 'completed' ? 'ready'
+        : interrupted ? 'warn'
+          : checkpoint.status === 'running' ? 'busy'
+            : checkpoint.status === 'ready' ? 'busy' : 'warn',
+      label: interrupted ? 'Черновик сохранён · проверка прервана'
+        : checkpoint.status === 'completed' ? 'Проверка Persistence завершена'
+          : checkpoint.status === 'running' ? 'Persistence сохраняет проход'
+            : checkpoint.status === 'ready' ? 'Persistence · проход готов'
+              : 'Checkpoint Persistence сохранён',
+      detail: `Проход ${checkpoint.pass}/${checkpoint.passLimit}`,
+    })
+  }
+
   if (mapVisible && map) {
     // partial — терминальная фаза: не спиннер и не «готово», а «неполная».
     const partial = map.phase === 'partial'
@@ -143,7 +168,7 @@ export default function ChatActivityStrip() {
     <motion.div
       className="chat-activity-slot"
       initial={false}
-      animate={{ height: items.length > 0 ? 12 : 0, opacity: items.length > 0 ? 1 : 0 }}
+      animate={{ height: items.length > 0 ? (items.some(item => item.id === 'persistence') ? 28 : 12) : 0, opacity: items.length > 0 ? 1 : 0 }}
       transition={{ duration: 0.22, ease: [0.4, 0, 0.2, 1] }}
     >
       <ActivityStrip items={items} />

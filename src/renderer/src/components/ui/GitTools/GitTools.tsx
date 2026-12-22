@@ -106,9 +106,10 @@ export default function GitTools({ workdir, chatId, lang, todo: todoProp, lastTu
   const t = (ru: string, en: string): string => (lang === 'en' ? en : ru)
   const subagents = useSubagentOverview(chatId)
 
-  // Панель по стандарту раскрыта — прятать её каждый раз бессмысленно,
-  // это основной рабочий инструмент, а не редкий поповер.
-  const [open, setOpen] = useState(true)
+  // Обзор не должен закрывать первое пользовательское сообщение. Держим
+  // тулбар компактным до явного клика; состояние панели сохраняется только
+  // внутри текущего чата.
+  const [open, setOpen] = useState(false)
   // Переходы внутри панели анимируются: подвью «въезжает» справа, возврат к
   // панели — слева. Направление храним рядом и оборачиваем сам setView, чтобы
   // не трогать десяток мест с навигацией.

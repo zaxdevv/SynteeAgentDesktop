@@ -1,4 +1,5 @@
 import { motion, useReducedMotion } from 'framer-motion'
+import './GlassCapsule.css'
 
 const capsuleSpring = { type: 'spring' as const, stiffness: 340, damping: 33, mass: 0.75 }
 

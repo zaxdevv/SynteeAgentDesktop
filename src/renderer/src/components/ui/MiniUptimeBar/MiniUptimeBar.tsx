@@ -14,7 +14,7 @@ import './MiniUptimeBar.css'
 export default function MiniUptimeBar({ buckets }: { buckets: UptimeBucket[] }) {
   if (!buckets || buckets.length === 0) return null
   return (
-    <div className="mini-uptime-bar" title="Uptime по часам (12ч)">
+    <div className="mini-uptime-bar" role="img" aria-label={`Доступность модели за ${buckets.length} часовых интервалов`}>
       {buckets.map((b, i) => {
         const cls =
           b.requests === 0
@@ -31,7 +31,8 @@ export default function MiniUptimeBar({ buckets }: { buckets: UptimeBucket[] }) 
           <span
             key={i}
             className={`mini-uptime-bar__cell ${cls}`}
-            title={`${new Date(b.timestamp).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })} · ${b.requests} зап · uptime ${pct}%`}
+            aria-hidden="true"
+            title={`${new Date(b.timestamp).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })} · ${b.requests} запросов · доступность ${pct}%`}
           />
         )
       })}

@@ -53,7 +53,19 @@ export default function AnimatedBackground({ onReady }: AnimatedBackgroundProps)
   // рендера запрещена правилами react-hooks.
   const readyRef = useRef(false)
   const onReadyRef = useRef(onReady)
+  const reducedMotionRef = useRef(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  const send = (msg: BgMessage) => workerRef.current?.postMessage(msg)
   useEffect(() => { onReadyRef.current = onReady }, [onReady])
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const applyPreference = () => {
+      reducedMotionRef.current = media.matches
+      send({ type: 'setMotion', reduced: media.matches })
+    }
+    applyPreference()
+    media.addEventListener('change', applyPreference)
+    return () => media.removeEventListener('change', applyPreference)
+  }, [])
   const notifyReady = useCallback(() => {
     if (readyRef.current) return
     readyRef.current = true
@@ -71,7 +83,6 @@ export default function AnimatedBackground({ onReady }: AnimatedBackgroundProps)
     bgStyleParams: s.bgStyleParams,
   })))
   const style: BgStyle = normalizeBgStyle(bgStyle as string)
-  const send = (msg: BgMessage) => workerRef.current?.postMessage(msg)
 
   // Фон плагина (registerBackground): bgStyle = 'plugin:{pluginId}:{id}'.
   // Активен только когда плагин запущен — иначе деградируем на дефолтный
@@ -126,6 +137,7 @@ export default function AnimatedBackground({ onReady }: AnimatedBackgroundProps)
       speed: animatedBgSpeed ?? 1,
       params: bgStyleParams ?? {},
       seed: Math.random() * 100.0,
+      reduced: reducedMotionRef.current,
     } as BgMessage, [offscreen])
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -142,6 +154,7 @@ export default function AnimatedBackground({ onReady }: AnimatedBackgroundProps)
   // disable на старте убивал фон навсегда. Худший случай теперь: пара
   // секунд рендера в скрытое окно — дёшево.
   const visible = animatedBackground && !hasPluginBg && style !== 'none'
+  const backgroundVisible = animatedBackground && (hasPluginBg || style !== 'none')
   useEffect(() => {
     // Фон не рендерится (выключен / 'none' / плагинный слой) — шейдера не
     // будет, кадра тоже: boot-gate не должен ждать worker'а.
@@ -222,6 +235,7 @@ export default function AnimatedBackground({ onReady }: AnimatedBackgroundProps)
       rectTs = performance.now()
     }
     const onMouseMove = (e: MouseEvent) => {
+      if (reducedMotionRef.current) return
       const now = performance.now()
       if (!rectCache || now - rectTs > 1000) refreshRect()
       const r = rectCache
@@ -266,14 +280,15 @@ export default function AnimatedBackground({ onReady }: AnimatedBackgroundProps)
   // Выключение = worker остаётся, но running=false, canvas скрыт через
   // visibility (НЕ display — иначе offsetWidth=0 и resize сломается).
   return (
-    <>
+    <div className="animated-bg-stage" aria-hidden="true">
       {pluginBg && animatedBackground && <PluginBackgroundLayer bg={pluginBg} />}
       <canvas
         ref={canvasRef}
         className="animated-bg"
         style={{ visibility: visible ? 'visible' : 'hidden' }}
       />
-    </>
+      <div className="animated-bg-vignette" style={{ visibility: backgroundVisible ? 'visible' : 'hidden' }} />
+    </div>
   )
 }
 

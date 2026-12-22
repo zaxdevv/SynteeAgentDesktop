@@ -106,6 +106,9 @@
   flex-direction: column;
   width: min(320px, calc(100vw - 24px));
   max-height: min(470px, calc(100vh - 120px));
+  /* Keep the overview inside the chat chrome gutter. It must not cover the
+     message bubble underneath when the right panel is open. */
+  margin-right: 8px;
   overflow: hidden;
   border-radius: var(--radius-lg, 16px);
   background: var(--glass-bg, rgba(18, 18, 28, 0.97));

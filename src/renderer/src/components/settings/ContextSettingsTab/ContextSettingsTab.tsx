@@ -100,9 +100,9 @@ export default function ContextSettingsTab() {
         }
       >
         <p className="settings-card-intro">
-          Когда история чата заполняет контекст выше порога — старые сообщения сжимаются в резюме.
-          Первые и последние сообщения всегда сохраняются полностью.
-          Лимит токенов берётся автоматически от активной модели провайдера.
+          При отправке сообщения приложение проверяет размер истории относительно окна активной модели.
+          При достижении порога старые сообщения могут войти в резюме, а большие результаты инструментов — сократиться.
+          Сжатие происходит только если это уменьшает контекст; иначе история остаётся без изменений.
         </p>
         <div className={`ctx-fields${!s.rollingEnabled ? ' ctx-field--disabled' : ''}`}>
           <div className="ctx-field" data-field-id="ctx-rollingTriggerPct">
@@ -116,11 +116,11 @@ export default function ContextSettingsTab() {
               <span className="ctx-slider-val">{s.rollingTriggerPct}%</span>
               <ResetButton current={s.rollingTriggerPct} defaultValue={DEFAULT_CONTEXT_SETTINGS.rollingTriggerPct} onReset={() => upd({ rollingTriggerPct: DEFAULT_CONTEXT_SETTINGS.rollingTriggerPct })} />
             </div>
-            <span className="ctx-hint">При заполнении на этот % — запустится сжатие. По умолчанию: 85%</span>
+            <span className="ctx-hint">Порог проверяется при отправке сообщения. Сжатие выполняется только если оно уменьшит историю; иначе запрос уйдёт без изменения истории. По умолчанию: {DEFAULT_CONTEXT_SETTINGS.rollingTriggerPct}%</span>
           </div>
           <div className="ctx-row2">
             <div className="ctx-field" data-field-id="ctx-rollingKeepFirst">
-              <label>Сохранять первых сообщений</label>
+              <label>Оставлять первых сообщений в запросе</label>
               <div className="ctx-slider-row">
                 <input type="range" min={1} max={6} step={1}
                   value={s.rollingKeepFirst}
@@ -130,10 +130,10 @@ export default function ContextSettingsTab() {
                 <span className="ctx-slider-val">{s.rollingKeepFirst}</span>
                 <ResetButton current={s.rollingKeepFirst} defaultValue={DEFAULT_CONTEXT_SETTINGS.rollingKeepFirst} onReset={() => upd({ rollingKeepFirst: DEFAULT_CONTEXT_SETTINGS.rollingKeepFirst })} />
               </div>
-              <span className="ctx-hint">По умолчанию: 2</span>
+              <span className="ctx-hint">Настройка сохранена для совместимости. Автосжатие сейчас не использует этот параметр. По умолчанию: {DEFAULT_CONTEXT_SETTINGS.rollingKeepFirst}</span>
             </div>
             <div className="ctx-field" data-field-id="ctx-rollingKeepLast">
-              <label>Сохранять последних сообщений</label>
+              <label>Оставлять последних сообщений в запросе</label>
               <div className="ctx-slider-row">
                 <input type="range" min={4} max={30} step={2}
                   value={s.rollingKeepLast}
@@ -143,7 +143,7 @@ export default function ContextSettingsTab() {
                 <span className="ctx-slider-val">{s.rollingKeepLast}</span>
                 <ResetButton current={s.rollingKeepLast} defaultValue={DEFAULT_CONTEXT_SETTINGS.rollingKeepLast} onReset={() => upd({ rollingKeepLast: DEFAULT_CONTEXT_SETTINGS.rollingKeepLast })} />
               </div>
-              <span className="ctx-hint">По умолчанию: 20</span>
+              <span className="ctx-hint">Настройка сохранена для совместимости. Автосжатие сейчас не использует этот параметр. По умолчанию: {DEFAULT_CONTEXT_SETTINGS.rollingKeepLast}</span>
             </div>
           </div>
         </div>
@@ -163,8 +163,8 @@ export default function ContextSettingsTab() {
       >
         <p className="settings-card-intro">
           Управляет подсчётом и отображением использования контекста в кольце у поля ввода.
-          Кольцо всегда видимо: жёлтый — предупреждение (60–85%), красный — критично (&gt;85%).
-          Приоритет — реальные данные от провайдера, fallback — оценка tiktoken.
+          Если API сообщает число токенов, общий объём берётся оттуда; иначе используется локальная оценка.
+          Жёлтый статус начинается с 60%, красный — с 85% окна модели. Это уровни предупреждения, а не пороги автосжатия.
         </p>
       </Group>
 

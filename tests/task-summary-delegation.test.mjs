@@ -22,6 +22,10 @@ function serviceHarness(text) {
     if (name === 'node:crypto') return { createHash }
     if (name === '../../shared/finalAnswer') return { stripFinalMarkers }
     if (name === '../../shared/delegatedChatsSettings') return delegationSettings
+    if (name === './delegatedChatRuntime') return {
+      runDelegatedStartupWithRetry: async operation => operation(1),
+    }
+    if (name === '../../core/logger') return { log: () => {} }
     if (name === '../../core/db') return {
       getMessageById: () => ({ chatId: request.chatId, content: text, finishReason: 'done' }), getStreamingBuffer: () => null,
       getDB: () => ({ prepare: () => ({ get: () => rows.child }) }),

@@ -1240,6 +1240,7 @@ if (typeof onmessage !== 'undefined') {
   //    dt кадра → скорость анимации НЕ зависит от fps (раньше 0.016/кадр
   //    предполагало ровно 60fps; на 144Hz всё летело в 2.4× быстрее).
   let lastFrameTs = 0
+  let reducedMotion = false
   let lastMouseTs = -1e9
   const IDLE_MOUSE_MS = 400
   const IDLE_FRAME_MS = 33 // ~30 fps cap в простое
@@ -1277,10 +1278,10 @@ if (typeof onmessage !== 'undefined') {
     if (current.style === 'network') {
       // Network: vertex-based render (CPU particles + GL_POINTS + GL_LINES)
       gl!.clear(gl!.COLOR_BUFFER_BIT)
-      netRender(dt / 16.67)
+      netRender(reducedMotion ? 0 : dt / 16.67)
     } else if (state) {
       // Fullscreen fragment shader
-      current.time += (dt / 1000) * Math.max(current.speed, 0.01)
+      if (!reducedMotion) current.time += (dt / 1000) * Math.max(current.speed, 0.01)
       // Обёртка времени: u_time — float32 в шейдере, на больших значениях
       // (часы работы) sin/fbm теряют точность → анимация дёргается и
       // «деградирует». 7200с (2ч) — с запасом безопасный диапазон;
@@ -1301,6 +1302,11 @@ if (typeof onmessage !== 'undefined') {
     // interference/network). Для остальных мышь не влияет на картинку,
     // движение курсора не должно поднимать fps.
     const mouseActive = usesMouse(current.style) && now - lastMouseTs < IDLE_MOUSE_MS
+    if (reducedMotion) {
+      renderFrame(now)
+      rafId = null
+      return
+    }
     if (mouseActive) {
       // Активная мышь: rAF (vsync-темп) с капом 60fps.
       rafId = requestAnimationFrame(loop)
@@ -1318,6 +1324,10 @@ if (typeof onmessage !== 'undefined') {
   /** Перезапуск цикла, если он остановлен (enable/init/setStyle/setMouse). */
   function ensureLoop(): void {
     if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null }
+    if (reducedMotion) {
+      if (gl && running) renderFrame(performance.now())
+      return
+    }
     if (rafId === null) {
       lastFrameTs = 0
       rafId = requestAnimationFrame(loop)
@@ -1369,6 +1379,7 @@ if (typeof onmessage !== 'undefined') {
         current.params = m.params
         current.seed = m.seed
         current.time = 0
+        reducedMotion = m.reduced
         running = setup(m.style)
         current.origW = m.w
         current.origH = m.h
@@ -1390,8 +1401,16 @@ if (typeof onmessage !== 'undefined') {
         ensureLoop()
         break
       }
-      case 'setColor': current.color = m.color; break
-      case 'setOpacity': current.opacity = m.opacity; break
+      case 'setColor': {
+        current.color = m.color
+        if (reducedMotion && gl && running) renderFrame(performance.now())
+        break
+      }
+      case 'setOpacity': {
+        current.opacity = m.opacity
+        if (reducedMotion && gl && running) renderFrame(performance.now())
+        break
+      }
       case 'setSpeed': current.speed = m.speed; break
       case 'setParams': {
         current.params = { ...current.params, ...m.params }
@@ -1399,6 +1418,7 @@ if (typeof onmessage !== 'undefined') {
         if (current.style === 'network' && m.params['network.count'] !== undefined) {
           netInitParticles(Math.round(m.params['network.count']))
         }
+        if (reducedMotion && gl && running) renderFrame(performance.now())
         break
       }
       case 'resize': {
@@ -1406,6 +1426,7 @@ if (typeof onmessage !== 'undefined') {
           current.origW = m.w
           current.origH = m.h
           resizeCanvas()
+          if (reducedMotion && running) renderFrame(performance.now())
         }
         break
       }
@@ -1414,7 +1435,17 @@ if (typeof onmessage !== 'undefined') {
         lastMouseTs = performance.now()
         // Мышь проснулась → мгновенно выходим из idle-режима (setTimeout → rAF).
         // Только для мышь-реактивных стилей — остальным пробуждение не нужно.
-        if (running && rafId === null && usesMouse(current.style)) ensureLoop()
+        if (!reducedMotion && running && rafId === null && usesMouse(current.style)) ensureLoop()
+        break
+      }
+      case 'setMotion': {
+        reducedMotion = m.reduced
+        if (reducedMotion) {
+          stopLoop()
+          if (gl && running) renderFrame(performance.now())
+        } else if (running) {
+          ensureLoop()
+        }
         break
       }
       case 'enable': {

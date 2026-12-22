@@ -31,6 +31,7 @@ export type BgMessage =
       speed: number
       params: Record<string, number>
       seed: number
+      reduced: boolean
     }
   | { type: 'setStyle'; style: BgStyle }
   | { type: 'setColor'; color: [number, number, number] }
@@ -39,6 +40,7 @@ export type BgMessage =
   | { type: 'setParams'; params: Record<string, number> }
   | { type: 'resize'; w: number; h: number }
   | { type: 'setMouse'; x: number; y: number }
+  | { type: 'setMotion'; reduced: boolean }
   | { type: 'enable' }
   | { type: 'disable' }
   | { type: 'destroy' }

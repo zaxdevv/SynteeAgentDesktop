@@ -5,6 +5,20 @@ import { pluginFileUrl } from '../../../utils/pluginExtApi'
 /** z-index-слой позади UI (как canvas AnimatedBackground). */
 const LAYER_CLASS = 'animated-bg plugin-bg-media'
 
+function useReducedMotionPreference(): boolean {
+  const [reduced, setReduced] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const update = () => setReduced(media.matches)
+    update()
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [])
+
+  return reduced
+}
+
 /**
  * Фон от плагина (registerBackground). kind:
  *  - 'image'/'video' — <img>/<video> с URL syntee-plugin://{pluginId}/{src};
@@ -12,13 +26,29 @@ const LAYER_CLASS = 'animated-bg plugin-bg-media'
  *                     (u_time / u_resolution / u_mouse / u_opacity uniforms).
  */
 export default function PluginBackgroundLayer({ bg }: { bg: PluginBackgroundContribution }) {
-  if (bg.kind === 'shader') return <PluginShaderLayer src={pluginFileUrl(bg.pluginId, bg.src)} />
+  const reducedMotion = useReducedMotionPreference()
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video || bg.kind !== 'video') return
+    if (reducedMotion) {
+      video.pause()
+      return
+    }
+    void video.play().catch(error => {
+      console.warn('[animated-background] plugin video could not start:', error)
+    })
+  }, [bg, reducedMotion])
+
+  if (bg.kind === 'shader') return <PluginShaderLayer src={pluginFileUrl(bg.pluginId, bg.src)} reducedMotion={reducedMotion} />
   if (bg.kind === 'video') {
     return (
       <video
+        ref={videoRef}
         className={LAYER_CLASS}
         src={pluginFileUrl(bg.pluginId, bg.src)}
-        autoPlay
+        autoPlay={!reducedMotion}
         muted
         loop
         playsInline
@@ -42,7 +72,7 @@ const VERT = `#version 300 es
 in vec2 aPos;
 void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }`
 
-function PluginShaderLayer({ src }: { src: string }) {
+function PluginShaderLayer({ src, reducedMotion }: { src: string; reducedMotion: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -58,6 +88,10 @@ function PluginShaderLayer({ src }: { src: string }) {
     let mouseLoc: WebGLUniformLocation | null = null
     let opacityLoc: WebGLUniformLocation | null = null
     const mouse = { x: 0.5, y: 0.5 }
+    const onMouse = (e: MouseEvent) => {
+      mouse.x = e.clientX / Math.max(1, window.innerWidth)
+      mouse.y = 1 - e.clientY / Math.max(1, window.innerHeight)
+    }
 
     const start = async () => {
       try {
@@ -105,23 +139,19 @@ function PluginShaderLayer({ src }: { src: string }) {
         mouseLoc = gl.getUniformLocation(program, 'u_mouse')
         opacityLoc = gl.getUniformLocation(program, 'u_opacity')
 
-        const onMouse = (e: MouseEvent) => {
-          mouse.x = e.clientX / Math.max(1, window.innerWidth)
-          mouse.y = 1 - e.clientY / Math.max(1, window.innerHeight)
-        }
-        window.addEventListener('mousemove', onMouse, { passive: true })
+        if (!reducedMotion) window.addEventListener('mousemove', onMouse, { passive: true })
         const t0 = performance.now()
         const render = (now: number) => {
           if (!gl || !program) return
           gl.clearColor(0, 0, 0, 1)
           gl.clear(gl.COLOR_BUFFER_BIT)
           gl.useProgram(program)
-          if (timeLoc) gl.uniform1f(timeLoc, (now - t0) / 1000)
+          if (timeLoc) gl.uniform1f(timeLoc, reducedMotion ? 0 : (now - t0) / 1000)
           if (resLoc) gl.uniform2f(resLoc, canvas.width, canvas.height)
           if (mouseLoc) gl.uniform2f(mouseLoc, mouse.x, mouse.y)
           if (opacityLoc) gl.uniform1f(opacityLoc, 1)
           gl.drawArrays(gl.TRIANGLES, 0, 3)
-          raf = requestAnimationFrame(render)
+          if (!reducedMotion) raf = requestAnimationFrame(render)
         }
         raf = requestAnimationFrame(render)
       } catch (e) {
@@ -132,11 +162,12 @@ function PluginShaderLayer({ src }: { src: string }) {
     return () => {
       cancelled = true
       cancelAnimationFrame(raf)
+      if (!reducedMotion) window.removeEventListener('mousemove', onMouse)
       if (gl && program) {
         gl.deleteProgram(program)
       }
     }
-  }, [src])
+  }, [src, reducedMotion])
 
   if (error) {
     // Плагинный шейдер не загрузился — тихо без фона (мягкая деградация).

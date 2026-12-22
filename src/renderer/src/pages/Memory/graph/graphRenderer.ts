@@ -394,6 +394,8 @@ export function render(ctx: CanvasRenderingContext2D, state: RenderState): void 
   ctx.save()
   ctx.scale(dpr, dpr)
 
+  let visibleLabels = 0
+  const maxOverviewLabels = hasFocus ? 40 : 28
   for (const node of nodes) {
     const isFocused = hasFocus && (node.id === focusId || neighborIds.has(node.id))
     const isHovered = node.id === hoverId
@@ -403,16 +405,18 @@ export function render(ctx: CanvasRenderingContext2D, state: RenderState): void 
     const showLabel =
       isHovered ||
       isSelected ||
-      screenSize > 16 ||
-      (node.degree >= 5 && camera.scale > 0.6) ||
-      (camera.scale > 1.5 && screenSize > 8)
+      screenSize > (hasFocus ? 19 : 25) ||
+      (node.degree >= 8 && camera.scale > 0.9) ||
+      (camera.scale > 1.8 && screenSize > 9)
 
     if (!showLabel) continue
     if (hasFocus && !isFocused && !isHovered) continue
     if (searchMatchIds && !searchMatchIds.has(node.id) && !isHovered && !isSelected) continue
+    if (visibleLabels >= maxOverviewLabels && !isHovered && !isSelected && !isFocused) continue
 
     const sp = worldToScreen(camera, node.x ?? 0, node.y ?? 0)
     drawLabel(ctx, node, sp.x, sp.y, isHovered || isSelected)
+    visibleLabels++
   }
 
   ctx.restore()

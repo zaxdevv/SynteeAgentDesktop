@@ -95,6 +95,8 @@ let pollTimer: ReturnType<typeof setInterval> | null = null
 // успешном load() или logout, чтобы не плодить параллельные запросы.
 let selfRetryTimer: ReturnType<typeof setTimeout> | null = null
 let catalogGeneration = 0
+let catalogRevision = 0
+let statusRequestGeneration = 0
 let catalogLoad: { generation: number; userId: string; pending: Promise<void> } | undefined
 
 const emptyCatalog = {
@@ -131,6 +133,8 @@ export const useGatewayModelsStore = create<GatewayModelsStore>((set) => ({
 
   reset: () => {
     catalogGeneration++
+    catalogRevision++
+    statusRequestGeneration++
     clearRetryTimer()
     set(emptyCatalog)
   },
@@ -142,6 +146,7 @@ export const useGatewayModelsStore = create<GatewayModelsStore>((set) => ({
     if (catalogLoad?.generation === generation && catalogLoad.userId === userId) {
       return catalogLoad.pending
     }
+    const revision = ++catalogRevision
     clearRetryTimer()
     set({ loading: true, ...(silent ? {} : { error: null }), lastAttemptAt: Date.now() })
 
@@ -149,18 +154,20 @@ export const useGatewayModelsStore = create<GatewayModelsStore>((set) => ({
       let error: string | null
       try {
         const result = await window.syntee.gateway.fetchModels() as { models: GatewayModel[]; error: string | null }
-        if (!isCurrentAccount(generation, userId)) return
+        if (!isCurrentAccount(generation, userId) || catalogRevision !== revision) return
         error = result.error
         if (!error || result.models.length > 0) {
           set({ models: result.models, statusByModel: buildStatusByModel(result.models) })
         }
       } catch (err) {
-        if (!isCurrentAccount(generation, userId)) return
+        if (!isCurrentAccount(generation, userId) || catalogRevision !== revision) return
         error = err instanceof Error ? err.message : 'Ошибка загрузки моделей Syntee'
       }
+      if (!isCurrentAccount(generation, userId) || catalogRevision !== revision) return
       set({ loading: false, error, ...(!error ? { lastFetchAt: Date.now() } : {}) })
       if (error) {
         selfRetryTimer = setTimeout(() => {
+          if (catalogRevision !== revision) return
           selfRetryTimer = null
           if (!document.hidden && isCurrentAccount(generation, userId)) {
             void useGatewayModelsStore.getState().load(true)
@@ -178,12 +185,18 @@ export const useGatewayModelsStore = create<GatewayModelsStore>((set) => ({
     const userId = useAuthStore.getState().user?.id
     if (!userId) return
     const generation = catalogGeneration
+    const revision = catalogRevision
+    const requestGeneration = ++statusRequestGeneration
+    const isCurrentRequest = () =>
+      isCurrentAccount(generation, userId) &&
+      catalogRevision === revision &&
+      statusRequestGeneration === requestGeneration
     await Promise.allSettled([
       (window.syntee.gateway.fetchModelStatus() as Promise<ModelStatusBuckets[]>).then(buckets => {
-        if (isCurrentAccount(generation, userId)) set({ modelStatusBuckets: buckets })
+        if (isCurrentRequest()) set({ modelStatusBuckets: buckets })
       }),
       (window.syntee.gateway.fetchProviderStatus() as Promise<ProviderStatusRow[]>).then(providers => {
-        if (isCurrentAccount(generation, userId)) set({ providerStatus: providers })
+        if (isCurrentRequest()) set({ providerStatus: providers })
       }),
     ])
   },

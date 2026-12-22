@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion'
 import AppIcon, { type IconName } from '../ui/AppIcon/AppIcon'
+import './SettingsPrimitives.css'
 
 // ── Общие примитивы страницы настроек ──────────────────────────────
 // Используются SettingsPage и саб-табами (Контекст, Индексация) для
 // единого карточного layout'а в стиле macOS System Settings.
-// CSS-классы (.settings-card, .settings-field и т.д.) живут в
-// SettingsPage.css — он загружается вместе со страницей настроек,
-// внутри которой рендерятся все саб-табы.
+// Общие визуальные токены и адаптивные правила загружаются здесь,
+// а page-specific поверхности остаются в SettingsPage.css.
 
 export function SectionTitle({ children, description }: { children: React.ReactNode; description?: string }) {
   return (

@@ -774,6 +774,78 @@ test('production Agent can verify a persisted draft after a stopped run, never r
   assert.equal(second.calls.length, 0)
 })
 
+test('steer during AutoReview correction continues the same Agent run instead of returning its stale draft', async () => {
+  const correctionStarted = Promise.withResolvers()
+  const staleCorrection = Promise.withResolvers()
+  const steer = 'Show only the result, no explanation.'
+  const h = harness([
+    toolResponse('original-read', 'read_file', { path: 'report.txt' }),
+    'Original draft',
+    JSON.stringify({ status: 'issues', reason: 'The report supports a shorter result.', issues: [{ finding: 'Shorten the report', evidenceIds: ['e1'] }] }),
+    (_messages, _schemas, signal) => { correctionStarted.resolve(signal); return staleCorrection.promise },
+    messages => {
+      assert.equal(messages.filter(msg => msg.content === '[[steer]]\n\n' + steer).length, 1)
+      return RESPONSE('Revised result')
+    },
+    JSON.stringify({ status: 'pass', reason: 'Matches the revised task.', issues: [] }),
+  ], {
+    assistantsSettings: { enabled: true, autoReview: { enabled: true, maxPasses: 3 } },
+    schemas: [fixtureFileSchema('read_file')],
+  })
+  const runSignal = new AbortController()
+  const running = h.agent.run('Summarize the report', h.callbacks, 8, runSignal.signal, 'system', [], [fixtureFileSchema('read_file')])
+  const correctionSignal = await correctionStarted.promise
+  h.agent.pushSteer('held-enter', steer)
+  staleCorrection.resolve(RESPONSE('Stale correction'))
+  await running
+  assert.equal(correctionSignal.aborted, true)
+  assert.equal(runSignal.signal.aborted, false)
+  assert.deepEqual(h.executedTools, ['read_file'])
+  assert.equal(h.calls.length, 6)
+  assert.equal(h.steps.filter(step => step.steerId === 'held-enter').length, 1)
+  assert.deepEqual(h.answers(), ['Revised result'])
+})
+
+test('steer supersedes a finishing Persistence verdict without stopping or replaying committed tools', async t => {
+  const userDataPath = fixtureWorkdir(t)
+  fs.writeFileSync(path.join(userDataPath, 'report.txt'), 'before')
+  const base = { userDataPath, workdir: userDataPath, chatId: 'chat', taskGeneration: 'steer-finishing' }
+  const verificationStarted = Promise.withResolvers()
+  const staleVerdict = Promise.withResolvers()
+  const steer = 'Keep the file as edited and answer with just the outcome.'
+  const h = harness([
+    toolResponse('edit-once', 'edit_file', { path: 'report.txt', old_str: 'before', new_str: 'after' }),
+    'Original draft',
+    (_messages, _schemas, signal) => { verificationStarted.resolve(signal); return staleVerdict.promise },
+    (messages, schemas, signal) => {
+      assert.equal(signal.aborted, false)
+      assert.equal(schemas.length, 0, 'a text revision must not reopen the original tool loop')
+      assert.equal(messages.filter(msg => msg.content === '[[steer]]\n\n' + steer).length, 1)
+      return RESPONSE('Revised result')
+    },
+    messages => {
+      assert.ok(messages.at(-1).content.includes(steer), 'the new verifier must judge the revised task')
+      return RESPONSE(acceptDraft)
+    },
+  ], { ...base, onConfirm: () => true, assistantsSettings: persistenceRuntimeSettings })
+  const controller = new AbortController()
+  const running = h.agent.run('Replace before with after', h.callbacks, 8, controller.signal, 'system', [], [fixtureFileSchema('edit_file')])
+  const verifySignal = await verificationStarted.promise
+  h.agent.pushSteer('held-enter', steer)
+  staleVerdict.resolve(RESPONSE(acceptDraft))
+  await running
+  assert.equal(verifySignal.aborted, true)
+  assert.equal(controller.signal.aborted, false)
+  assert.deepEqual(h.executedTools, ['edit_file'])
+  assert.equal(h.calls.length, 5)
+  assert.equal(h.steps.filter(step => step.steerId === 'held-enter').length, 1)
+  assert.deepEqual(h.answers(), ['Revised result'])
+  const saved = await checkpointStoreFor(userDataPath, base.taskGeneration).load(base.chatId)
+  assert.equal(saved.status, 'completed')
+  assert.equal(saved.taskRevised, true)
+  assert.deepEqual(saved.actions.map(action => action.status), ['completed'])
+})
+
 test('persisted MCP pages survive a worker restart, isolate chats and follow deletions', t => {
   const { DatabaseSync } = require('node:sqlite')
   const { McpResultPages } = loadTsModule('src/core/agent/mcpResultPages.ts')

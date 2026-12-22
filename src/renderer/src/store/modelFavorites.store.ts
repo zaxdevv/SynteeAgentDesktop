@@ -44,18 +44,28 @@ function makeFavorites<T>(
         set({ state: 'error', error: message })
       }
     }
+    function ensureLoaded(): Promise<void> {
+      const { state } = get()
+      if (state === 'ready' || state === 'saving') return Promise.resolve()
+      if (loadPromise) return loadPromise
+      const pending = run('loading', read)
+      loadPromise = pending.finally(() => {
+        if (loadPromise === tracked) loadPromise = null
+      })
+      const tracked = loadPromise
+      return tracked
+    }
     return {
       keys: new Set<string>(), state: 'idle', error: null,
       async load() {
-        const { state } = get()
-        if (state === 'ready' || state === 'saving') return
-        if (loadPromise) return loadPromise
-        loadPromise = run('loading', read).finally(() => { loadPromise = null })
-        await loadPromise
+        await ensureLoaded()
       },
       async toggle(item) {
         await get().load()
         writeQueue = writeQueue.then(async () => {
+          // A write queued behind a failed write must re-read before applying its
+          // own toggle; the failed write may have reached storage despite rejection.
+          if (get().state !== 'ready') await ensureLoaded()
           const { keys, state } = get()
           if (state === 'ready') await run('saving', () => write(item, keys))
         })

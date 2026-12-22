@@ -25,7 +25,7 @@ const groups = [
 test('simple mode shows common settings, providers, security, voice, notifications and auto-review', () => {
   assert.deepEqual(mode.filterSettingsGroupsForMode(groups, 'simple'), [
     { title: 'Application', items: [{ id: 'general' }, { id: 'profile' }, { id: 'appearance' }] },
-    { title: 'AI', items: [{ id: 'ai' }, { id: 'autoReview' }, { id: 'security' }] },
+    { title: 'AI', items: [{ id: 'ai' }, { id: 'autoReview' }, { id: 'assistants' }, { id: 'security' }] },
     { title: 'Work', items: [{ id: 'preferences' }] },
     { title: 'System', items: [{ id: 'voice' }, { id: 'notifications' }] },
   ])

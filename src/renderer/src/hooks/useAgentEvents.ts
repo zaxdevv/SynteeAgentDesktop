@@ -1,5 +1,105 @@
-import { useEffect } from 'react'
+import { useCallback, useEffect, useSyncExternalStore } from 'react'
+import type { PersistenceCheckpointStatus } from '../../../shared/assistants'
 import { getBuf, liveSet, isAuxWindow } from './chatRunRuntime'
+
+export interface PersistenceCheckpointSnapshot {
+  value: PersistenceCheckpointStatus | null
+  enabled: boolean
+  unavailable: boolean
+}
+
+type PersistenceEntry = {
+  value: PersistenceCheckpointSnapshot
+  listeners: Set<() => void>
+  timer?: ReturnType<typeof setInterval>
+  pending: boolean
+  refresh?: () => void
+  removeEvents?: Array<() => void>
+}
+const persistenceEntries = new Map<string, PersistenceEntry>()
+
+function readPersistenceEntry(chatId: string): PersistenceEntry {
+  let entry = persistenceEntries.get(chatId)
+  if (!entry) {
+    entry = { value: { value: null, enabled: false, unavailable: false }, listeners: new Set(), pending: false }
+    persistenceEntries.set(chatId, entry)
+  }
+  return entry
+}
+
+function publishPersistence(entry: PersistenceEntry, snapshot: PersistenceCheckpointSnapshot) {
+  const previous = entry.value
+  const a = previous.value
+  const b = snapshot.value
+  const sameCheckpoint = a === b || (!!a && !!b
+    && a.status === b.status && a.pass === b.pass && a.passLimit === b.passLimit
+    && a.deadlineAt === b.deadlineAt && a.reason === b.reason
+    && a.resume?.checkpointId === b.resume?.checkpointId
+    && a.resume?.taskGeneration === b.resume?.taskGeneration)
+  if (sameCheckpoint && previous.enabled === snapshot.enabled && previous.unavailable === snapshot.unavailable) return
+  entry.value = snapshot
+  entry.listeners.forEach(listener => listener())
+}
+
+/** Shares polling across the message and input strip; draft text never crosses IPC. */
+export function usePersistenceCheckpoint(chatId: string | null, enabled: boolean): PersistenceCheckpointSnapshot | null {
+  const subscribe = useCallback((listener: () => void) => {
+    if (!chatId || !enabled || isAuxWindow()) return () => undefined
+    const entry = readPersistenceEntry(chatId)
+    entry.listeners.add(listener)
+    if (!entry.refresh) {
+      entry.refresh = async () => {
+        if (entry.pending) return
+        entry.pending = true
+        try {
+          const settings = await window.syntee.assistants.getSettings()
+          const enabled = settings.enabled && settings.persistenceMode?.enabled === true
+          if (!enabled) {
+            publishPersistence(entry, { value: null, enabled: false, unavailable: false })
+            return
+          }
+          const value = await window.syntee.assistants.getPersistenceCheckpoint(chatId)
+          publishPersistence(entry, { value, enabled: true, unavailable: false })
+        } catch {
+          publishPersistence(entry, { value: null, enabled: true, unavailable: true })
+        } finally {
+          entry.pending = false
+        }
+      }
+      entry.removeEvents = [
+        window.syntee.on('chat:run:status', (event: { chatId: string }) => {
+          if (event.chatId === chatId) void entry.refresh?.()
+        }),
+        window.syntee.on('agent:status', (event: { chatId: string }) => {
+          if (event.chatId === chatId) void entry.refresh?.()
+        }),
+        window.syntee.on('chat:checkpoint:created', (event: { chatId: string }) => {
+          if (event.chatId === chatId) void entry.refresh?.()
+        }),
+      ]
+    }
+    if (!entry.timer) {
+      void entry.refresh()
+      entry.timer = setInterval(() => { if (!document.hidden) void entry.refresh?.() }, 2500)
+    }
+    return () => {
+      entry.listeners.delete(listener)
+      if (entry.listeners.size === 0) {
+        if (entry.timer) clearInterval(entry.timer)
+        entry.timer = undefined
+        entry.pending = false
+        entry.removeEvents?.forEach(remove => remove())
+        entry.removeEvents = undefined
+        entry.refresh = undefined
+        if (persistenceEntries.get(chatId) === entry) persistenceEntries.delete(chatId)
+      }
+    }
+  }, [chatId, enabled])
+  const snapshot = useCallback(() => chatId && enabled && !isAuxWindow()
+    ? persistenceEntries.get(chatId)?.value ?? null : null, [chatId, enabled])
+  const serverSnapshot = useCallback(() => null, [])
+  return useSyncExternalStore(subscribe, snapshot, serverSnapshot)
+}
 
 /**
  * События агента для live-панели: agent:todo (чек-лист плана),

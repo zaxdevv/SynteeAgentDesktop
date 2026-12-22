@@ -1,0 +1,646 @@
+diff --git a/Sidecar/src/commands.rs b/Sidecar/src/commands.rs
+index fde22c3..75ab854 100644
+--- a/Sidecar/src/commands.rs
++++ b/Sidecar/src/commands.rs
+@@ -152,10 +152,7 @@ pub fn dispatch(request: Request) -> Result<CommandOutcome> {
+             let params: BusyParams = parse_params(request.params)?;
+             // Semantic-индексатор памяти уступает фореграунду, пока флаг поднят.
+             crate::semantic::set_foreground_busy(params.busy);
+-            Ok(CommandOutcome {
+-                result: json!({ "foregroundBusy": params.busy }),
+-                shutdown: false,
+-            })
++            Ok(CommandOutcome { result: json!({ "foregroundBusy": params.busy }), shutdown: false })
+         }
+         "tokensCount" => {
+             let params: TokensCountParams = parse_params(request.params)?;
+@@ -241,9 +238,7 @@ pub fn dispatch(request: Request) -> Result<CommandOutcome> {
+                 "query" => crate::semantic::embed::EmbedPrefix::Query,
+                 "passage" => crate::semantic::embed::EmbedPrefix::Passage,
+                 other => {
+-                    return Err(SidecarError::InvalidRequest(format!(
+-                        "unknown prefix: {other}"
+-                    )))
++                    return Err(SidecarError::InvalidRequest(format!("unknown prefix: {other}")))
+                 }
+             };
+             let vectors = embedder.embed_batch(&params.texts, prefix)?;
+@@ -287,4 +282,4 @@ pub fn dispatch(request: Request) -> Result<CommandOutcome> {
+ 
+ fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T> {
+     serde_json::from_value(params).map_err(|error| SidecarError::InvalidRequest(error.to_string()))
+-}
+\ No newline at end of file
++}
+diff --git a/Sidecar/src/common/config.rs b/Sidecar/src/common/config.rs
+index 38d1764..3808400 100644
+--- a/Sidecar/src/common/config.rs
++++ b/Sidecar/src/common/config.rs
+@@ -1,2 +1,2 @@
+ pub const PROTOCOL_VERSION: u32 = 1;
+-pub const MAX_PROTOCOL_LINE_BYTES: usize = 4 * 1024 * 1024;
+\ No newline at end of file
++pub const MAX_PROTOCOL_LINE_BYTES: usize = 4 * 1024 * 1024;
+diff --git a/Sidecar/src/common/mod.rs b/Sidecar/src/common/mod.rs
+index 635a9cf..18d7af7 100644
+--- a/Sidecar/src/common/mod.rs
++++ b/Sidecar/src/common/mod.rs
+@@ -4,4 +4,4 @@
+ 
+ pub mod config;
+ pub mod error;
+-pub mod runtime;
+\ No newline at end of file
++pub mod runtime;
+diff --git a/Sidecar/src/common/runtime.rs b/Sidecar/src/common/runtime.rs
+index 58cf297..95fdc05 100644
+--- a/Sidecar/src/common/runtime.rs
++++ b/Sidecar/src/common/runtime.rs
+@@ -2,8 +2,8 @@ use std::io::{self, BufRead, Stdout, Write};
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::mpsc::{self, Receiver, Sender};
+ use std::sync::{Arc, Mutex};
+-use std::time::{Duration, Instant};
+ use std::thread;
++use std::time::{Duration, Instant};
+ 
+ use serde_json::Value;
+ 
+diff --git a/Sidecar/src/lib.rs b/Sidecar/src/lib.rs
+index 67d581e..dc77ca7 100644
+--- a/Sidecar/src/lib.rs
++++ b/Sidecar/src/lib.rs
+@@ -13,4 +13,4 @@ pub mod common;
+ pub mod protocol;
+ pub mod semantic;
+ pub mod symbols;
+-pub mod text;
+\ No newline at end of file
++pub mod text;
+diff --git a/Sidecar/src/semantic/embed.rs b/Sidecar/src/semantic/embed.rs
+index a47ae82..4bdac37 100644
+--- a/Sidecar/src/semantic/embed.rs
++++ b/Sidecar/src/semantic/embed.rs
+@@ -138,9 +138,7 @@ fn shared_environment() -> Result<&'static Environment> {
+         .map_err(|error| SidecarError::Model(format!("onnx environment: {error}")))?;
+     // Гонка двух первых загрузок: проигравший отбрасывает своё окружение.
+     let _ = ENVIRONMENT.set(environment);
+-    ENVIRONMENT
+-        .get()
+-        .ok_or_else(|| SidecarError::Model("onnx environment unavailable".to_owned()))
++    ENVIRONMENT.get().ok_or_else(|| SidecarError::Model("onnx environment unavailable".to_owned()))
+ }
+ 
+ /// Поднимает ONNX-сессию под выбранный провайдер.
+@@ -158,9 +156,7 @@ fn build_session(
+         match build_session_inner(environment, model_path, true) {
+             Ok(session) => return Ok((session, true)),
+             Err(error) => {
+-                eprintln!(
+-                    "[semantic] DirectML недоступен ({error}); откат на CPU"
+-                );
++                eprintln!("[semantic] DirectML недоступен ({error}); откат на CPU");
+             }
+         }
+     }
+@@ -168,11 +164,7 @@ fn build_session(
+     Ok((session, false))
+ }
+ 
+-fn build_session_inner(
+-    environment: &Environment,
+-    model_path: &Path,
+-    dml: bool,
+-) -> Result<Session> {
++fn build_session_inner(environment: &Environment, model_path: &Path, dml: bool) -> Result<Session> {
+     let mut builder = Session::builder(environment)
+         .map_err(|error| SidecarError::Model(format!("session builder: {error}")))?
+         .with_intra_threads(semantic_intra_threads())
+@@ -278,11 +270,8 @@ impl E5Embedder {
+                 .encode(prompt, true)
+                 .map_err(|error| SidecarError::Model(format!("tokenize: {error}")))?;
+             let mut ids: Vec<i64> = encoding.get_ids().iter().map(|v| i64::from(*v)).collect();
+-            let mut mask: Vec<i64> = encoding
+-                .get_attention_mask()
+-                .iter()
+-                .map(|v| i64::from(*v))
+-                .collect();
++            let mut mask: Vec<i64> =
++                encoding.get_attention_mask().iter().map(|v| i64::from(*v)).collect();
+             if ids.len() > MAX_TOKENS {
+                 ids.truncate(MAX_TOKENS);
+                 mask.truncate(MAX_TOKENS);
+diff --git a/Sidecar/src/semantic/index.rs b/Sidecar/src/semantic/index.rs
+index f609eb7..566f289 100644
+--- a/Sidecar/src/semantic/index.rs
++++ b/Sidecar/src/semantic/index.rs
+@@ -19,9 +19,9 @@ use rusqlite::{params, Connection};
+ use serde::{Deserialize, Serialize};
+ use sha2::{Digest, Sha256};
+ 
+-use super::embed::{self, EmbedPrefix, E5Embedder, E5_MODEL_TAG};
++use super::embed::{self, E5Embedder, EmbedPrefix, E5_MODEL_TAG};
+ use super::store;
+-use super::types::{SourceReport, SourceRow, SourceStats, SemanticSource};
++use super::types::{SemanticSource, SourceReport, SourceRow, SourceStats};
+ use super::FOREGROUND_BUSY;
+ use crate::common::error::Result;
+ 
+@@ -392,18 +392,11 @@ fn sleep_ms(ms: u64) {
+ fn sha256_hex(text: &str) -> String {
+     let mut hasher = Sha256::new();
+     hasher.update(text.as_bytes());
+-    hasher
+-        .finalize()
+-        .iter()
+-        .map(|byte| format!("{byte:02x}"))
+-        .collect()
++    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+ }
+ 
+ pub(crate) fn now_millis() -> i64 {
+-    SystemTime::now()
+-        .duration_since(UNIX_EPOCH)
+-        .map(|d| d.as_millis() as i64)
+-        .unwrap_or(0)
++    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+ }
+ 
+ /// Усечение по символам (не по байтам — иначе рвётся UTF-8).
+diff --git a/Sidecar/src/semantic/mod.rs b/Sidecar/src/semantic/mod.rs
+index b399c5d..287f998 100644
+--- a/Sidecar/src/semantic/mod.rs
++++ b/Sidecar/src/semantic/mod.rs
+@@ -130,10 +130,7 @@ pub fn unload_embedder() -> bool {
+ 
+ /// Есть ли сейчас загруженная модель (для статуса/диагностики).
+ pub fn embedder_loaded() -> bool {
+-    embedder_slot()
+-        .lock()
+-        .map(|slot| slot.is_some())
+-        .unwrap_or(false)
++    embedder_slot().lock().map(|slot| slot.is_some()).unwrap_or(false)
+ }
+ 
+ /// Запускает фоновый сторож, выгружающий модель после [`IDLE_UNLOAD_MS`].
+@@ -145,32 +142,30 @@ pub fn start_idle_unloader() {
+     if STARTED.set(()).is_err() {
+         return;
+     }
+-    let _ = std::thread::Builder::new()
+-        .name("sidecar-idle-unload".to_owned())
+-        .spawn(|| {
+-            let idle_ms = idle_unload_ms();
+-            // Проверяем чаще окна, но не чаще раза в секунду — иначе короткое
+-            // окно (в тестах) не успевало бы сработать.
+-            let check_ms = IDLE_CHECK_MS.min(idle_ms.max(1_000) / 4).max(200);
+-            loop {
+-                std::thread::sleep(std::time::Duration::from_millis(check_ms));
+-                let last = LAST_USE_MS.load(Ordering::Relaxed);
+-                if last == 0 {
+-                    continue;
+-                }
+-                // Не выгружаем то, что прямо сейчас считается: инференс держит
+-                // Arc на эмбеддер, но окно простоя всё равно должно пройти.
+-                if now_ms().saturating_sub(last) < idle_ms {
+-                    continue;
+-                }
+-                if unload_embedder() {
+-                    eprintln!(
+-                        "[semantic] model unloaded after {}s idle (freed ~365 MB)",
+-                        idle_ms / 1000
+-                    );
+-                }
++    let _ = std::thread::Builder::new().name("sidecar-idle-unload".to_owned()).spawn(|| {
++        let idle_ms = idle_unload_ms();
++        // Проверяем чаще окна, но не чаще раза в секунду — иначе короткое
++        // окно (в тестах) не успевало бы сработать.
++        let check_ms = IDLE_CHECK_MS.min(idle_ms.max(1_000) / 4).max(200);
++        loop {
++            std::thread::sleep(std::time::Duration::from_millis(check_ms));
++            let last = LAST_USE_MS.load(Ordering::Relaxed);
++            if last == 0 {
++                continue;
++            }
++            // Не выгружаем то, что прямо сейчас считается: инференс держит
++            // Arc на эмбеддер, но окно простоя всё равно должно пройти.
++            if now_ms().saturating_sub(last) < idle_ms {
++                continue;
+             }
+-        });
++            if unload_embedder() {
++                eprintln!(
++                    "[semantic] model unloaded after {}s idle (freed ~365 MB)",
++                    idle_ms / 1000
++                );
++            }
++        }
++    });
+ }
+ 
+ #[cfg(test)]
+diff --git a/Sidecar/src/semantic/search.rs b/Sidecar/src/semantic/search.rs
+index a1b67d6..351bb1e 100644
+--- a/Sidecar/src/semantic/search.rs
++++ b/Sidecar/src/semantic/search.rs
+@@ -13,7 +13,7 @@ use rusqlite::types::Value as SqlValue;
+ use rusqlite::{params_from_iter, Connection};
+ use serde::Deserialize;
+ 
+-use super::embed::{self, EmbedPrefix, E5Embedder, E5_MODEL_TAG};
++use super::embed::{self, E5Embedder, EmbedPrefix, E5_MODEL_TAG};
+ use super::store;
+ use super::types::{scan_cap, truncate_content, SemanticHit, SemanticSource};
+ use crate::common::error::Result;
+@@ -100,10 +100,7 @@ fn memory_scope_where(options: &SearchOptions) -> Filter {
+         if clauses.is_empty() {
+             return Filter::none();
+         }
+-        return Filter {
+-            sql: format!("({})", clauses.join(" OR ")),
+-            args,
+-        };
++        return Filter { sql: format!("({})", clauses.join(" OR ")), args };
+     }
+     if options.cross_project {
+         let mut allowed: Vec<&str> = Vec::new();
+@@ -135,11 +132,8 @@ fn memory_scope_where(options: &SearchOptions) -> Filter {
+             let Some(project_id) = options.project_id.clone() else {
+                 return default_memory_filter(options);
+             };
+-            let enabled = if scope == "project" {
+-                options.memory_project
+-            } else {
+-                options.memory_chat
+-            };
++            let enabled =
++                if scope == "project" { options.memory_project } else { options.memory_chat };
+             if enabled {
+                 Filter {
+                     sql: "mi.scope = 'project' AND mi.project_id = ?".to_owned(),
+@@ -169,10 +163,7 @@ fn default_memory_filter(options: &SearchOptions) -> Filter {
+         return Filter::none();
+     }
+     Filter {
+-        sql: format!(
+-            "({}) AND (mi.project_id = ? OR mi.scope = 'global')",
+-            allowed.join(" OR ")
+-        ),
++        sql: format!("({}) AND (mi.project_id = ? OR mi.scope = 'global')", allowed.join(" OR ")),
+         args: vec![SqlValue::Text(
+             options.project_id.clone().unwrap_or_else(|| "__none__".to_owned()),
+         )],
+@@ -185,10 +176,9 @@ fn chat_scope_where(options: &SearchOptions) -> Filter {
+         return Filter { sql: "1=1".to_owned(), args: Vec::new() };
+     }
+     match options.project_id.clone() {
+-        Some(project_id) => Filter {
+-            sql: "c.project_id = ?".to_owned(),
+-            args: vec![SqlValue::Text(project_id)],
+-        },
++        Some(project_id) => {
++            Filter { sql: "c.project_id = ?".to_owned(), args: vec![SqlValue::Text(project_id)] }
++        }
+         None => Filter { sql: "c.project_id IS NULL".to_owned(), args: Vec::new() },
+     }
+ }
+@@ -411,18 +401,14 @@ fn build_hit(
+ 
+     match source {
+         SemanticSource::Memory => {
+-            let mut statement = connection
+-                .prepare_cached("SELECT * FROM memory_items WHERE id = ?")
+-                .ok()?;
++            let mut statement =
++                connection.prepare_cached("SELECT * FROM memory_items WHERE id = ?").ok()?;
+             let mut rows = statement.query([&candidate.source_id]).ok()?;
+             let row = rows.next().ok()??;
+             let json = store::row_to_json(row).ok()?;
+             // memory content не усекаем — searchMemory тоже возвращает полный content
+-            let content = json
+-                .get("content")
+-                .and_then(|v| v.as_str())
+-                .unwrap_or_default()
+-                .to_owned();
++            let content =
++                json.get("content").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+             Some(SemanticHit { content, memory_row: Some(json), ..base })
+         }
+         SemanticSource::Messages => {
+diff --git a/Sidecar/src/semantic/store.rs b/Sidecar/src/semantic/store.rs
+index 98649c8..055e495 100644
+--- a/Sidecar/src/semantic/store.rs
++++ b/Sidecar/src/semantic/store.rs
+@@ -32,9 +32,8 @@ pub fn open(db_path: &Path) -> Result<Connection> {
+     connection.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+     // journal_mode уже WAL у приложения; выставляем идемпотентно, чтобы
+     // sidecar не зависел от того, кто открыл файл первым.
+-    let _: String = connection
+-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+-        .unwrap_or_default();
++    let _: String =
++        connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)).unwrap_or_default();
+     connection.pragma_update(None, "synchronous", "NORMAL")?;
+     Ok(connection)
+ }
+@@ -51,9 +50,7 @@ pub fn row_to_json(row: &rusqlite::Row<'_>) -> Result<Value> {
+             ValueRef::Null => Value::Null,
+             ValueRef::Integer(number) => Value::from(number),
+             ValueRef::Real(number) => Value::from(number),
+-            ValueRef::Text(bytes) => {
+-                Value::from(String::from_utf8_lossy(bytes).into_owned())
+-            }
++            ValueRef::Text(bytes) => Value::from(String::from_utf8_lossy(bytes).into_owned()),
+             // BLOB (например, старый TF-IDF `mi.embedding`) в JSON не тащим.
+             ValueRef::Blob(_) => Value::Null,
+         };
+@@ -72,14 +69,11 @@ mod tests {
+         connection
+             .execute_batch("CREATE TABLE t (id TEXT, n INTEGER, r REAL, b BLOB);")
+             .expect("schema");
+-        connection
+-            .execute("INSERT INTO t VALUES ('a', 7, 1.5, x'0102')", [])
+-            .expect("insert");
++        connection.execute("INSERT INTO t VALUES ('a', 7, 1.5, x'0102')", []).expect("insert");
+         let value: Value = connection
+             .query_row("SELECT id, n, r, b FROM t", [], |row| {
+-                row_to_json(row).map_err(|error| {
+-                    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+-                })
++                row_to_json(row)
++                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+             })
+             .expect("row");
+         assert_eq!(value["id"], Value::from("a"));
+diff --git a/Sidecar/src/symbols/ast.rs b/Sidecar/src/symbols/ast.rs
+index 448e40f..067e242 100644
+--- a/Sidecar/src/symbols/ast.rs
++++ b/Sidecar/src/symbols/ast.rs
+@@ -318,7 +318,12 @@ enum Scope {
+     Function,
+ }
+ 
+-fn walk(tree: &tree_sitter::Tree, source: &str, language_name: &str, skip_references: bool) -> FileSymbols {
++fn walk(
++    tree: &tree_sitter::Tree,
++    source: &str,
++    language_name: &str,
++    skip_references: bool,
++) -> FileSymbols {
+     let mut definitions: Vec<SymbolDef> = Vec::new();
+     let mut imports: Vec<String> = Vec::new();
+     let mut references: Vec<String> = Vec::new();
+@@ -519,12 +524,7 @@ fn call_site(node: Node<'_>, source: &str, parent: Option<String>) -> Option<Cal
+             .map(|t| t.trim().to_owned())
+             .filter(|t| is_name_like(t));
+     }
+-    Some(CallSite {
+-        name,
+-        line: node.start_position().row + 1,
+-        parent_name: parent,
+-        receiver,
+-    })
++    Some(CallSite { name, line: node.start_position().row + 1, parent_name: parent, receiver })
+ }
+ 
+ /// Callee text → (last segment, first segment). `store.load` → ("load",
+@@ -573,7 +573,8 @@ fn import_details_from_node(node: Node<'_>, source: &str) -> Vec<ImportDetail> {
+             return specs
+                 .iter()
+                 .filter_map(|spec| {
+-                    let path = spec.child_by_field_name("path").and_then(|n| node_text(n, source))?;
++                    let path =
++                        spec.child_by_field_name("path").and_then(|n| node_text(n, source))?;
+                     let module = unquote(path);
+                     if module.is_empty() {
+                         return None;
+@@ -720,8 +721,22 @@ fn collect_nodes<'tree>(node: Node<'tree>, kind: &str) -> Vec<Node<'tree>> {
+ 
+ fn collect_binding_identifiers(node: Node<'_>, source: &str) -> Vec<String> {
+     const IMPORT_KEYWORDS: &[&str] = &[
+-        "import", "from", "as", "use", "type", "require", "include", "pub", "mod",
+-        "crate", "extern", "package", "namespace", "using", "default", "static",
++        "import",
++        "from",
++        "as",
++        "use",
++        "type",
++        "require",
++        "include",
++        "pub",
++        "mod",
++        "crate",
++        "extern",
++        "package",
++        "namespace",
++        "using",
++        "default",
++        "static",
+     ];
+     let mut names = Vec::new();
+     let mut seen = HashSet::new();
+@@ -769,8 +784,21 @@ fn unquote(text: &str) -> String {
+ 
+ fn strip_import_keywords(text: &str) -> String {
+     const KEYWORDS: &[&str] = &[
+-        "import", "from", "use", "using", "require", "require_once", "include",
+-        "include_once", "extern", "crate", "mod", "package", "namespace", "pub", "static",
++        "import",
++        "from",
++        "use",
++        "using",
++        "require",
++        "require_once",
++        "include",
++        "include_once",
++        "extern",
++        "crate",
++        "mod",
++        "package",
++        "namespace",
++        "pub",
++        "static",
+     ];
+     let mut rest = text.trim().trim_end_matches(';').trim();
+     loop {
+@@ -792,11 +820,7 @@ fn strip_import_keywords(text: &str) -> String {
+ 
+ fn last_path_segment(path: &str) -> Option<String> {
+     let normalized = path.replace("::", ".").replace('\\', ".");
+-    normalized
+-        .rsplit('.')
+-        .next()
+-        .map(|s| s.trim().to_owned())
+-        .filter(|s| !s.is_empty() && s != "*")
++    normalized.rsplit('.').next().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty() && s != "*")
+ }
+ 
+ /// Definition name: the reliable `name` field first, then a declarator chain,
+@@ -889,14 +913,13 @@ fn doc_comment_text(line: &str, language_name: &str) -> Option<String> {
+         return Some(line[2..].trim().to_string());
+     }
+     if line.starts_with("/*") || line.starts_with('*') {
+-        let t = line
+-            .trim_start_matches("/*")
+-            .trim_start_matches('*')
+-            .trim_end_matches("*/")
+-            .trim();
++        let t = line.trim_start_matches("/*").trim_start_matches('*').trim_end_matches("*/").trim();
+         return Some(t.to_string());
+     }
+-    if line.starts_with('#') && !line.starts_with("#[") && crate::symbols::lexical::hash_starts_comment(language_name) {
++    if line.starts_with('#')
++        && !line.starts_with("#[")
++        && crate::symbols::lexical::hash_starts_comment(language_name)
++    {
+         return Some(line.trim_start_matches('#').trim().to_string());
+     }
+     None
+@@ -911,10 +934,8 @@ fn python_docstring(node: Node<'_>, source: &str) -> Option<String> {
+         return None;
+     }
+     let text = node_text(stmt, source)?.trim().to_string();
+-    let stripped = text
+-        .strip_prefix("\"\"\"")
+-        .or_else(|| text.strip_prefix("'''"))
+-        .unwrap_or(&text);
++    let stripped =
++        text.strip_prefix("\"\"\"").or_else(|| text.strip_prefix("'''")).unwrap_or(&text);
+     let stripped = stripped
+         .strip_suffix("\"\"\"")
+         .or_else(|| stripped.strip_suffix("'''"))
+@@ -930,7 +951,12 @@ fn python_docstring(node: Node<'_>, source: &str) -> Option<String> {
+ /// Собрать doc-контекст: комментарии-документация и декораторы подряд над
+ /// определением (до пустой строки или кода) + docstring для Python.
+ /// Порядок — как в исходнике: комментарии, декораторы, docstring.
+-fn capture_doc(node: Node<'_>, source: &str, language_name: &str, lines: &[&str]) -> Option<String> {
++fn capture_doc(
++    node: Node<'_>,
++    source: &str,
++    language_name: &str,
++    lines: &[&str],
++) -> Option<String> {
+     let mut decorators: Vec<String> = Vec::new();
+     let mut comments: Vec<String> = Vec::new();
+     let mut row = node.start_position().row;
+@@ -1090,7 +1116,8 @@ mod tests {
+     fn python_calls_and_imports() {
+         let source = "from pkg.store import load, save as persist\nimport os.path\n\ndef alpha():\n    load(1)\n    os.path.join('a')\n";
+         let symbols = extract(source, "python", false).expect("python grammar");
+-        let from = symbols.import_details.iter().find(|i| i.source == "pkg.store").expect("from import");
++        let from =
++            symbols.import_details.iter().find(|i| i.source == "pkg.store").expect("from import");
+         assert!(from.names.contains(&"load".to_owned()));
+         assert!(from.names.contains(&"persist".to_owned()));
+         assert!(symbols.import_details.iter().any(|i| i.source == "os.path"));
+@@ -1109,36 +1136,56 @@ mod tests {
+         assert!(fs.names.contains(&"wf".to_owned()));
+         let path = symbols.import_details.iter().find(|i| i.source == "path").expect("path import");
+         assert!(path.names.contains(&"path".to_owned()));
+-        let utils = symbols.import_details.iter().find(|i| i.source == "./utils").expect("utils import");
++        let utils =
++            symbols.import_details.iter().find(|i| i.source == "./utils").expect("utils import");
+         assert!(utils.names.contains(&"utils".to_owned()));
+-        let side = symbols.import_details.iter().find(|i| i.source == "./side-effect").expect("side-effect import");
++        let side = symbols
++            .import_details
++            .iter()
++            .find(|i| i.source == "./side-effect")
++            .expect("side-effect import");
+         assert!(side.names.is_empty());
+     }
+ 
+     #[test]
+     fn rust_go_c_import_details() {
+-        let rust = extract("use std::collections::HashMap;\nuse crate::store::{Store, load};\nmod helpers;\n", "rust", true)
+-            .expect("rust grammar");
+-        let std = rust.import_details.iter().find(|i| i.source.contains("std::collections")).expect("std import");
++        let rust = extract(
++            "use std::collections::HashMap;\nuse crate::store::{Store, load};\nmod helpers;\n",
++            "rust",
++            true,
++        )
++        .expect("rust grammar");
++        let std = rust
++            .import_details
++            .iter()
++            .find(|i| i.source.contains("std::collections"))
++            .expect("std import");
+         assert!(std.names.contains(&"HashMap".to_owned()));
+-        let crate_import = rust.import_details.iter().find(|i| i.source.contains("crate::store")).expect("crate import");
++        let crate_import = rust
++            .import_details
++            .iter()
++            .find(|i| i.source.contains("crate::store"))
++            .expect("crate import");
+         assert!(crate_import.names.contains(&"Store".to_owned()));
+         assert!(crate_import.names.contains(&"load".to_owned()));
+         assert!(rust.import_details.iter().any(|i| i.source == "helpers"));
+ 
+-        let go = extract("package main\n\nimport (\n  \"fmt\"\n  f \"os\"\n)\n", "go", true).expect("go grammar");
++        let go = extract("package main\n\nimport (\n  \"fmt\"\n  f \"os\"\n)\n", "go", true)
++            .expect("go grammar");
+         assert!(go.import_details.iter().any(|i| i.source == "fmt"));
+         let os = go.import_details.iter().find(|i| i.source == "os").expect("os import");
+         assert!(os.names.contains(&"f".to_owned()));
+ 
+-        let c = extract("#include <stdio.h>\n#include \"local.h\"\n", "c", true).expect("c grammar");
++        let c =
++            extract("#include <stdio.h>\n#include \"local.h\"\n", "c", true).expect("c grammar");
+         assert!(c.import_details.iter().any(|i| i.source == "stdio.h"));
+         assert!(c.import_details.iter().any(|i| i.source == "local.h"));
+     }
+ 
+     #[test]
+     fn bash_source_is_an_import() {
+-        let symbols = extract("source ./lib.sh\n. ./other.sh\necho hi\n", "bash", false).expect("bash grammar");
++        let symbols = extract("source ./lib.sh\n. ./other.sh\necho hi\n", "bash", false)
++            .expect("bash grammar");
+         assert!(symbols.import_details.iter().any(|i| i.source == "./lib.sh"));
+         assert!(symbols.import_details.iter().any(|i| i.source == "./other.sh"));
+     }
+diff --git a/Sidecar/src/symbols/mod.rs b/Sidecar/src/symbols/mod.rs
+index 639cc6a..1ccdee5 100644
+--- a/Sidecar/src/symbols/mod.rs
++++ b/Sidecar/src/symbols/mod.rs
+@@ -8,4 +8,4 @@ pub mod ast;
+ pub mod language;
+ pub mod lexical;
+ 
+-pub use lexical::{extract_symbols, CallSite, FileSymbols, ImportDetail, SymbolDef};
+\ No newline at end of file
++pub use lexical::{extract_symbols, CallSite, FileSymbols, ImportDetail, SymbolDef};
+diff --git a/Sidecar/src/text/mod.rs b/Sidecar/src/text/mod.rs
+index 81493c8..c5a99e4 100644
+--- a/Sidecar/src/text/mod.rs
++++ b/Sidecar/src/text/mod.rs
+@@ -1,3 +1,3 @@
+ //! Текстовая обработка: токенизация для подсчёта токенов.
+ 
+-pub mod tokens;
+\ No newline at end of file
++pub mod tokens;
+diff --git a/Sidecar/tests/protocol_smoke.rs b/Sidecar/tests/protocol_smoke.rs
+index be79cd8..aef3655 100644
+--- a/Sidecar/tests/protocol_smoke.rs
++++ b/Sidecar/tests/protocol_smoke.rs
+@@ -131,13 +131,10 @@ fn response_result_and_params_are_wire_compatible() {
+ #[test]
+ fn removed_fast_context_methods_are_unsupported() {
+     for method in ["index", "search", "clear", "startWatching", "stopWatching", "status"] {
+-        let error = dispatch(Request {
+-            id: json!(1),
+-            method: method.to_owned(),
+-            params: json!({}),
+-        })
+-        .err()
+-        .expect("removed method must fail");
++        let error =
++            dispatch(Request { id: json!(1), method: method.to_owned(), params: json!({}) })
++                .err()
++                .expect("removed method must fail");
+         assert!(matches!(error, syntee_sidecar::common::error::SidecarError::UnsupportedMethod(_)));
+     }
+-}
+\ No newline at end of file
++}

@@ -15,7 +15,7 @@
 //
 // Расширения (фаза 4): кнопка-пазл в тулбаре → ExtensionsPopover.
 
-import { useEffect, useRef, useState, useCallback, memo } from 'react'
+import { useEffect, useRef, useState, useCallback, memo, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useShallow } from 'zustand/react/shallow'
 import AppIcon from '../AppIcon/AppIcon'
@@ -27,6 +27,23 @@ import BrowserCreateProfileDialog from './BrowserCreateProfileDialog'
 import BrowserDeleteProfileDialog from './BrowserDeleteProfileDialog'
 import type { WebviewTag as WebviewElement } from 'electron'
 import './BrowserPanel.css'
+
+const browserErrorMessage = (error: unknown, fallback: string) =>
+  error instanceof Error && error.message ? error.message : fallback
+
+const compactText = (value: string, maxLength = 56) =>
+  value.length > maxLength ? `${value.slice(0, maxLength - 1)}…` : value
+
+const compactUrl = (value: string) => {
+  try {
+    const url = new URL(value)
+    return compactText(`${url.hostname}${url.pathname === '/' ? '' : url.pathname}${url.search ? '?…' : ''}`)
+  } catch {
+    return compactText(value)
+  }
+}
+
+const tabLabel = (tab: BrowserTab) => tab.title || compactUrl(tab.url) || 'Новая вкладка'
 
 /** Хост webview-элемента. Монтируется пока таб жив; при idle-discard
  *  анмаунтится (guest-процесс умирает), при восстановлении таба создаётся
@@ -146,7 +163,7 @@ function BrowserTabView({ tab, isActive }: { tab: BrowserTab; isActive: boolean 
         style={{ display: isActive ? 'flex' : 'none' }}
       >
         <AppIcon name="globe" size="sm" />
-        <span>Вкладка выгружена для экономии памяти — кликни по ней в списке, чтобы восстановить</span>
+        <span>Вкладка приостановлена. Выберите её, чтобы продолжить.</span>
       </div>
     )
   }
@@ -171,6 +188,12 @@ export default function BrowserPanel() {
   const [chromeLoading, setChromeLoading] = useState(false)
   const [chromeBusy, setChromeBusy] = useState(false)
   const [chromeError, setChromeError] = useState<string | null>(null)
+  const [panelError, setPanelError] = useState<string | null>(null)
+  const [profileError, setProfileError] = useState<string | null>(null)
+  const [panelLoading, setPanelLoading] = useState(true)
+  const tabStripRef = useRef<HTMLDivElement>(null)
+  const profileButtonRef = useRef<HTMLButtonElement>(null)
+  const profileMenuRef = useRef<HTMLDivElement>(null)
   /** Якорь поповера расширений — элемент кнопки (ставится в onClick, не в render). */
   const [extAnchor, setExtAnchor] = useState<HTMLButtonElement | null>(null)
   const urlInputRef = useRef<HTMLInputElement>(null)
@@ -183,17 +206,48 @@ export default function BrowserPanel() {
 
   // ── Профили браузера ──
   useEffect(() => {
-    window.syntee.browser.profilesList().then(s => { setProfiles(s.profiles); setActiveProfileId(s.activeId) }).catch(() => { /* ok */ })
+    let cancelled = false
+    window.syntee.browser.profilesList().then(s => {
+      if (cancelled) return
+      setProfiles(s.profiles)
+      setActiveProfileId(s.activeId)
+    }).catch(error => {
+      if (!cancelled) setProfileError(browserErrorMessage(error, 'Не удалось загрузить профили'))
+    })
+    return () => { cancelled = true }
   }, [])
 
   const switchProfile = useCallback(async (id: string) => {
     if (id === activeProfileId) { setProfileOpen(false); return }
-    if (await window.syntee.browser.profilesSwitch(id)) {
-      setActiveProfileId(id); setProfileOpen(false)
-      const state = await window.syntee.browser.getState()
-      useBrowserStore.getState().setTabs(state.tabs, state.activeTabId)
+    setProfileError(null)
+    try {
+      if (await window.syntee.browser.profilesSwitch(id)) {
+        setActiveProfileId(id)
+        setProfileOpen(false)
+        const state = await window.syntee.browser.getState()
+        useBrowserStore.getState().setTabs(state.tabs, state.activeTabId)
+      }
+    } catch (error) {
+      setProfileError(browserErrorMessage(error, 'Не удалось переключить профиль'))
     }
   }, [activeProfileId])
+
+  const handleProfileMenuKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      setProfileOpen(false)
+      profileButtonRef.current?.focus()
+      return
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+    const items = Array.from(profileMenuRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])
+    if (!items.length) return
+    event.preventDefault()
+    const current = items.indexOf(document.activeElement as HTMLButtonElement)
+    const offset = event.key === 'ArrowUp' ? -1 : 1
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + offset + items.length) % items.length
+    items[next]?.focus()
+  }, [])
 
   const createProfile = useCallback(async (name: string) => {
     const profile = await window.syntee.browser.profilesCreate(name)
@@ -214,27 +268,39 @@ export default function BrowserPanel() {
 
   // ── Подписка на push состояния табов из main ──
   useEffect(() => {
+    let cancelled = false
     const off = window.syntee.browser.onTabState(state => {
       useBrowserStore.getState().setTabs(state.tabs, state.activeTabId)
-    })
-    // Начальное состояние (после рестарта панели/приложения).
-    window.syntee.browser.getState().then(state => {
       if (state.tabs.length > 0) {
-        useBrowserStore.getState().setTabs(state.tabs, state.activeTabId)
-      } else {
-        // Первый запуск — создаём стартовый таб. Push может проиграть гонку
-        // (событие ушло до подписки / окно не было готово) — перепроверяем
-        // реестр через getState после создания.
-        window.syntee.browser.newTab().then(() =>
-          window.syntee.browser.getState().then(s => {
-            if (s.tabs.length > 0) {
-              useBrowserStore.getState().setTabs(s.tabs, s.activeTabId)
-            }
-          })
-        ).catch(e => console.error('[BrowserPanel] newTab failed:', e))
+        setPanelError(null)
+        setPanelLoading(false)
       }
-    }).catch(e => console.error('[BrowserPanel] getState failed:', e))
-    return () => { off() }
+    })
+
+    const loadTabs = async () => {
+      setPanelLoading(true)
+      setPanelError(null)
+      try {
+        let state = await window.syntee.browser.getState()
+        if (cancelled) return
+        if (state.tabs.length === 0) {
+          await window.syntee.browser.newTab()
+          state = await window.syntee.browser.getState()
+        }
+        if (!cancelled) {
+          useBrowserStore.getState().setTabs(state.tabs, state.activeTabId)
+          setPanelLoading(false)
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setPanelError(browserErrorMessage(error, 'Не удалось загрузить вкладки браузера'))
+          setPanelLoading(false)
+        }
+      }
+    }
+
+    void loadTabs()
+    return () => { cancelled = true; off() }
   }, [])
 
   // ── Черновик адресной строки следует за активным табом ──
@@ -259,16 +325,26 @@ export default function BrowserPanel() {
     window.syntee.browser.setVisibleTab(visible).catch(() => { /* ок */ })
   }, [panelOpen, panelTab, activeId])
 
+  const runBrowserAction = useCallback((action: () => Promise<unknown>, fallback: string) => {
+    setPanelError(null)
+    void action().catch(error => {
+      setPanelError(browserErrorMessage(error, fallback))
+    })
+  }, [])
+
   const handleNavigate = useCallback(() => {
     const url = urlDraft.trim()
     if (!url || !activeTab) return
-    window.syntee.browser.navigate(activeTab.tabId, url).catch(() => { /* ok */ })
+    runBrowserAction(
+      () => window.syntee.browser.navigate(activeTab.tabId, url),
+      'Не удалось открыть адрес',
+    )
     urlInputRef.current?.blur()
-  }, [urlDraft, activeTab])
+  }, [urlDraft, activeTab, runBrowserAction])
 
   const handleNewTab = useCallback(() => {
-    window.syntee.browser.newTab().catch(() => { /* ok */ })
-  }, [])
+    runBrowserAction(() => window.syntee.browser.newTab(), 'Не удалось создать вкладку')
+  }, [runBrowserAction])
 
   const openChromeDialog = useCallback(async () => {
     setProfileOpen(false); setChromeOpen(true); setChromeLoading(true); setChromeError(null)
@@ -288,17 +364,43 @@ export default function BrowserPanel() {
   }, [activeTab])
 
   const handleCloseTab = useCallback((tabId: string) => {
-    window.syntee.browser.closeTab(tabId).catch(() => { /* ok */ })
-  }, [])
+    runBrowserAction(() => window.syntee.browser.closeTab(tabId), 'Не удалось закрыть вкладку')
+  }, [runBrowserAction])
 
   const handleSelectTab = useCallback((tabId: string) => {
-    window.syntee.browser.selectTab(tabId).catch(() => { /* ok */ })
+    runBrowserAction(() => window.syntee.browser.selectTab(tabId), 'Не удалось переключить вкладку')
+  }, [runBrowserAction])
+
+  const retryTabs = useCallback(() => {
+    setPanelError(null)
+    setPanelLoading(true)
+    window.syntee.browser.getState().then(state => {
+      useBrowserStore.getState().setTabs(state.tabs, state.activeTabId)
+      setPanelLoading(false)
+    }).catch(error => {
+      setPanelError(browserErrorMessage(error, 'Не удалось загрузить вкладки браузера'))
+      setPanelLoading(false)
+    })
   }, [])
 
+  const handleTabKeyDown = useCallback((event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (!tabs.length) return
+    let nextIndex: number | null = null
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % tabs.length
+    if (event.key === 'ArrowLeft') nextIndex = (index - 1 + tabs.length) % tabs.length
+    if (event.key === 'Home') nextIndex = 0
+    if (event.key === 'End') nextIndex = tabs.length - 1
+    if (nextIndex === null) return
+    event.preventDefault()
+    const nextTab = tabs[nextIndex]
+    tabStripRef.current?.querySelector<HTMLButtonElement>(`[data-tab-index="${nextIndex}"]`)?.focus()
+    if (nextTab) handleSelectTab(nextTab.tabId)
+  }, [handleSelectTab, tabs])
+
   return (
-    <div className="browser-panel">
+      <div className="browser-panel" aria-busy={panelLoading}>
       {/* ── Тулбар: навигация + адресная строка + расширения ── */}
-      <div className="browser-toolbar">
+      <div className="browser-toolbar" role="toolbar" aria-label="Управление браузером">
         {/* Агент управляет браузером прямо сейчас */}
         {agentActiveTool && (
           <div
@@ -311,37 +413,38 @@ export default function BrowserPanel() {
         )}
         <button
           className="browser-nav-btn"
+          aria-label="Назад"
           disabled={!activeTab?.canGoBack}
           onClick={() => activeTab && window.syntee.browser.back(activeTab.tabId)}
-          title="Назад"
         >
           <AppIcon name="chevronLeft" size="xs" />
         </button>
         <button
           className="browser-nav-btn"
+          aria-label="Вперёд"
           disabled={!activeTab?.canGoForward}
           onClick={() => activeTab && window.syntee.browser.forward(activeTab.tabId)}
-          title="Вперёд"
         >
           <AppIcon name="chevronRight" size="xs" />
         </button>
         <button
           className="browser-nav-btn"
+          aria-label={activeTab?.loading ? 'Остановить загрузку' : 'Обновить'}
           onClick={() => activeTab && window.syntee.browser.reload(activeTab.tabId)}
-          title="Обновить"
         >
           <AppIcon name="refreshCw" size="xs" />
         </button>
 
-        <div className="browser-url-wrap">
+        <div className="browser-url-wrap" aria-busy={activeTab?.loading ?? false}>
           {activeTab?.loading ? (
-            <span className="browser-url-spinner" />
+            <span className="browser-url-spinner" aria-label="Страница загружается" role="status" />
           ) : (
             <AppIcon name="lock" size="xs" className="browser-url-icon" />
           )}
           <input
             ref={urlInputRef}
             className="browser-url-input"
+            aria-label="Поиск или адрес страницы"
             value={urlDraft}
             onChange={e => setUrlDraft(e.target.value)}
             onFocus={e => { setUrlFocused(true); e.target.select() }}
@@ -353,47 +456,67 @@ export default function BrowserPanel() {
         </div>
 
         <div className="browser-profile-wrap">
-          <button className="browser-profile-btn" onClick={() => setProfileOpen(v => !v)} title="Профиль браузера">
+          <button
+            ref={profileButtonRef}
+            className="browser-profile-btn"
+            aria-label={`Профиль браузера: ${profiles.find(p => p.id === activeProfileId)?.name ?? 'Личный'}`}
+            aria-expanded={profileOpen}
+            aria-haspopup="menu"
+            onClick={() => setProfileOpen(v => !v)}
+          >
             <AppIcon name="user" size="xs" />
             <span>{profiles.find(p => p.id === activeProfileId)?.name ?? 'Личный'}</span>
           </button>
           {profileOpen && (
-            <div className="browser-profile-menu">
+            <div
+              ref={profileMenuRef}
+              className="browser-profile-menu"
+              role="menu"
+              aria-label="Профили браузера"
+              onKeyDown={handleProfileMenuKeyDown}
+            >
+              {profileError && (
+                <div className="browser-panel-error" role="alert">
+                  <span>{profileError}</span>
+                  <button type="button" onClick={() => setProfileError(null)} aria-label="Скрыть ошибку">×</button>
+                </div>
+              )}
               {profiles.map(profile => (
                 <div key={profile.id} className="browser-profile-row">
-                  <button className={profile.id === activeProfileId ? 'is-active' : ''} onClick={() => switchProfile(profile.id)}>
+                  <button role="menuitemradio" aria-checked={profile.id === activeProfileId} className={profile.id === activeProfileId ? 'is-active' : ''} onClick={() => switchProfile(profile.id)}>
                     {profile.id === activeProfileId ? '✓ ' : ''}{profile.name}
                   </button>
-                  {profile.id !== 'default' && <button type="button" title={`Удалить профиль ${profile.name}`} onClick={() => { setProfileOpen(false); setDeleteProfile(profile) }}>×</button>}
+                  {profile.id !== 'default' && <button type="button" role="menuitem" aria-label={`Удалить профиль ${profile.name}`} onClick={() => { setProfileOpen(false); setDeleteProfile(profile) }}>×</button>}
                 </div>
               ))}
               <div className="browser-profile-divider" />
-              <button onClick={() => { setProfileOpen(false); setCreateProfileOpen(true) }}>＋ Создать пустой профиль</button>
+              <button role="menuitem" onClick={() => { setProfileOpen(false); setCreateProfileOpen(true) }}>＋ Создать профиль</button>
               {activeProfileId !== 'default' && (
-                <button onClick={() => { setProfileOpen(false); setDeleteProfile(profiles.find(p => p.id === activeProfileId) ?? null) }}>Удалить профиль</button>
+                <button role="menuitem" onClick={() => { setProfileOpen(false); setDeleteProfile(profiles.find(p => p.id === activeProfileId) ?? null) }}>Удалить профиль</button>
               )}
-              <button onClick={openChromeDialog}>🌐 Открыть Chrome / Chromium</button>
-              <button onClick={() => { setProfileOpen(false); setDataDialog('import') }}>↓ Импортировать из браузера</button>
+              <button role="menuitem" onClick={openChromeDialog}>🌐 Открыть Chrome / Chromium</button>
+              <button role="menuitem" onClick={() => { setProfileOpen(false); setDataDialog('import') }}>↓ Импортировать</button>
               <div className="browser-profile-divider" />
-              <button onClick={() => { setProfileOpen(false); setDataDialog('bookmarks') }}>Импортированные закладки</button>
-              <button onClick={() => { setProfileOpen(false); setDataDialog('history') }}>Импортированная история</button>
+              <button role="menuitem" onClick={() => { setProfileOpen(false); setDataDialog('bookmarks') }}>Закладки</button>
+              <button role="menuitem" onClick={() => { setProfileOpen(false); setDataDialog('history') }}>История</button>
             </div>
           )}
         </div>
         <button
           className="browser-nav-btn"
+          aria-label="Расширения браузера"
+          aria-expanded={extOpen}
           onClick={e => {
             setExtAnchor(e.currentTarget)
             setExtOpen(v => !v)
           }}
-          title="Расширения браузера"
         >
           <AppIcon name="puzzle" size="xs" />
         </button>
         <button
           className="browser-nav-btn"
+          aria-label="Новая вкладка"
           onClick={handleNewTab}
-          title="Новая вкладка"
         >
           <AppIcon name="plus" size="xs" />
         </button>
@@ -401,34 +524,52 @@ export default function BrowserPanel() {
 
       {/* ── Таб-стрип браузера ── */}
       {tabs.length > 1 && (
-        <div className="browser-tabstrip">
-          {tabs.map(t => (
-            <div
-              key={t.tabId}
-              className={`browser-tab ${t.tabId === activeId ? 'browser-tab--active' : ''}`}
-              onClick={() => handleSelectTab(t.tabId)}
-              title={t.url}
-            >
-              {t.favicon ? (
-                <img src={t.favicon} alt="" className="browser-tab-favicon" />
-              ) : (
-                <AppIcon name="globe" size="xs" />
-              )}
-              <span className="browser-tab-title">{t.loading ? 'Загрузка…' : t.title}</span>
-              <button
-                className="browser-tab-close"
-                onClick={e => { e.stopPropagation(); handleCloseTab(t.tabId) }}
-                title="Закрыть вкладку"
-              >
-                <AppIcon name="x" size="xs" />
-              </button>
-            </div>
-          ))}
+        <div className="browser-tabstrip" ref={tabStripRef} role="tablist" aria-label="Вкладки браузера">
+          {tabs.map((t, index) => {
+            const label = tabLabel(t)
+            return (
+              <div key={t.tabId} className={`browser-tab ${t.tabId === activeId ? 'browser-tab--active' : ''}`}>
+                <button
+                  className="browser-tab-select"
+                  role="tab"
+                  aria-selected={t.tabId === activeId}
+                  aria-label={`${label}${t.loading ? ', загружается' : ''}`}
+                  data-tab-index={index}
+                  tabIndex={t.tabId === activeId ? 0 : -1}
+                  onClick={() => handleSelectTab(t.tabId)}
+                  onKeyDown={event => handleTabKeyDown(event, index)}
+                >
+                  {t.favicon ? (
+                    <img src={t.favicon} alt="" className="browser-tab-favicon" />
+                  ) : (
+                    <AppIcon name="globe" size="xs" />
+                  )}
+                  <span className="browser-tab-title">{t.loading ? 'Загрузка…' : compactText(label, 30)}</span>
+                </button>
+                <button
+                  className="browser-tab-close"
+                  aria-label={`Закрыть ${label}`}
+                  onClick={() => handleCloseTab(t.tabId)}
+                >
+                  <AppIcon name="x" size="xs" />
+                </button>
+              </div>
+            )
+          })}
         </div>
       )}
 
       {/* ── Webview-контейнер (keep-alive) ── */}
       <div className="browser-content">
+        {panelLoading && tabs.length === 0 && (
+          <div className="browser-panel-status" role="status">Загрузка вкладок…</div>
+        )}
+        {panelError && (
+          <div className="browser-panel-status browser-panel-status--error" role="alert">
+            <span>{panelError}</span>
+            <button type="button" onClick={retryTabs}>Повторить</button>
+          </div>
+        )}
         {tabs.map(t => (
           <BrowserTabView key={t.tabId} tab={t} isActive={t.tabId === activeId} />
         ))}

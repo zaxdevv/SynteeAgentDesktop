@@ -22,11 +22,16 @@
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
   padding: 6px 8px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-secondary);
   flex-shrink: 0;
 }
+
+.browser-toolbar > * { min-width: 0; }
+
+.browser-toolbar:focus-within { border-bottom-color: color-mix(in srgb, var(--accent, #7c6cff) 45%, var(--border)); }
 
 .browser-nav-btn {
   display: flex;
@@ -51,6 +56,16 @@
 .browser-nav-btn:disabled {
   opacity: 0.35;
   cursor: default;
+}
+
+.browser-nav-btn:focus-visible,
+.browser-profile-btn:focus-visible,
+.browser-profile-menu button:focus-visible,
+.browser-tab-select:focus-visible,
+.browser-tab-close:focus-visible,
+.browser-panel-status button:focus-visible {
+  outline: 2px solid var(--accent, #7c6cff);
+  outline-offset: 2px;
 }
 
 /* ── Бейдж «AI управляет» — агент выполняет browser_* тул ── */
@@ -122,8 +137,15 @@
   display: block; width: 100%; padding: 7px 9px; border: 0; border-radius: 5px;
   background: transparent; color: var(--text-secondary); text-align: left; cursor: pointer; font: inherit; font-size: 12px;
 }
+.browser-profile-row { display: flex; gap: 2px; min-width: 0; }
+.browser-profile-row > button:first-child { flex: 1; min-width: 0; }
+.browser-profile-row > button:last-child { width: 28px; flex: 0 0 28px; text-align: center; color: var(--text-muted); }
 .browser-profile-menu button:hover, .browser-profile-menu button.is-active { background: var(--bg-hover, rgba(255,255,255,.07)); color: var(--text-primary); }
 .browser-profile-divider { height: 1px; margin: 4px 2px; background: var(--border); }
+.browser-panel-error { display: flex; align-items: flex-start; gap: 6px; padding: 6px 8px; color: #f87171; font-size: 11px; line-height: 1.35; }
+.browser-panel-error span { min-width: 0; overflow-wrap: anywhere; }
+.browser-panel-error button { flex: 0 0 auto; width: 20px; padding: 0 !important; color: inherit !important; font-size: 16px !important; line-height: 1; }
+
 
 /* ── Адресная строка ── */
 .browser-url-wrap {
@@ -198,16 +220,30 @@
 .browser-tab {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
   min-width: 0;
-  max-width: 160px;
-  padding: 5px 8px;
+  max-width: 180px;
+  padding: 0 4px 0 8px;
   border-radius: 6px 6px 0 0;
-  cursor: pointer;
   color: var(--text-secondary);
   border: 1px solid transparent;
   border-bottom: none;
   flex-shrink: 1;
+}
+
+.browser-tab-select {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  padding: 5px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 .browser-tab--active {
@@ -264,6 +300,45 @@
   display: flex;
   position: relative;
   background: #fff;
+}
+
+.browser-panel-status {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-direction: column;
+  padding: 24px;
+  color: var(--text-secondary);
+  background: var(--bg-primary, #141414);
+  font-size: 12px;
+  text-align: center;
+}
+
+.browser-panel-status span { max-width: min(420px, 100%); overflow-wrap: anywhere; }
+.browser-panel-status--error { color: #f87171; }
+.browser-panel-status button {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+@media (max-width: 560px) {
+  .browser-toolbar { flex-wrap: wrap; padding: 5px; }
+  .browser-toolbar .browser-url-wrap { order: 2; flex-basis: 100%; }
+  .browser-profile-btn { max-width: 110px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .browser-ai-badge__dot, .browser-url-spinner { animation: none; }
 }
 
 .browser-webview {

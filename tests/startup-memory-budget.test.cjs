@@ -124,6 +124,30 @@ test('startup summary stays bounded and smaller than the old fixed top-eight pro
   assert.ok(after < before, `fixed fixture should shrink: ${before} → ${after}`)
 })
 
+test('curated summary returns only additional memory, not working memory or chat summary', t => {
+  const suffix = `${Date.now()}-${Math.random()}`
+  const working = `startup-only working note ${suffix}`
+  const summary = `startup-only saved summary ${suffix}`
+  const itemId = `curated-only-${suffix}`
+  db.prepare('INSERT OR REPLACE INTO chat_working_memory(chat_id, content, updated_at) VALUES (?, ?, ?)')
+    .run('chat-a', working, Date.now())
+  db.prepare('INSERT OR REPLACE INTO chat_summaries(chat_id, content) VALUES (?, ?)').run('chat-a', summary)
+  db.prepare(`INSERT INTO memory_items
+    (id,title,scope,project_id,chat_id,kind,category,key,content,source,confidence,importance,pinned,metadata,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(itemId, 'Curated explicit rule', 'global', null, null, 'convention', null,
+      itemId, 'Keep the startup prompt memory concise.', 'user_explicit', 1, 1, 1, null, Date.now())
+  t.after(() => {
+    db.prepare('DELETE FROM chat_working_memory WHERE chat_id = ?').run('chat-a')
+    db.prepare('DELETE FROM chat_summaries WHERE chat_id = ?').run('chat-a')
+    db.prepare('DELETE FROM memory_items WHERE id = ?').run(itemId)
+  })
+
+  const result = startup.buildCuratedSummary('project-a', { chatId: 'chat-a', query: 'startup prompt memory', tokenBudget: 400 })
+  assert.match(result, /Keep the startup prompt memory concise/)
+  assert.doesNotMatch(result, /startup-only working note|startup-only saved summary/)
+})
+
 test('explicit instructions are neither overwritten by key nor swallowed by semantic dedup', async () => {
   const embed = async text => new Float32Array([1, text.length / (text.length + 1)])
   const operations = load('src/core/memory/store/items.ts', {

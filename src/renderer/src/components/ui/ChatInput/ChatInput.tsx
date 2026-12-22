@@ -393,8 +393,16 @@ function ChatInput({
   // Дожал до порога → реплика внедряется в контекст работающего агента.
   const [enterHold, setEnterHold] = useState(false)
   const enterHoldTimer = useRef<number | null>(null)
+  const enterHoldChatRef = useRef(chatId)
   // Таймер уже сработал → keyup не должен отправлять второй раз.
   const enterSteerFired = useRef(false)
+
+  useEffect(() => {
+    if (enterHoldTimer.current !== null) clearTimeout(enterHoldTimer.current)
+    enterHoldTimer.current = null
+    enterHoldChatRef.current = chatId
+    enterSteerFired.current = false
+  }, [chatId])
 
   useEffect(() => {
     window.syntee.agent.getSettings().then((s: { approvalMode: ApprovalMode }) => {
@@ -1105,10 +1113,17 @@ function ChatInput({
         // Автоповтор удержания не должен перезапускать таймер.
         if (e.repeat || enterHoldTimer.current !== null) return
         enterSteerFired.current = false
+        enterHoldChatRef.current = chatId
         setEnterHold(true)
         enterHoldTimer.current = window.setTimeout(() => {
           enterHoldTimer.current = null
           setEnterHold(false)
+          // The draft/chat may have changed while Enter was held. Never steer
+          // a different conversation or a newly disabled composer with stale text.
+          if (enterHoldChatRef.current !== chatId || disabled || !isGenerating) {
+            enterSteerFired.current = false
+            return
+          }
           enterSteerFired.current = true
           handleSteer()
         }, STEER_HOLD_MS)

@@ -35,10 +35,11 @@
 
 /* ── Шапка всего блока ── */
 .tc2-header {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px 8px 10px;
+  gap: 8px 12px;
+  padding: 8px 12px;
   border-bottom: 1px solid transparent;
   transition: border-color 0.2s, background 0.15s;
   cursor: pointer;
@@ -52,6 +53,10 @@
 }
 .tc2-header:has(+ .tc2-iters-wrap--open) {
   border-bottom-color: var(--border);
+}
+.tc2-header:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 /* ── Статус-полоска слева (2px) — УБРАНА ──
@@ -141,10 +146,18 @@
 }
 
 .tc2-collapse-btn {
-  background: none; border: none;
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  min-width: 24px;
+  min-height: 24px;
+  background: transparent;
+  border: 0;
   cursor: pointer;
-  color: var(--text-muted); padding: 2px;
-  display: flex; align-items: center;
+  color: var(--text-muted);
+  padding: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 3px;
   transition: color 0.15s, transform 0.2s ease;
   flex-shrink: 0;
@@ -159,11 +172,47 @@
 }
 
 .tc2-header-summary {
-  display: flex; align-items: center; gap: 6px; flex: 1;
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+}
+.tc2-header-live-operation {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+}
+.tc2-header-live-operation > .tc2-header-title {
+  flex: 0 1 auto;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.tc2-header-live-operation > .tc2-header-current-arg {
+  flex: 0 1 200px;
 }
 .tc2-header-title {
-  font-size: 12px; font-weight: 500;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.tc2-header-summary > .tc2-header-title--done {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.tc2-header-summary > .tc2-header-title--label {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
 }
 
 /* Смена текущего действия в живой шапке: плавное проявление вместо резкой
@@ -249,10 +298,56 @@
   opacity: 1;
 }
 
+.tc2-header-tools {
+  grid-column: 2;
+  grid-row: 2;
+  min-width: 0;
+  max-width: 100%;
+  justify-self: end;
+}
 .tc2-header-chips {
-  display: flex; gap: 3px; align-items: center;
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
   position: relative;
+}
+.tc2-header-chips-visible,
+.tc2-header-chips-more {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.tc2-header-chips-more {
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+.tc2-tools-details {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 22px;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.tc2-tools-details:hover,
+.tc2-tools-details:focus-visible {
+  color: var(--text-primary);
+}
+.tc2-tools-details:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 /* CSS-tooltip убран — заменён на React-portal tooltip (.tc2-chips-tooltip)
    в ToolChain.tsx (createPortal → document.body), чтобы обойти все
@@ -270,8 +365,14 @@
   transform: translateX(-100%);  /* прижимаем к правому краю = right:0 как у старого */
 }
 .tc2-mini-chip {
-  padding: 2px 5px; border-radius: 4px;
-  display: flex; align-items: center; gap: 2px;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
   font-size: 10px;
   flex-shrink: 0;
 }
@@ -288,21 +389,24 @@
 
 /* Живая шапка — текущий аргул */
 .tc2-header-current-arg {
+  min-width: 0;
+  max-width: min(200px, 38vw);
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
   background: var(--bg-tertiary, rgba(255,255,255,0.05));
   padding: 1px 6px;
   border-radius: 3px;
-  max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .tc2-elapsed--live {
+  flex: 0 0 auto;
   color: var(--accent, #6366f1);
   opacity: 1;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* ── Контейнер итераций — grid 0fr→1fr для плавной height-анимации ── */

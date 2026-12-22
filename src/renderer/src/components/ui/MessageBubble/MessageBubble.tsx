@@ -31,6 +31,7 @@ import type { OrchestrationProgress } from '../../../utils/orchestrationProgress
 import ThinkingBlock from '../ThinkingBlock/ThinkingBlock'
 import { useUIStore, type AvatarStyle } from '../../../store/ui.store'
 import { useChatStore } from '../../../store/chat.store'
+import { usePersistenceCheckpoint } from '../../../hooks/useAgentEvents'
 import { useShallow } from 'zustand/react/shallow'
 import { tabActions } from '../../../store/tabs.store'
 import { remarkFilePaths, PATH_RE, isValidPathMatch } from '../../../utils/remarkFilePaths'
@@ -538,6 +539,68 @@ function splitInlineCommand(
   return { consumed: pos, argChips }
 }
 
+function PersistenceCheckpointCard({
+  checkpoint, unavailable, activeRun, canResume, onResume, resuming,
+}: {
+  checkpoint: import('../../../../../shared/assistants').PersistenceCheckpointStatus | null
+  unavailable: boolean
+  activeRun: boolean
+  canResume: boolean
+  onResume: () => void
+  resuming: boolean
+}) {
+  const recoverable = !!checkpoint && canResume && checkpoint.resume !== null
+  const label = unavailable ? 'Состояние Persistence недоступно'
+    : !checkpoint ? 'Checkpoint ещё не создан'
+      : checkpoint.status === 'completed' ? 'Persistence завершена'
+        : checkpoint.status === 'running' && activeRun ? 'Persistence работает · checkpoint сохранён'
+          : checkpoint.status === 'running' && recoverable ? 'Черновик сохранён · проход прерван'
+            : checkpoint.status === 'running' ? 'Checkpoint сохранён · сверка недоступна'
+              : checkpoint.status === 'ready' && recoverable ? 'Черновик сохранён · готов к возобновлению'
+                : checkpoint.status === 'ready' ? 'Checkpoint сохранён'
+                  : checkpoint.status === 'cancelled' && recoverable ? 'Проверка остановлена · черновик сохранён'
+                    : checkpoint.status === 'cancelled' ? 'Проверка остановлена'
+                      : checkpoint.status === 'blocked' ? 'Checkpoint требует ручной сверки'
+                        : checkpoint.status === 'approval_required' ? 'Требуется подтверждение'
+                          : checkpoint.status === 'exhausted' ? 'Лимит Persistence исчерпан'
+                            : checkpoint.status === 'failed' ? 'Проверка завершилась с ошибкой'
+                              : 'Проверка не завершена'
+  const detail = unavailable ? 'Не удалось прочитать сохранённое состояние'
+    : !checkpoint ? 'Ожидание первого checkpoint'
+      : recoverable ? `Последний checkpoint · текст черновика скрыт · проход ${checkpoint.pass}/${checkpoint.passLimit}`
+        : `Последний checkpoint · ${checkpoint.reason || `проход ${checkpoint.pass}/${checkpoint.passLimit}`}`
+  const state = unavailable ? 'unavailable' : recoverable ? 'recoverable' : checkpoint?.status ?? 'pending'
+
+  return (
+    <div className={`message-persistence message-persistence--${state}`} role="status">
+      <AppIcon name={activeRun ? 'loader' : recoverable ? 'save' : checkpoint?.status === 'completed' ? 'check' : unavailable ? 'alertTriangle' : 'info'} size="xs" animation={activeRun ? 'spin' : undefined} tone={activeRun || recoverable ? 'accent' : checkpoint?.status === 'completed' ? 'success' : unavailable ? 'warning' : 'muted'} />
+      <span className="message-persistence__copy">
+        <span className="message-persistence__title">{label}</span>
+        <span className="message-persistence__detail">{detail}</span>
+      </span>
+      {recoverable && (
+        <button type="button" className="message-persistence__resume" onClick={onResume} disabled={resuming}>
+          {resuming ? 'Возобновляю…' : 'Возобновить проверку'}
+        </button>
+      )}
+    </div>
+  )
+}
+
+const UNVERIFIED_DRAFT_MARKER = /\*{0,2}Неподтвержд/i
+function hideUnverifiedPersistenceDraft(text: string): string {
+  const marker = UNVERIFIED_DRAFT_MARKER.exec(text)
+  return marker ? text.slice(0, marker.index).trimEnd() : text
+}
+function hideUnverifiedPersistenceDraftIters<T extends { textBefore: string; thinking?: string }>(iters: T[] | undefined): T[] | undefined {
+  if (!iters) return iters
+  return iters.map(iter => ({
+    ...iter,
+    textBefore: hideUnverifiedPersistenceDraft(iter.textBefore),
+    ...(iter.thinking ? { thinking: hideUnverifiedPersistenceDraft(iter.thinking) } : {}),
+  }))
+}
+
 // Мемоизированный тяжёлый контент сообщения
 const MessageContent = memo(function MessageContent({
   content, isUser, toolOutputMode, toolSteps,
@@ -548,6 +611,14 @@ const MessageContent = memo(function MessageContent({
   orchestration,
   orchestrationRunStatus,
   onPreviewAttachment,
+  persistenceCheckpoint,
+  persistenceEnabled = false,
+  persistenceUnavailable = false,
+  persistenceActiveRun = false,
+  persistenceAnchor = false,
+  persistenceCanResume = false,
+  onPersistenceResume,
+  persistenceResuming = false,
   workdir,
   editorAvailable = true,
   onOrchestrationContinue,
@@ -578,6 +649,14 @@ const MessageContent = memo(function MessageContent({
   /** Как завершился ран (для различения stopped/failed/«без подтверждения»). */
   orchestrationRunStatus?: OrchestrationRunStatus
   onPreviewAttachment?: (a: Attachment | null) => void
+  persistenceCheckpoint?: import('../../../../../shared/assistants').PersistenceCheckpointStatus | null
+  persistenceEnabled?: boolean
+  persistenceUnavailable?: boolean
+  persistenceActiveRun?: boolean
+  persistenceAnchor?: boolean
+  persistenceCanResume?: boolean
+  onPersistenceResume?: () => void
+  persistenceResuming?: boolean
   workdir?: string
   /** Доступен ли редактор чата для этого сообщения (false в инкогнито). */
   editorAvailable?: boolean
@@ -592,6 +671,11 @@ const MessageContent = memo(function MessageContent({
   const [statsBelow, setStatsBelow] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
   const statsPanelRef = useRef<HTMLDivElement>(null)
+  // Plugin callbacks must receive the same redacted content as the transcript.
+  const pluginMessage = useMemo<Message>(
+    () => content === message.content ? message : { ...message, content },
+    [content, message],
+  )
 
   // Закрытие панели статистики по клику вне неё.
   useEffect(() => {
@@ -654,9 +738,9 @@ const MessageContent = memo(function MessageContent({
   // Теперь все итерации сообщения идут в ОДИН блок: одна шапка и одна лента
   // (Think → текст → тулы → Think → …), как в референсе.
   const msgIters = useMemo<MsgIter[] | undefined>(() => {
-    if (liveIters?.length) return liveIters
-    return (message as Message & { iterations?: MsgIter[] }).iterations
-  }, [liveIters, message])
+    const source = liveIters?.length ? liveIters : (message as Message & { iterations?: MsgIter[] }).iterations
+    return isUser ? source : hideUnverifiedPersistenceDraftIters(source)
+  }, [isUser, liveIters, message])
 
   // ── Файлы, созданные/изменённые в этом сообщении ───────────────────────
   // Плоский список шагов всех итераций — для чипов в конце ответа.
@@ -1279,6 +1363,17 @@ const MessageContent = memo(function MessageContent({
           <MessageFileChanges steps={messageSteps} workdir={workdir} />
         )}
 
+        {persistenceAnchor && (persistenceEnabled || persistenceUnavailable) && (persistenceCheckpoint || persistenceUnavailable) && (
+          <PersistenceCheckpointCard
+            checkpoint={persistenceCheckpoint ?? null}
+            unavailable={persistenceUnavailable}
+            activeRun={persistenceActiveRun}
+            canResume={persistenceCanResume}
+            onResume={onPersistenceResume ?? (() => undefined)}
+            resuming={persistenceResuming}
+          />
+        )}
+
         {/* Footer: кнопки действий + время + панель статистики */}
         <div className="message-footer">
           {!isUser && isStreaming && !retry && !rateLimitSec && <LiveStreamSpeed chatId={message.chatId} />}
@@ -1318,7 +1413,7 @@ const MessageContent = memo(function MessageContent({
                     // A task-summary note only: does not pin context or write memory.
                     const chat = useChatStore.getState().chats.find(chat => chat.id === message.chatId)
                     if (!chat || chat.isIncognito) return
-                    const note = message.content.replace(/<thinking>[\s\S]*?(?:<\/thinking>|$)/gi, '').trim().slice(0, 500)
+                    const note = content.replace(/<thinking>[\s\S]*?(?:<\/thinking>|$)/gi, '').trim().slice(0, 500)
                     if (!note) return
                     void window.syntee.taskSummary.addPin(message.chatId, note, message.id)
                       .then(state => {
@@ -1328,7 +1423,7 @@ const MessageContent = memo(function MessageContent({
                       .catch(() => useToast.getState().add('Не удалось добавить сообщение в сводку', 'error'))
                   }} />
                 )}
-                {onReply && <IconButton icon="reply" label="Ответить" className="msg-action-btn" onClick={() => onReply(message)} />}
+                {onReply && <IconButton icon="reply" label="Ответить" className="msg-action-btn" onClick={() => onReply(isUser ? message : { ...message, content })} />}
                 {isUser && onRewind && <IconButton icon="rewind" label="Откатить к этому сообщению" className="msg-action-btn" onClick={onRewind} />}
                 {!isUser && <IconButton icon="volume" label="Озвучить" className="msg-action-btn" onClick={onReadAloud} />}
                 {/* Редактор чата: карандаш открывает режим inline-правки */}
@@ -1336,9 +1431,9 @@ const MessageContent = memo(function MessageContent({
                   <IconButton icon="edit" label="Редактировать сообщения чата" className="msg-action-btn" onClick={() => enterEditorMode(message.chatId)} />
                 )}
                 {/* Пункты контекстного меню от плагинов (registerContextMenu) */}
-                <PluginMessageCtxMenu message={message} />
+                <PluginMessageCtxMenu message={pluginMessage} />
                 {/* Кнопки-декорации от плагинов (registerContextMenu button) */}
-                <PluginMessageButtons message={message} />
+                <PluginMessageButtons message={pluginMessage} />
               </>
             )}
           </div>
@@ -1585,6 +1680,33 @@ const MessageBubble = memo(function MessageBubble({
       : message.finishReason === 'error' ? 'error'
         : message.finishReason === 'done' ? 'done'
           : undefined
+  const persistenceAnchor = useChatStore(s => {
+    if (isLiveBubble) return false
+    const messages = s.messagesByChat[message.chatId]?.messages
+      ?? (s.currentChatId === message.chatId ? s.messages : [])
+    const latestUser = [...messages].reverse().find(item => item.role === 'user')
+    return latestUser?.id === message.id
+  })
+  const persistenceAllowed = useChatStore(s =>
+    persistenceAnchor && s.chats.some(chat => chat.id === message.chatId && !chat.isIncognito),
+  )
+  const persistenceSnapshot = usePersistenceCheckpoint(persistenceAnchor ? message.chatId : null, persistenceAllowed)
+  const checkpoint = persistenceSnapshot?.value ?? null
+  const persistenceEnabled = persistenceSnapshot?.enabled ?? false
+  const persistenceUnavailable = persistenceSnapshot?.unavailable ?? false
+  const persistenceRunStatus = useChatStore(s => s.runStatusByChat[message.chatId]?.status)
+  const persistenceActiveRun = persistenceRunStatus === 'running'
+    || persistenceRunStatus === 'queued' || persistenceRunStatus === 'compacting'
+  const [persistenceResuming, setPersistenceResuming] = useState(false)
+  const resumePersistence = useCallback(() => {
+    if (!checkpoint?.resume || !persistenceAnchor || persistenceActiveRun || persistenceResuming
+      || Date.now() >= checkpoint.deadlineAt) return
+    setPersistenceResuming(true)
+    void window.syntee.chat.send({ chatId: message.chatId, content: '', resumePersistence: checkpoint.resume })
+      .then(() => useToast.getState().add('Возобновление проверки запущено', 'success'))
+      .catch(() => useToast.getState().add('Не удалось возобновить проверку', 'error'))
+      .finally(() => setPersistenceResuming(false))
+  }, [checkpoint, message.chatId, persistenceActiveRun, persistenceAnchor, persistenceResuming])
   // Служебные теги <final_answer> невидимы: срезаем их и из живого текста
   // (в т.ч. недописанный хвост тега, чтобы он не мигал при печати), и из
   // сохранённого content (на случай ответов вне agent-цикла). User-сообщения
@@ -1592,9 +1714,10 @@ const MessageBubble = memo(function MessageBubble({
   const effectiveContent = isLiveBubble
     ? stripFinalMarkersStreaming(liveText || message.content)
     : (isUser ? message.content : stripFinalMarkersStreaming(message.content))
+  const safePersistenceContent = isUser ? effectiveContent : hideUnverifiedPersistenceDraft(effectiveContent)
   const effectiveLiveTextAfter = isLiveBubble
-    ? liveText
-    : (message as Message & { liveTextAfter?: string }).liveTextAfter
+    ? hideUnverifiedPersistenceDraft(liveText)
+    : hideUnverifiedPersistenceDraft((message as Message & { liveTextAfter?: string }).liveTextAfter ?? '')
 
   // Превью вложения (модалка-лайтбокс)
   const [previewAttachment, setPreviewAttachment] = useState<Attachment | null>(null)
@@ -1602,12 +1725,12 @@ const MessageBubble = memo(function MessageBubble({
   const handleCopy = useCallback(async () => {
     // Токены вложений → Markdown-ссылки НА СВОИХ МЕСТАХ в тексте
     let textToCopy = message.attachments?.length
-      ? replaceAttachTokensWithLinks(effectiveContent, message.attachments)
-      : effectiveContent
+      ? replaceAttachTokensWithLinks(safePersistenceContent, message.attachments)
+      : safePersistenceContent
     if (message.attachments?.length) {
       // Старый формат: вложения без токенов в тексте — ссылками в конец
       const tokenIds = new Set(
-        splitByAttachTokens(effectiveContent).filter(s => s.type === 'attach').map(s => s.id),
+        splitByAttachTokens(safePersistenceContent).filter(s => s.type === 'attach').map(s => s.id),
       )
       const legacy = message.attachments.filter(a => !tokenIds.has(a.id))
       if (legacy.length) {
@@ -1617,7 +1740,7 @@ const MessageBubble = memo(function MessageBubble({
     }
     const ok = await copyToClipboard(textToCopy)
     if (ok) onCopy?.(textToCopy)
-  }, [effectiveContent, message.attachments, onCopy])
+  }, [safePersistenceContent, message.attachments, onCopy])
 
   const handleReply = useCallback(() => {
     onReply?.(message)
@@ -1628,8 +1751,8 @@ const MessageBubble = memo(function MessageBubble({
   }, [message.id, onRewind])
 
   const handleReadAloud = useCallback(() => {
-    onReadAloud?.(effectiveContent)
-  }, [effectiveContent, onReadAloud])
+    onReadAloud?.(safePersistenceContent)
+  }, [safePersistenceContent, onReadAloud])
 
   // Узкие селекторы вместо useUIStore() — иначе каждый пузырь ре-рендерится
   // при любом UI-изменении (agentPanelWidth, glassBlur, accentColor и т.д.).
@@ -1717,7 +1840,7 @@ const MessageBubble = memo(function MessageBubble({
       {message.planData ? (
         <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 }}>
           <MessageContent
-            content={effectiveContent}
+            content={safePersistenceContent}
             isUser={isUser}
             searchQuery={searchQuery}
             toolOutputMode={toolOutputMode}
@@ -1746,6 +1869,14 @@ const MessageBubble = memo(function MessageBubble({
             spawnedAgents={live?.spawnedAgents}
             orchestration={orchestration}
             orchestrationRunStatus={orchestrationRunStatus}
+            persistenceCheckpoint={checkpoint}
+            persistenceEnabled={persistenceEnabled}
+            persistenceUnavailable={persistenceUnavailable}
+            persistenceActiveRun={persistenceActiveRun}
+            persistenceAnchor={persistenceAnchor}
+            persistenceCanResume={persistenceAnchor && !persistenceActiveRun}
+            onPersistenceResume={resumePersistence}
+            persistenceResuming={persistenceResuming}
             onOrchestrationContinue={onOrchestrationContinue}
             orchestrationContinued={orchestrationContinued}
             onPreviewAttachment={setPreviewAttachment}
@@ -1755,7 +1886,7 @@ const MessageBubble = memo(function MessageBubble({
         </div>
       ) : (
       <MessageContent
-        content={effectiveContent}
+        content={safePersistenceContent}
         isUser={isUser}
         searchQuery={searchQuery}
         toolOutputMode={toolOutputMode}
@@ -1784,6 +1915,14 @@ const MessageBubble = memo(function MessageBubble({
           spawnedAgents={live?.spawnedAgents}
         orchestration={orchestration}
         orchestrationRunStatus={orchestrationRunStatus}
+        persistenceCheckpoint={checkpoint}
+        persistenceEnabled={persistenceEnabled}
+        persistenceUnavailable={persistenceUnavailable}
+        persistenceActiveRun={persistenceActiveRun}
+        persistenceAnchor={persistenceAnchor}
+        persistenceCanResume={persistenceAnchor && !persistenceActiveRun}
+        onPersistenceResume={resumePersistence}
+        persistenceResuming={persistenceResuming}
         onOrchestrationContinue={onOrchestrationContinue}
         orchestrationContinued={orchestrationContinued}
         onPreviewAttachment={setPreviewAttachment}

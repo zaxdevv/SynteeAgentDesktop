@@ -33,6 +33,8 @@ export interface PersistenceCheckpoint {
   taskGeneration: string
   taskFingerprint: string
   task: string
+  /** The original task identity no longer suffices for draft recovery. */
+  taskRevised?: true
   workdir?: string
   facts: string[]
   plan: Array<{ text: string; status: string }>
@@ -116,6 +118,7 @@ export function validPersistenceCheckpoint(value: unknown): value is Persistence
   const c = value as PersistenceCheckpoint
   if (c.version !== 1 || !validId(c.id) || !validId(c.chatId) || !validId(c.taskGeneration)
     || !validFingerprint(c.taskFingerprint) || !boundedText(c.task, 4000)
+    || (c.taskRevised !== undefined && c.taskRevised !== true)
     || (c.workdir !== undefined && !boundedText(c.workdir, 2000))
     || !STATUSES.includes(c.status) || !integer(c.passLimit, 1, PERSISTENCE_MAX_PASSES) || !integer(c.pass, 0, c.passLimit)
     || !integer(c.startedAt, 0, Number.MAX_SAFE_INTEGER) || !integer(c.updatedAt, c.startedAt, Number.MAX_SAFE_INTEGER)
@@ -204,7 +207,7 @@ export class FilePersistenceCheckpointStore implements PersistenceCheckpointStor
   claimResume(checkpoint: PersistenceCheckpoint): boolean {
     this.assertIdentity(checkpoint)
     const current = this.read(checkpoint.chatId)
-    if (!current || current.id !== checkpoint.id || current.updatedAt !== checkpoint.updatedAt
+    if (!current || current.taskRevised || current.id !== checkpoint.id || current.updatedAt !== checkpoint.updatedAt
       || current.taskFingerprint !== checkpoint.taskFingerprint) return false
     return this.claim(`${this.path(checkpoint.chatId)}.resume`, checkpoint.id)
   }
@@ -232,6 +235,7 @@ export function persistenceResumeIssue(c: PersistenceCheckpoint, settings: Parti
   if (c.status === 'blocked' || c.actions.some(action => action.status !== 'completed')) return 'Исход действия требует ручной сверки.'
   if (c.status === 'approval_required') return 'Старое подтверждение не переносится. Сверьте состояние вручную.'
   if (!['ready', 'running', 'cancelled'].includes(c.status)) return 'Запуск уже завершён.'
+  if (c.taskRevised) return 'Задача была уточнена. Возобновление по исходному сообщению недоступно.'
   if (c.startedAt > now || now >= Math.min(c.deadlineAt, c.startedAt + limits.maxDurationMs)
     || c.tokensSpent >= Math.min(c.tokenLimit, limits.maxTokens)) return 'Лимит времени или токенов исчерпан.'
   if (!c.lastAnswer.trim() || c.pass < 1) return 'Нет сохранённого черновика для проверки.'
@@ -259,6 +263,8 @@ export class PersistenceSession {
   readonly settings: PersistenceSettings
   readonly checkpoint: PersistenceCheckpoint
   private readonly controller = new AbortController()
+  private verification: AbortController | undefined
+  private pendingTask: string | undefined
   private deadlineExpired = false
   private timer: ReturnType<typeof setTimeout> | undefined
   private stopReason: string | undefined
@@ -299,7 +305,7 @@ export class PersistenceSession {
     // No chat-only restore, truncated identity, or guessed generation.
     if (!validId(input.taskGeneration) || !validFingerprint(input.taskFingerprint)) return null
     const saved = await input.store.load(input.chatId)
-    if (!validPersistenceCheckpoint(saved) || saved.chatId !== input.chatId
+    if (!validPersistenceCheckpoint(saved) || saved.taskRevised || saved.chatId !== input.chatId
       || saved.taskGeneration !== input.taskGeneration || saved.taskFingerprint !== input.taskFingerprint) return null
     const now = input.now ?? Date.now
     if (saved.startedAt > now()) return null
@@ -325,6 +331,9 @@ export class PersistenceSession {
     return operation
   }
   private async saveNow(): Promise<void> {
+    // A checkpoint written after a steer must not recover under the original criterion,
+    // even if Stop or an uncertain action prevents admission of the revised pass.
+    if (this.pendingTask !== undefined) this.checkpoint.taskRevised = true
     this.checkpoint.updatedAt = Math.max(this.checkpoint.updatedAt, this.now())
     await this.store.save(copy(this.checkpoint))
   }
@@ -379,16 +388,41 @@ export class PersistenceSession {
       return true
     })
   }
+  /**
+   * Stage the latest effective task (redacted by the caller) for the next safe pass.
+   * True means queued, not yet checkpointed. The executing pass keeps its signal so
+   * it can finish and record any actions it has already reserved.
+   */
+  beginRevision(sanitizedTask: string): boolean {
+    const task = sanitizedTask.trim().slice(0, 4000)
+    if (!task || !this.acceptsWrites()) return false
+    this.pendingTask = task
+    this.interruptVerification()
+    return true
+  }
+  /** Abort only an active, uncommitted verification. Use beginRevision to also update its criterion. */
+  interruptVerification(): boolean {
+    const verification = this.verification
+    if (!verification || verification.signal.aborted || this.signal.aborted) return false
+    verification.abort()
+    return true
+  }
   stop(reason?: string): void {
     this.stopReason ??= reason
     this.controller.abort()
   }
   async cancel(): Promise<void> {
     this.stop()
+    // If a pass/verifier is already running, its abort path owns the terminal
+    // checkpoint write. Waiting for it avoids persisting cancelled and then
+    // overwriting it with the late provider result.
     if (this.running) { await this.running; return }
     await this.mutations
     if (this.checkpoint.status === 'ready' || this.checkpoint.status === 'running') {
-      await this.finish('cancelled', 'Ожидание отменено.')
+      const uncertainAction = this.checkpoint.actions.some(action => action.status !== 'completed')
+      await this.finish(uncertainAction ? 'blocked' : 'cancelled', uncertainAction
+        ? 'Исход действия неизвестен после остановки. Нужна ручная сверка.'
+        : 'Ожидание отменено.')
     }
   }
   run(input: {
@@ -396,8 +430,10 @@ export class PersistenceSession {
     verify: (checkpoint: Readonly<PersistenceCheckpoint>, attempt: PersistenceAttempt, signal: AbortSignal,
       reserveRequest: ReservePersistenceRequest) => Promise<PersistenceVerdict>
     onStatus?: (checkpoint: Readonly<PersistenceCheckpoint>) => void
+    /** Query the caller's queue; executePass consumes pending steers, not the verifier. */
+    hasPendingSteers?: () => boolean
     claimResume?: (checkpoint: Readonly<PersistenceCheckpoint>) => boolean
-    /** Resume only verification of a saved draft, not its execution pass. */
+    /** Verify the saved draft without replay; only a live steer may supersede it with a new pass. */
     verifySavedDraft?: boolean
   }): Promise<PersistenceRunResult> {
     if (this.running) return Promise.reject(new Error('Persistence Mode run is already active'))
@@ -406,47 +442,42 @@ export class PersistenceSession {
   }
   private async runLoop(input: Parameters<PersistenceSession['run']>[0]): Promise<PersistenceRunResult> {
     const notify = () => input.onStatus?.(copy(this.checkpoint))
-      const stopAbort = () => {
-        if (this.checkpoint.actions.some(action => action.status !== 'completed')) {
-        return this.finish('blocked', 'Исход действия неизвестен после остановки. Нужна ручная сверка.')
+    const stopAbort = () => this.mutate(() => {
+      if (this.checkpoint.actions.some(action => action.status !== 'completed')) {
+        return this.finishNow('blocked', 'Исход действия неизвестен после остановки. Нужна ручная сверка.')
       }
-      return this.finish(this.stopReason ? 'blocked' : this.deadlineExpired ? 'exhausted' : 'cancelled',
+      return this.finishNow(this.stopReason ? 'blocked' : this.deadlineExpired ? 'exhausted' : 'cancelled',
         this.stopReason ?? (this.deadlineExpired ? 'Истёк лимит времени Persistence Mode.' : 'Ожидание отменено пользователем.'))
-    }
+    })
     try {
       if (!this.settings.enabled) return this.finish('blocked', 'Persistence Mode выключен.')
       if (['completed', 'cancelled', 'failed', 'exhausted', 'blocked'].includes(this.checkpoint.status)) return this.result('Checkpoint уже завершён или заблокирован.')
       if (this.checkpoint.actions.some(action => action.status !== 'completed')) return this.finish('blocked', 'Исход внешней операции неизвестен; требуется ручная сверка, повтор запрещён.')
       this.timer = setTimeout(() => { this.deadlineExpired = true; this.controller.abort() }, Math.max(0, this.checkpoint.deadlineAt - this.now()))
-      const savedDraft = input.verifySavedDraft === true
+      let savedDraft = input.verifySavedDraft === true
       if (savedDraft && (!input.claimResume || !input.claimResume(copy(this.checkpoint)))) {
         return this.result('Checkpoint устарел или возобновление уже использовано.')
       }
       while (true) {
-        if (this.signal.aborted) return stopAbort()
-        if (this.now() >= this.checkpoint.deadlineAt) return this.finish('exhausted', 'Истёк лимит времени Persistence Mode.')
-        const passLimit = Math.min(this.checkpoint.passLimit, this.settings.maxPasses)
-        if (!savedDraft && this.checkpoint.pass >= passLimit) return this.finish('exhausted', 'Достигнут предел проходов Persistence Mode.')
-        if (this.checkpoint.tokensSpent >= this.checkpoint.tokenLimit) return this.finish('exhausted', 'Исчерпан бюджет Persistence Mode.')
+        const admission = await this.admitIteration(savedDraft)
+        if (admission === 'stopped') return stopAbort()
+        if ('status' in admission) return admission
+        savedDraft = admission.savedDraft
         let attempt: PersistenceAttempt
-        if (savedDraft) {
-          if (!this.checkpoint.lastAnswer.trim()) return this.finish('blocked', 'Нет сохранённого черновика.')
-          attempt = { answer: this.checkpoint.lastAnswer, tokensUsed: 0 }
+        if (admission.savedDraft) {
+          attempt = admission.attempt
         } else {
-          const pass = ++this.checkpoint.pass
-          const beforePass = this.checkpoint.tokensSpent
-          // Crash cannot reset an admitted pass.
-          this.checkpoint.status = 'running'
-          await this.persist(); notify()
+          const { pass, beforePass } = admission
+          notify()
           if (this.signal.aborted) return stopAbort()
           let current = true
           try {
-            attempt = await input.executePass({ checkpoint: copy(this.checkpoint), pass,
+            attempt = await untilPersistenceAbort(input.executePass({ checkpoint: copy(this.checkpoint), pass,
               remainingTokens: this.checkpoint.tokenLimit - beforePass, previousFinding: this.checkpoint.lastFinding,
               signal: this.signal, reserveTokens: tokens => this.reserveTokens(tokens, () => current),
               reserveRequest: tokens => this.reserveRequest(tokens, () => current),
               reserveAction: id => this.reserveAction(id, () => current),
-              completeAction: (id, summary) => this.completeAction(id, summary, () => current) })
+              completeAction: (id, summary) => this.completeAction(id, summary, () => current) }), this.signal)
           } catch (error) {
             if (this.signal.aborted) return stopAbort()
             return this.finish('failed', error instanceof Error ? error.message.slice(0, 500) : 'Ошибка прохода Persistence Mode.')
@@ -467,38 +498,108 @@ export class PersistenceSession {
           if (attempt.needsApproval) return this.finish('approval_required', 'Действие не подтверждено. Автоматического повтора не будет.')
           if (this.checkpoint.actions.some(action => action.status !== 'completed')) return this.finish('blocked', 'Результат действия не зафиксирован; требуется сверка.')
         }
-        const beforeVerify = this.checkpoint.tokensSpent
-        let verdict: PersistenceVerdict
-        let current = true
-        try {
-          verdict = await input.verify(copy(this.checkpoint), attempt, this.signal, tokens => this.reserveRequest(tokens, () => current))
-        } catch (error) {
-          if (this.signal.aborted) return stopAbort()
-          return this.finish('failed', error instanceof Error ? error.message.slice(0, 500) : 'Не удалось проверить результат.')
-        } finally { current = false }
-        if (this.signal.aborted) return stopAbort()
-        const verifyActual = Number.isFinite(verdict.tokensUsed) ? Math.max(0, Math.floor(verdict.tokensUsed ?? 0)) : 0
-        if (verifyActual > this.checkpoint.tokensSpent - beforeVerify) this.checkpoint.tokensSpent = Math.min(this.checkpoint.tokenLimit, beforeVerify + verifyActual)
-        if (verdict.status === 'met') return this.finish('completed', verdict.detail, (verdict.finalAnswer ?? attempt.answer).slice(0, 20_000))
-        if (verdict.status === 'exhausted') return this.finish('exhausted', verdict.detail)
-        if (verdict.status === 'error') return this.finish('failed', verdict.detail)
-        this.checkpoint.lastFinding = verdict.detail.slice(0, 1000)
-        if (savedDraft) return this.finish('blocked', 'Сохранённый результат не подтверждён. Действия не повторялись.')
-        this.checkpoint.status = 'ready'
-        await this.persist(); notify()
+        const decision = await this.verifyAttempt(input, attempt, savedDraft)
+        if (decision === 'stopped') return stopAbort()
+        if (decision === 'revised') savedDraft = false
+        else if (decision !== 'next') return decision
+        notify()
       }
     } finally {
       clearTimeout(this.timer)
       this.timer = undefined
     }
   }
-  isGoalMet(verdict: PersistenceVerdict): boolean { return !!this.checkpoint.goal && verdict.status === 'met' }
-  private async finish(status: PersistenceStatus, detail: string, finalAnswer?: string): Promise<PersistenceRunResult> {
-    await this.mutate(async () => {
-      this.checkpoint.status = status
-      if (finalAnswer !== undefined) this.checkpoint.finalAnswer = finalAnswer
+  private admitIteration(savedDraft: boolean) {
+    return this.mutate(async () => {
+      if (this.signal.aborted) return 'stopped' as const
+      // Admission runs behind pending action writes. Never start a revised pass
+      // (or verify a draft) on top of an unfinished external action.
+      if (this.checkpoint.actions.some(action => action.status !== 'completed')) {
+        return this.finishNow('blocked', 'Результат действия не зафиксирован; требуется сверка.')
+      }
+      if (this.now() >= this.checkpoint.deadlineAt) return this.finishNow('exhausted', 'Истёк лимит времени Persistence Mode.')
+      if (this.checkpoint.tokensSpent >= this.checkpoint.tokenLimit) return this.finishNow('exhausted', 'Исчерпан бюджет Persistence Mode.')
+      if (savedDraft && this.pendingTask === undefined) {
+        if (!this.checkpoint.lastAnswer.trim()) return this.finishNow('blocked', 'Нет сохранённого черновика.')
+        return { savedDraft: true as const, attempt: { answer: this.checkpoint.lastAnswer, tokensUsed: 0 } }
+      }
+      if (this.checkpoint.pass >= Math.min(this.checkpoint.passLimit, this.settings.maxPasses)) {
+        return this.finishNow('exhausted', 'Достигнут предел проходов Persistence Mode.')
+      }
+      if (this.pendingTask !== undefined) {
+        this.checkpoint.task = this.pendingTask
+        this.checkpoint.taskRevised = true
+        this.pendingTask = undefined
+        delete this.checkpoint.lastFinding
+      }
+      // Persist the effective task and admission before running tools.
+      const pass = ++this.checkpoint.pass
+      const beforePass = this.checkpoint.tokensSpent
+      this.checkpoint.status = 'running'
       await this.saveNow()
+      return { savedDraft: false as const, pass, beforePass }
     })
+  }
+  private async verifyAttempt(input: Parameters<PersistenceSession['run']>[0], attempt: PersistenceAttempt, savedDraft: boolean):
+    Promise<PersistenceRunResult | 'stopped' | 'revised' | 'next'> {
+    const verification = new AbortController()
+    const signal = AbortSignal.any([this.signal, verification.signal])
+    this.verification = verification
+    const needsRevision = () => this.pendingTask !== undefined || verification.signal.aborted || input.hasPendingSteers?.() === true
+    const beforeVerify = this.checkpoint.tokensSpent
+    try {
+      let verdict: PersistenceVerdict | undefined
+      if (!needsRevision()) {
+        let current = true
+        try {
+          signal.throwIfAborted()
+          verdict = await untilPersistenceAbort(input.verify(copy(this.checkpoint), attempt, signal,
+            tokens => this.reserveRequest(tokens, () => current && !signal.aborted)), signal)
+        } catch (error) {
+          verdict = { status: 'error', detail: error instanceof Error ? error.message.slice(0, 500) : 'Не удалось проверить результат.' }
+        } finally { current = false }
+      }
+      return await this.mutate(async () => {
+        // Check under the write lock as well: a provider can resolve just before a steer.
+        const revised = needsRevision()
+        this.verification = undefined
+        if (revised) this.checkpoint.taskRevised = true
+        if (this.signal.aborted) return 'stopped' as const
+        if (this.checkpoint.actions.some(action => action.status !== 'completed')) {
+          return this.finishNow('blocked', 'Результат действия не зафиксирован; требуется сверка.')
+        }
+        if (this.now() >= this.checkpoint.deadlineAt) return this.finishNow('exhausted', 'Истёк лимит времени Persistence Mode.')
+        if (revised) {
+          // Keep the draft as context and all prior charges/actions. It cannot be finalized
+          // or recovered as the original task after a steer has superseded verification.
+          delete this.checkpoint.lastFinding
+          this.checkpoint.status = 'ready'
+          await this.saveNow()
+          return 'revised' as const
+        }
+        if (!verdict) return this.finishNow('failed', 'Проверяющий не вернул вердикт.')
+        const verifyActual = Number.isFinite(verdict.tokensUsed) ? Math.max(0, Math.floor(verdict.tokensUsed ?? 0)) : 0
+        if (verifyActual > this.checkpoint.tokensSpent - beforeVerify) this.checkpoint.tokensSpent = Math.min(this.checkpoint.tokenLimit, beforeVerify + verifyActual)
+        if (verdict.status === 'met') return this.finishNow('completed', verdict.detail, (verdict.finalAnswer ?? attempt.answer).slice(0, 20_000))
+        if (verdict.status === 'exhausted') return this.finishNow('exhausted', verdict.detail)
+        if (verdict.status === 'error') return this.finishNow('failed', verdict.detail)
+        this.checkpoint.lastFinding = verdict.detail.slice(0, 1000)
+        if (savedDraft) return this.finishNow('blocked', 'Сохранённый результат не подтверждён. Действия не повторялись.')
+        this.checkpoint.status = 'ready'
+        await this.saveNow()
+        return 'next' as const
+      })
+    } finally { this.verification = undefined }
+  }
+  isGoalMet(verdict: PersistenceVerdict): boolean { return !!this.checkpoint.goal && verdict.status === 'met' }
+  private finish(status: PersistenceStatus, detail: string, finalAnswer?: string): Promise<PersistenceRunResult> {
+    return this.mutate(() => this.finishNow(status, detail, finalAnswer))
+  }
+  /** Called only inside the serialized checkpoint mutation. */
+  private async finishNow(status: PersistenceStatus, detail: string, finalAnswer?: string): Promise<PersistenceRunResult> {
+    this.checkpoint.status = status
+    if (finalAnswer !== undefined) this.checkpoint.finalAnswer = finalAnswer
+    await this.saveNow()
     return this.result(detail)
   }
   private result(detail: string): PersistenceRunResult {

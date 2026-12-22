@@ -83,6 +83,18 @@ const itemStyle: React.CSSProperties = {
   width: '100%',
 }
 
+const CHAT_ROW_WIDTH_BUCKET = 16
+
+function measureChatTrackWidth(element: HTMLElement | null): number | null {
+  if (!element) return null
+  const width = element.getBoundingClientRect().width
+  return width > 0 ? Math.round(width / CHAT_ROW_WIDTH_BUCKET) * CHAT_ROW_WIDTH_BUCKET : null
+}
+
+function getChatRowHeightCacheKey(messageId: string, trackWidth: number | null): string {
+  return `${trackWidth ?? 'auto'}:${messageId}`
+}
+
 /** Команды, которые ChatPage обрабатывает сама (не уходят в агент как промпт). */
 const GOAL_COMMANDS = ['goal', 'goal-pause', 'goal-stop', 'goal-resume']
 /** Алиасы снятия цели — как `/goal clear` в Claude Code. */
@@ -328,6 +340,8 @@ function ChatPage({ embedded = false }: { embedded?: boolean }) {
 
   const { add: toast } = useToast()
   const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const chatMessageTrackRef = useRef<HTMLDivElement>(null)
+  const chatTrackWidthRef = useRef<number | null>(null)
   const chatInputWrapRef = useRef<HTMLDivElement>(null)
   const [toolOutputMode, setToolOutputMode] = useState<ToolOutputMode>('normal')
   const [isLoadingMessages, setIsLoadingMessages] = useState(false)
@@ -2791,8 +2805,8 @@ const handleMouseUp = () => {
   // ── Module-level кэш высот рядов (переживает remount виртуализатора) ──
   // estimateSize: () => 120 даёт 120px для всех рядов при первом рендере.
   // Большие сообщения реально 2000-8000px → RO перемеряет → прыжки → фриз.
-  // Кэш: Map<msgId, height>. estimateSize читает из кэша → первый paint
-  // без прыжков.
+  // Кэш: Map<trackWidth + msgId, height>. Переносы markdown зависят от
+  // ширины трека, поэтому кэш другой ширины не должен прижимать к нему соседей.
   //
   // Раньше кэш СБРАСЫВАЛСЯ на каждую смену чата. Это было лишним: ключ —
   // message.id, а id сообщений глобально уникальны, чужих id в кэше нового
@@ -2806,7 +2820,8 @@ const handleMouseUp = () => {
     (index: number) => {
       const id = displayMessages[index]?.id
       if (id) {
-        const cached = rowHeightsRef.current.get(id)
+        const cacheKey = getChatRowHeightCacheKey(id, chatTrackWidthRef.current)
+        const cached = rowHeightsRef.current.get(cacheKey)
         if (cached) return cached
       }
       return 120
@@ -2834,21 +2849,39 @@ const handleMouseUp = () => {
     useAnimationFrameWithResizeObserver: true,
   })
 
+  // A panel resize changes message wrapping without remounting virtual rows.
+  // Invalidate cached measurements when the actual content track changes width;
+  // otherwise following rows keep their old transform offsets and overlap.
+  useLayoutEffect(() => {
+    const track = chatMessageTrackRef.current
+    if (!track || typeof ResizeObserver === 'undefined') return
+
+    const updateTrackWidth = () => {
+      const nextWidth = measureChatTrackWidth(track)
+      if (nextWidth === null || chatTrackWidthRef.current === nextWidth) return
+      chatTrackWidthRef.current = nextWidth
+      virtualizer.measure()
+    }
+
+    updateTrackWidth()
+    const observer = new ResizeObserver(updateTrackWidth)
+    observer.observe(track)
+    return () => observer.disconnect()
+  }, [virtualizer, displayMessages.length, currentChatId])
+
   // Обёртка над virtualizer.measureElement (после virtualizer, т.к. зависит от него):
-  // после измерения ряда сохраняем его высоту в кэш. При следующем монтировании
-  // того же msgId estimateSize вернёт сохранённую высоту — без перемера.
+  // ширина трека входит в cache key, т.к. она меняет переносы и фактическую высоту.
   const measureRef = useCallback((el: Element | null) => {
     if (el) {
       const id = el.getAttribute('data-msg-id')
       if (id) {
+        const cacheKey = getChatRowHeightCacheKey(id, chatTrackWidthRef.current)
         const h = (el as HTMLElement).getBoundingClientRect().height
-        if (h > 0) rowHeightsRef.current.set(id, h)
+        if (h > 0) rowHeightsRef.current.set(cacheKey, h)
       }
     }
-    // Кэш больше не сбрасывается на смену чата → растёт всё время жизни окна.
-    // Записи крошечные (string→number), но без капа в многодневной сессии с
-    // сотнями чатов это утечка. Порог 4000 рядов ≈ несколько МБ; сброс
-    // безопасен — высоты пересчитаются RO при следующем монтировании рядов.
+    // Ограничиваем кэш высот, теперь индексируемый по ширине и id.
+    // При переполнении следующий показанный ряд безопасно перемерится RO.
     if (rowHeightsRef.current.size > 4000) rowHeightsRef.current.clear()
     return virtualizer.measureElement(el)
   }, [virtualizer])
@@ -3071,11 +3104,10 @@ const handleMouseUp = () => {
             >
               <ChatRemeasureContext.Provider value={requestRemeasure}>
                 <div
+                  ref={chatMessageTrackRef}
+                  className="chat-message-track"
                   style={{
                     height: virtualizer.getTotalSize(),
-                    width: '100%',
-                    maxWidth: '900px',
-                    margin: '0 auto',
                     position: 'relative',
                   }}
                 >

@@ -5,6 +5,8 @@ import type { ContextInfo } from '../../../hooks/useContextCounter'
 import AppIcon from '../AppIcon/AppIcon'
 import ContextManager from '../ContextManager/ContextManager'
 import { useAuthStore } from '../../../store/auth.store'
+import { useSettingsStore } from '../../../store/settings.store'
+import { DEFAULT_CONTEXT_SETTINGS, type ContextSettings } from '../../../../../shared/contextSettings'
 import { chatColumnRight } from '../../../utils/popupAnchor'
 import './ContextRing.css'
 
@@ -31,7 +33,7 @@ function formatCost(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`
 }
 
-const PANEL_WIDTH = 300
+const PANEL_WIDTH = 360
 
 export default function ContextRing({ info, compactSessionStats, chatId, goal }: ContextRingProps) {
   const [panelOpen, setPanelOpen] = useState(false)
@@ -77,6 +79,21 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
   const requestCost = hasRecordedRequests ? info?.lastRequestCostCents : info?.estimatedCostCents
   const allCostsReported = hasRecordedRequests && info?.sessionReportedRequests === info?.sessionRequests
   const accountCostCents = accountCost?.id === accountId ? accountCost?.cents : null
+  const contextSettings = useSettingsStore(state => state.settings.contextSettings as Partial<ContextSettings> | undefined)
+  const rollingEnabled = contextSettings?.rollingEnabled ?? DEFAULT_CONTEXT_SETTINGS.rollingEnabled
+  const rollingTriggerPct = contextSettings?.rollingTriggerPct ?? DEFAULT_CONTEXT_SETTINGS.rollingTriggerPct
+  const rollingTriggerTokens = info ? Math.floor(info.limit * rollingTriggerPct / 100) : 0
+  const breakdownParts = info ? [
+    { label: 'История сообщений', tokens: info.breakdown?.history ?? 0 },
+    { label: 'Системный промпт', tokens: info.breakdown?.system ?? 0 },
+    { label: 'Схемы инструментов', tokens: info.breakdown?.tools ?? 0 },
+    { label: 'Результаты инструментов', tokens: info.breakdown?.toolResults ?? 0 },
+    { label: 'Текущий ввод', tokens: info.breakdown?.current ?? 0 },
+    { label: 'Служебная часть запроса', tokens: info.breakdown?.protocol ?? 0 },
+  ] : []
+  const breakdownTotal = breakdownParts.reduce((sum, part) => sum + Math.max(0, part.tokens), 0)
+  const unassignedTokens = info ? Math.max(0, info.total - breakdownTotal) : 0
+  const inputLimit = info?.inputLimit ?? Math.max(0, (info?.limit ?? 0) - (info?.reserved ?? 0))
   const offset = CIRC - (Math.min(100, percent) / 100) * CIRC
 
   const color = info?.critical
@@ -134,7 +151,8 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
         type="button"
-        aria-label={info ? `Контекст: ${info.source === 'real' ? '' : 'около '}${Math.round(percent)}%` : 'Управлять контекстом'}
+        title={!info ? 'Данные о контексте ещё не получены' : undefined}
+        aria-label={info ? `Контекст: ${info.source === 'real' ? '' : 'около '}${Math.round(percent)}%` : 'Данные о контексте ещё не получены. Управлять контекстом'}
         aria-haspopup="dialog"
         aria-expanded={panelOpen && !!info}
         aria-controls={panelOpen && info ? panelId : undefined}
@@ -196,85 +214,79 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
                 <button type="button" className="ctx-panel-close" aria-label="Закрыть сведения о контексте" onClick={closePanel}>✕</button>
               </div>
 
-              <div className="ctx-bar-wrap">
+              <div className="ctx-bar-wrap" role="meter" aria-label="Заполнение окна модели" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, percent)}>
                 <div
                   className={`ctx-bar-fill${info.warning ? ' warn' : ''}${info.critical ? ' crit' : ''}`}
                   style={{ width: `${Math.min(100, percent)}%` }}
                 />
               </div>
               <div className="ctx-bar-label">
-                {info.source === 'real' ? '✓' : '≈'} {formatNum(info.total)} / {formatNum(info.limit)} токенов ({percent.toFixed(1)}%)
-                <span>{info.source === 'real' ? ' по данным API' : ' оценка'}{info.compressed ? ' · после сжатия' : ''}</span>
+                <strong>{info.source === 'real' ? 'По данным API' : 'Оценка по тексту'}</strong>
+                <span>{formatNum(info.total)} из {formatNum(info.limit)} токенов · {percent.toFixed(1)}%{info.compressed ? ' · история уже сжата' : ''}</span>
               </div>
 
-              <div className="ctx-rows">
-                {info.systemPrompt > 0 && (
-                  <div className="ctx-row">
-                    <span className="ctx-row-label">Системный промпт</span>
-                    <span className="ctx-row-val">≈ {formatNum(info.systemPrompt)} ток.</span>
+              <section className="ctx-usage-section" aria-label="Состав запроса и лимиты">
+                <h3 className="ctx-section-title">Что занимает контекст</h3>
+                <p className="ctx-section-note">
+                  {info.source === 'real'
+                    ? 'Общий объём сообщает API; распределение по строкам оценочное.'
+                    : 'Все значения — оценка; токенизатор модели может считать иначе.'}
+                </p>
+                <div className="ctx-rows">
+                  {breakdownParts.filter(part => part.tokens > 0).map(part => (
+                    <div className="ctx-row" key={part.label}>
+                      <span className="ctx-row-label">{part.label}</span>
+                      <span className="ctx-row-val">≈ {formatNum(part.tokens)} ток.</span>
+                    </div>
+                  ))}
+                  {unassignedTokens > 0 && (
+                    <div className="ctx-row">
+                      <span className="ctx-row-label">Объём без разбивки</span>
+                      <span className="ctx-row-val">{info.source === 'estimate' ? '≈ ' : ''}{formatNum(unassignedTokens)} ток.</span>
+                    </div>
+                  )}
+                  <div className="ctx-row ctx-row-total">
+                    <span className="ctx-row-label">Вход в запрос</span>
+                    <span className="ctx-row-val">{formatNum(info.total)} ток.</span>
                   </div>
+                </div>
+                {((info.breakdown?.cacheReadTokens ?? 0) > 0 || (info.breakdown?.cacheWriteTokens ?? 0) > 0) && (
+                  <p className="ctx-section-note ctx-cache-note">
+                    Кэш — часть входа, не добавляется к итогу: чтение {formatNum(info.breakdown?.cacheReadTokens ?? 0)}, запись {formatNum(info.breakdown?.cacheWriteTokens ?? 0)} ток.
+                  </p>
                 )}
-                {info.history > 0 && (
+              </section>
+
+              <section className="ctx-usage-section ctx-limits-section" aria-label="Лимиты и сжатие">
+                <h3 className="ctx-section-title">Лимиты и сжатие</h3>
+                <div className="ctx-rows">
                   <div className="ctx-row">
-                    <span className="ctx-row-label">{info.currentInput ? 'История' : 'История и ввод'}</span>
-                    <span className="ctx-row-val">≈ {formatNum(info.history)} ток.</span>
+                    <span className="ctx-row-label">Окно модели</span>
+                    <span className="ctx-row-val">{formatNum(info.limit)} ток.</span>
                   </div>
-                )}
-                {(info.breakdown?.toolResults ?? 0) > 0 && (
                   <div className="ctx-row">
-                    <span className="ctx-row-label">Результаты инструментов</span>
-                    <span className="ctx-row-val">≈ {formatNum(info.breakdown.toolResults ?? 0)} ток.</span>
+                    <span className="ctx-row-label">Лимит входа после резерва</span>
+                    <span className="ctx-row-val">{formatNum(inputLimit)} ток.</span>
                   </div>
-                )}
-                {info.toolCallsTokens > 0 && (
-                  <div className="ctx-row ctx-row-indent">
-                    <span className="ctx-row-label">Схемы инструментов</span>
+                  <div className="ctx-row">
+                    <span className="ctx-row-label">Запас окна для ответа</span>
+                    <span className="ctx-row-val">{formatNum(info.reserved)} ток.</span>
+                  </div>
+                  <div className="ctx-row">
+                    <span className="ctx-row-label">Остаток для входа</span>
                     <span className="ctx-row-val">
-                      ≈ {formatNum(info.toolCallsTokens)} ток.
+                      {inputLimit - info.total >= 0
+                        ? `${formatNum(inputLimit - info.total)} ток.`
+                        : `выше лимита на ${formatNum(info.total - inputLimit)} ток.`}
                     </span>
                   </div>
-                )}
-                {(info.breakdown?.protocol ?? 0) > 0 && (
-                  <div className="ctx-row">
-                    <span className="ctx-row-label">Служебные токены</span>
-                    <span className="ctx-row-val">≈ {formatNum(info.breakdown.protocol ?? 0)} ток.</span>
-                  </div>
-                )}
-                {info.currentInput > 0 && (
-                  <div className="ctx-row">
-                    <span className="ctx-row-label">Черновик</span>
-                    <span className="ctx-row-val">≈ {formatNum(info.currentInput)} ток.</span>
-                  </div>
-                )}
-                {info.breakdown?.cacheReadTokens != null && info.breakdown.cacheReadTokens > 0 && (
-                  <div className="ctx-row ctx-row-indent">
-                    <span className="ctx-row-label">↳ Кэш (чтение)</span>
-                    <span className="ctx-row-val">
-                      {formatNum(info.breakdown.cacheReadTokens)} ток.
-                    </span>
-                  </div>
-                )}
-                {info.breakdown?.cacheWriteTokens != null && info.breakdown.cacheWriteTokens > 0 && (
-                  <div className="ctx-row ctx-row-indent">
-                    <span className="ctx-row-label">↳ Кэш (запись)</span>
-                    <span className="ctx-row-val">
-                      {formatNum(info.breakdown.cacheWriteTokens)} ток.
-                    </span>
-                  </div>
-                )}
-                <div className="ctx-row ctx-row-total">
-                  <span className="ctx-row-label">Входные токены</span>
-                  <span className="ctx-row-val">{formatNum(info.total)} / {formatNum(info.limit)}</span>
                 </div>
-                <div className="ctx-row ctx-row-reserved">
-                  <span className="ctx-row-label">Резерв на ответ</span>
-                  <span className="ctx-row-val">{formatNum(info.reserved)}</span>
-                </div>
-                <div className="ctx-row ctx-row-reserved">
-                  <span className="ctx-row-label">Свободно с учётом резерва</span>
-                  <span className="ctx-row-val">{formatNum(Math.max(0, info.limit - info.total - info.reserved))}</span>
-                </div>
-              </div>
+                <p className="ctx-section-note ctx-compression-note">
+                  {rollingEnabled
+                    ? `При отправке проверяется история: порог — ${rollingTriggerPct}% окна модели (около ${formatNum(rollingTriggerTokens)} токенов). Старые сообщения могут войти в резюме, а большие результаты инструментов — быть сокращены, если это уменьшит контекст.`
+                    : 'Автосжатие истории выключено; заполнение само по себе не запустит его.'}
+                </p>
+              </section>
 
               {goal && (
                 <section className="ctx-goal-card">
@@ -320,28 +332,24 @@ export default function ContextRing({ info, compactSessionStats, chatId, goal }:
                   <span className="ctx-pricing-label">Аккаунт · 24 ч · сервер</span>
                   <span className="ctx-pricing-val">{accountLoading ? '…' : accountCostCents != null ? formatCost(accountCostCents) : '—'}</span>
                 </div>}
-                {info.breakdown?.cacheReadTokens != null && info.breakdown.cacheReadTokens > 0 && (
-                  <div className="ctx-cache-badge">
-                    ⚡ Кэшировано {Math.round((info.breakdown.cacheReadTokens / Math.max(1, info.total)) * 100)}% контекста
-                  </div>
-                )}
+
               </div>
 
               {compactSessionStats && compactSessionStats.count > 0 && (
-                <div className="ctx-compact-stats">
+                <p className="ctx-compact-stats">
                   <AppIcon name="layers" size="xs" tone="accent" />
-                  <span>Сжатий: <strong>{compactSessionStats.count}</strong></span>
-                  <span className="ctx-compact-stats-sep">·</span>
-                  <span>сжато примерно на <strong>{formatNum(compactSessionStats.totalTokensSaved)}</strong> tok</span>
-                </div>
+                  <span>В этом чате выполнено сжатий: <strong>{compactSessionStats.count}</strong>; экономия оценочная — около <strong>{formatNum(compactSessionStats.totalTokensSaved)}</strong> токенов.</span>
+                </p>
               )}
 
               {info.warning && (
-                <div className={`ctx-alert${info.critical ? ' ctx-alert-crit' : ''}`}>
-                  {info.total > info.limit ? 'Превышен размер окна контекста'
-                    : info.total + info.reserved > info.limit ? 'Для ответа осталось меньше резерва'
-                    : info.critical ? 'Контекст почти заполнен' : 'Контекст заметно вырос'}
-                </div>
+                <p className={`ctx-alert${info.critical ? ' ctx-alert-crit' : ''}`} role="status">
+                  {info.total > inputLimit
+                    ? `Вход превышает допустимый лимит на ${formatNum(info.total - inputLimit)} токенов.`
+                    : info.critical
+                      ? 'Окно модели почти заполнено. Порог автосжатия задаётся отдельно в настройках.'
+                      : 'Контекст заметно вырос; учитывайте текущую оценку перед продолжением.'}
+                </p>
               )}
             </motion.div>
           )}

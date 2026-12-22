@@ -1,27 +1,29 @@
-/* ── SplitChatPane — вторая половина экрана (сплит-режим) ─────────────────
-   Рядом с основным .chat-main в .chat-body: оба flex:1 → 50/50.
-   Общие классы чата (chat-main, chat-messages, chat-skeleton,
-   chat-empty-state, chat-scroll-down-btn) — из ChatPage.css. */
-
-.split-chat-pane {
-  flex: 1;
+/* Делим оставшееся после сайдбара место только при открытом сплите.
+   Разделитель не входит в расчёт ширины колонок. */
+.chat-body:has(> .split-chat-pane) > .chat-main {
+  flex: 1 1 0;
   min-width: 0;
-  border-left: 1px solid var(--border);
+  min-height: 0;
 }
 
-/* ── Шапка сплит-панели — минималистичная ──────────────────────────────
-   Тонкая (32px), без фоновой заливки — только нижний border.
-   Иконка columns в маленьком круге-бейдже акцентного цвета.
-   Заголовок с лёгким uppercase-стилем для визуального отделения. */
+.chat-main.split-chat-pane {
+  --split-track-max: 800px;
+  --split-gutter: clamp(8px, 2.5cqi, 20px);
+  --split-nav-inset: 28px;
+
+  container: split-chat-pane / inline-size;
+  box-shadow: inset 1px 0 var(--border);
+}
+
 .split-chat-header {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
-  padding: 0 6px 0 8px;
-  flex-shrink: 0;
+  min-width: 0;
+  min-height: 36px;
+  padding: 4px var(--split-gutter);
+  flex: none;
   border-bottom: 1px solid var(--border);
-  background: transparent;
 }
 
 .split-chat-header-icon {
@@ -108,4 +110,191 @@
   color: color-mix(in srgb, var(--accent) 90%, var(--text-primary));
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
+/* Хедер и панели управления занимают своё место над лентой, не поверх текста. */
+.split-chat-pane > .live-todo-bar-wrap {
+  position: relative;
+  inset: auto;
+  flex: none;
+  padding: 6px var(--split-gutter) 0;
+}
+
+.split-chat-pane > .live-todo-bar-wrap:empty {
+  display: none;
+}
+
+.split-chat-pane .live-todo-bar {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.split-chat-pane > .chat-editor-bar--split {
+  position: relative;
+  inset: auto;
+  flex: none;
+  flex-wrap: wrap;
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: min(var(--split-track-max), calc(100% - 2 * var(--split-gutter)));
+  margin: 6px auto 0;
+}
+
+.split-chat-pane .chat-editor-bar--split :is(.chat-editor-bar__chips, .chat-editor-bar__actions) {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.split-chat-close:focus-visible,
+.split-chat-editor-btn:focus-visible {
+  opacity: 1;
+}
+
+/* Только лента прокручивается. Отдельное поле слева оставляет миникарту
+   доступной, не накладывая её на сообщения. */
+.split-chat-timeline {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  padding-inline-start: var(--split-nav-inset);
+}
+
+.split-chat-timeline > :is(.chat-messages, .chat-empty-state, .chat-skeleton) {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  box-sizing: border-box;
+}
+
+.split-chat-timeline > .chat-messages {
+  overscroll-behavior: contain;
+  padding: 8px 0 12px;
+}
+
+.split-chat-timeline > :is(.chat-empty-state, .chat-skeleton) {
+  width: 100%;
+  max-width: var(--split-track-max);
+  padding: 12px var(--split-gutter);
+}
+
+.split-chat-timeline > .chat-empty-state {
+  justify-content: safe center;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.split-chat-timeline .chat-message-track {
+  position: relative;
+  width: 100%;
+  max-width: var(--split-track-max);
+  margin-inline: auto;
+}
+
+.split-chat-timeline .chat-message-track .message-wrap {
+  padding-inline: var(--split-gutter);
+}
+
+.split-chat-timeline :is(.message-bubble, .message-footer, .message-actions) {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.split-chat-timeline :is(.message-footer, .message-actions, .code-block-header) {
+  flex-wrap: wrap;
+}
+
+.split-chat-timeline > .chat-minimap {
+  left: 5px;
+}
+
+.split-chat-timeline > :is(.chat-minimap-panel, .chat-minimap-preview) {
+  max-width: calc(100% - 44px);
+}
+
+.split-chat-timeline > .chat-scroll-down-btn {
+  bottom: 8px;
+}
+
+/* Composer в потоке: его реальная высота вычитается из ленты самой раскладкой. */
+.split-chat-composer {
+  flex: none;
+  min-width: 0;
+  padding-inline-start: var(--split-nav-inset);
+}
+
+.split-chat-composer > .chat-input-wrap {
+  position: relative;
+  inset: auto;
+}
+
+.split-chat-composer > .chat-input-wrap .chat-input-main {
+  width: 100%;
+  max-width: var(--split-track-max);
+  padding-inline: var(--split-gutter);
+}
+
+.split-chat-composer :is(.chat-input-main, .chat-input-box) {
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.split-chat-composer .chat-input-status-scroll {
+  width: 100%;
+  min-width: 0;
+}
+
+.split-chat-composer .chat-input-status-right {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.split-chat-composer .plugin-input-actions {
+  flex-shrink: 1;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Важна ширина колонки, а не окна: тот же режим нужен с открытыми сайдбарами. */
+@container split-chat-pane (max-width: 480px) {
+  .split-chat-header {
+    min-height: 32px;
+    gap: 6px;
+  }
+
+  .split-chat-composer :is(.chat-input-status-row, .chat-input-row) {
+    flex-wrap: wrap;
+  }
+
+  .split-chat-composer .chat-input-status-scroll-wrap {
+    flex: 1 0 100%;
+  }
+
+  .split-chat-composer .chat-input-box {
+    padding: 8px;
+  }
+
+  .split-chat-composer .plugin-input-actions {
+    flex: 1 0 100%;
+    order: -1;
+  }
+}
+
+@container split-chat-pane (max-width: 300px) {
+  .split-chat-pane .chat-editor-bar__actions {
+    flex-basis: 100%;
+    margin-left: 0;
+    padding-left: 0;
+  }
+
+  .split-chat-composer .chat-input-editor {
+    flex: 1 0 100%;
+    order: -2;
+  }
 }

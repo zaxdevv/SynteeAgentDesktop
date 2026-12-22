@@ -91,7 +91,10 @@ import { buildExtensionsReport, getSystemPrompt } from './chatSystemPrompt'
 import { processAttachmentsAndStream } from './chatAttachments'
 import { createCompactDivider, emitChatCompacted, getLiveMessages, persistTailToolTrim } from './chatCompaction'
 import { autoNameChat, isChatTitleDefault } from './chatAutoTitle'
-import { assertPersistenceTaskCurrent, getPersistenceRecovery, persistenceChatBusy } from './persistenceRecovery'
+import {
+  assertPersistenceTaskCurrent, getPersistenceRecovery, persistenceChatBusy,
+  reservePersistenceRecovery, releasePersistenceRecovery,
+} from './persistenceRecovery'
 import type { PersistenceResumeRequest } from '../../shared/assistants'
 import {
   broadcastGoal, broadcastTaskSummary, cancelledDelegatedStarts, cancelledRegularStarts, chatStopImpl, drainQueue,
@@ -116,6 +119,76 @@ import {
 const PENDING_ATTACH_TTL_MS = 30 * 60_000
 const CANCELLED_DURING_PREPARATION = 'Request cancelled during preparation'
 const pendingAttachmentPaths = new Map<string, Map<string, number>>()
+
+type SteerCard = ActiveRun['bufferedLiveState']['steers'][number]
+type SteerReceipt = { card: SteerCard; result: Promise<boolean>; settle: (accepted: boolean) => void }
+const steerReceipts = new WeakMap<ActiveRun, Map<string, SteerReceipt>>()
+
+function settleSteer(run: ActiveRun, id: string, accepted: boolean, keepCard = accepted): void {
+  const pending = steerReceipts.get(run)
+  const receipt = pending?.get(id)
+  if (!receipt) return
+  pending?.delete(id)
+  if (keepCard) {
+    run.bufferedLiveState.steers.push(receipt.card)
+    run.checkpointDirty = true
+  }
+  receipt.settle(accepted)
+}
+
+function settleRemainingSteers(run: ActiveRun, stopped = false): void {
+  // An explicit Stop must not cause the renderer to send the input again.
+  for (const id of steerReceipts.get(run)?.keys() ?? []) settleSteer(run, id, stopped)
+}
+
+/** postMessage can succeed after Agent has closed. Only the worker's receipt is acceptance. */
+export function submitRunSteer(run: ActiveRun, card: SteerCard, payload: {
+  text: string; displayText?: string; imageParts?: ActiveRun['imageParts']; attachments?: SteerCard['attachments']
+}): Promise<boolean> {
+  if (run.doneSent || activeRuns.get(run.chatId) !== run) return Promise.resolve(false)
+  if (run.bufferedLiveState.steers.some(item => item.steerId === card.steerId)) return Promise.resolve(true)
+  let pending = steerReceipts.get(run)
+  if (!pending) {
+    pending = new Map()
+    steerReceipts.set(run, pending)
+    const onReceipt = (message: Record<string, unknown>) => {
+      if (message.type !== 'steer_ack' || typeof message.steerId !== 'string') return
+      settleSteer(run, message.steerId, !run.doneSent && activeRuns.get(run.chatId) === run && message.accepted === true)
+    }
+    run.worker.on('message', onReceipt)
+    run.worker.once('exit', () => {
+      run.worker.off('message', onReceipt)
+      settleRemainingSteers(run)
+    })
+  }
+  const existing = pending.get(card.steerId)
+  if (existing) return existing.result
+  const { promise, resolve } = Promise.withResolvers<boolean>()
+  pending.set(card.steerId, { card, result: promise, settle: resolve })
+  try {
+    run.worker.postMessage({ type: 'steer', steerId: card.steerId, ...payload })
+  } catch (error) {
+    log('[chat:steer] worker unavailable chatId=%s: %s', run.chatId, String(error))
+    settleSteer(run, card.steerId, false)
+  }
+  return promise
+}
+
+/** Suppress the send fallback when the user explicitly cancels an optimistic card. */
+export function acknowledgeSteerCancellation(run: ActiveRun, id: string): void {
+  settleSteer(run, id, true, false)
+}
+
+function unappliedSteerSteps(run: ActiveRun, steps?: unknown[]) {
+  const recorded = new Set((steps ?? []).flatMap(step => {
+    const item = step as { type?: string; steerId?: string } | null
+    return item?.type === 'steer' && item.steerId ? [item.steerId] : []
+  }))
+  return run.bufferedLiveState.steers.filter(card => !card.applied && !recorded.has(card.steerId)).map(card => ({
+    id: `steer-${card.steerId}`, type: 'steer', steerId: card.steerId, steerApplied: false,
+    timestamp: card.ts, content: card.text, attachments: card.attachments,
+  }))
+}
 
   /**
    * Реальный запуск воркера для chat:send. Вынесено из ipcMain.handle чтобы
@@ -311,11 +384,17 @@ async function runChatSendScoped(
     // Объявляем ДО первого использования в getSystemPrompt (token estimation,
     // см. ниже) и workerData. oneShotMode активирует read-only (ask) или
     // planning-режим на этот прогон, не меняя глобальные тогглы. planning имеет
-    // приоритет над ask (он строже — требует <plan>).
-    const effectivePlanningMode = !!params.planningMode || params.oneShotMode === 'plan'
+    // приоритет над ask (он строже — требует <plan>). Сохранённые флаги из БД
+    // остаются ограничениями, даже если renderer не прислал их в запросе.
+    const persistedModes = (() => {
+      try { return getChatModes(dbChatId) } catch { return { planningMode: false, askMode: false, imageMode: false } }
+    })()
+    const effectivePlanningMode = !!params.planningMode || params.oneShotMode === 'plan' || persistedModes.planningMode
     const effectiveAskMode = !!params.askMode
       || params.slashCommand?.name === 'ask'
       || params.oneShotMode === 'ask'
+      || persistedModes.askMode
+    const effectiveImageMode = !!params.imageMode || params.slashCommand?.name === 'image' || persistedModes.imageMode
 
     // §secrets — защищённые переменные: резолвим ОДИН раз на прогон.
     // 1) tool-результаты в истории из БД маскируются (шаги, записанные до
@@ -665,9 +744,19 @@ if (!recoveryRun && !isIncognitoRun) {
       fileSnapshots?: Array<{ path: string; contentBefore: string | null }>,
       usage?: { promptTokens?: number; completionTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number },
       finishReason: 'done' | 'stopped' | 'error' = 'done',
+      persistenceStatus?: 'ready' | 'running' | 'completed' | 'failed' | 'cancelled' | 'exhausted' | 'approval_required' | 'blocked',
     ) => {
+      if (persistenceStatus && persistenceStatus !== 'completed') {
+        finishReason = persistenceStatus === 'cancelled' ? 'stopped' : 'error'
+      }
       if (run.doneSent) return
       run.doneSent = true
+      settleRemainingSteers(run, finishReason === 'stopped')
+      const unapplied = unappliedSteerSteps(run, steps)
+      if (unapplied.length) {
+        steps = [...(steps ?? []), ...unapplied]
+        if (iters?.length) iters = [...iters, { textBefore: '', steps: unapplied }]
+      }
       // Clean up request-scoped cancellation markers
       cancelledRegularStarts.delete(assistantMsgId)
       cancelledDelegatedStarts.delete(assistantMsgId)
@@ -909,22 +998,24 @@ if (!recoveryRun && !isIncognitoRun) {
         message: slimMessageForUI(assistantMsg),
       })
 
-      // Эмитим терминальный статус для сайдбара (бейдж ✓).
-      emitRunStatus(win, params.chatId, 'done', assistantMsgId)
+      const terminalRunStatus = finishReason === 'done' ? 'done' : finishReason === 'stopped' ? 'cancelled' : 'error'
+      // Эмитим фактический terminal status: bounded Persistence outcomes are
+      // not successful just because Agent returned a non-empty explanation.
+      emitRunStatus(win, params.chatId, terminalRunStatus, assistantMsgId)
 
-      // Plugins: agent:status 'finished' + chat:completed (подписавшимся).
+      // Plugins: finished only for a successful run; failed/cancelled outcomes
+      // must not look like successful completion to subscribers.
       if (!params.incognito && !recoveryRun) {
         try {
-          getPluginManager().emitAgentStatus(params.chatId, 'finished')
+          getPluginManager().emitAgentStatus(params.chatId, finishReason === 'done' ? 'finished' : 'error')
           getPluginManager().emitChatCompleted(params.chatId)
         } catch { /* ignore */ }
       }
 
       // ── Notification overlay ──
       // Не показываем уведомление для incognito-чатов (приватность).
-      // Agent_done показываем только если были toolCalls (агентный режим),
-      // иначе — обычный ai_response.
-      if (!params.incognito) {
+      // Ошибки и остановленные bounded-runs не показываем как успешный ответ.
+      if (!params.incognito && finishReason === 'done') {
         const nm = getNotificationManager()
         const hadToolCalls = (assistantMsg.toolSteps?.length ?? 0) > 0
         if (hadToolCalls) {
@@ -1085,12 +1176,24 @@ if (!recoveryRun && !isIncognitoRun) {
     if (recoveryRun && (!workerAssistantsSettings.enabled || !workerAssistantsSettings.persistenceMode?.enabled)) {
       throw new Error('Возобновление Persistence Mode недоступно.')
     }
+    const persistedChatMode = (() => {
+      try { return getChatMode(dbChatId) } catch { return chatMode }
+    })()
+    const persistenceEligible = workerAssistantsSettings.enabled
+      && workerAssistantsSettings.persistenceMode?.enabled === true
+      && !params.incognito && !params.sideChatParentId && chatMode === 'code' && persistedChatMode === 'code'
+      && !effectivePlanningMode && !effectiveAskMode && !effectiveImageMode
+      && !params.orchestrationRun && !params.slashCommand && !params.oneShotMode
+      && !params.oneShotSkill && !params.oneShotAllowedTools?.length
+      && !getDelegatedRequest(params.chatId, assistantMsgId)
+      && !userMsg.replyTo?.length && !userMsg.attachments?.length
+      && !params.attachments?.length && userMsg.content === params.content
     const worker = new Worker(workerPath, {
       workerData: {
         storeData,
         planningMode: effectivePlanningMode,
         askMode: effectiveAskMode,
-        imageMode: !!params.imageMode || params.slashCommand?.name === 'image' || getChatModes(params.chatId).imageMode,
+        imageMode: effectiveImageMode,
         // Тумблер «Управление браузером»: browser_* тулы с первого раунда.
         // Включение посреди рана (request_access) — через мутацию тулсета
         // в воркере (enableBrowserToolsMidRun).
@@ -1121,13 +1224,8 @@ if (!recoveryRun && !isIncognitoRun) {
         // draft-attachments, когда AI вызывает analyze_image с именем
         // файла-вложения (без полного пути).
         userDataPath: app.getPath('userData'),
-        taskGeneration: params.resumePersistence?.taskGeneration ?? (
-          assistantsSettingsSnapshot.enabled && assistantsSettingsSnapshot.persistenceMode?.enabled
-          && !params.incognito && !params.sideChatParentId && !getDelegatedRequest(params.chatId, assistantMsgId)
-          && !effectivePlanningMode && !effectiveAskMode && !params.imageMode && !getChatModes(params.chatId).imageMode
-          && !params.orchestrationRun && !params.slashCommand && !params.oneShotMode && !params.oneShotSkill
-          && !params.oneShotAllowedTools?.length && !userMsg.replyTo?.length && !userMsg.attachments?.length
-          && userMsg.content === params.content ? userMsg.id : undefined),
+        taskGeneration: params.resumePersistence?.taskGeneration ?? (persistenceEligible ? userMsg.id : undefined),
+        persistenceEligible: recoveryRun || persistenceEligible,
         persistenceCheckpointId: params.resumePersistence?.checkpointId,
         verificationCommand,
         projectId: chatProjectId,
@@ -2557,7 +2655,7 @@ if (!recoveryRun && !isIncognitoRun) {
           break
         }
 
-        case 'done':
+        case 'done': {
           // W1 feedback: реально вызванные тулы/скиллы рана (из шагов) —
           // точный сигнал для весов возможностей watcher'а.
           if (!recoveryRun) {
@@ -2582,27 +2680,39 @@ if (!recoveryRun && !isIncognitoRun) {
           if (msg.fileCacheUpdates) {
             mergeFileCache(params.chatId, msg.fileCacheUpdates as Record<string, unknown> as never)
           }
+          const agentSummary = msg.agentSummary as {
+            fileSnapshots?: Array<{ path: string; contentBefore: string | null }>
+            persistenceStatus?: 'ready' | 'running' | 'completed' | 'failed' | 'cancelled' | 'exhausted' | 'approval_required' | 'blocked'
+          } | undefined
+          const rawDoneText = (msg.fullText as string) || run.bufferedText
+          const doneText = rawDoneText.trim()
+            ? rawDoneText
+            : agentSummary?.persistenceStatus === 'cancelled'
+              ? 'Persistence Mode: Остановлено.'
+              : '⚠ **Ошибка:** провайдер завершил ответ без текста.'
           sendDone(
-            ((msg.fullText as string) || run.bufferedText).trim() ? ((msg.fullText as string) || run.bufferedText) : '⚠ **Ошибка:** провайдер завершил ответ без текста.',
+            doneText,
             (msg.thinkingText as string) || run.bufferedThinking || undefined,
             (msg.thinkingMs as number) || run.bufferedThinkingMs,
             (msg.collectedSteps as unknown[]) || run.bufferedSteps,
             (msg.collectedIters as unknown[]) || undefined,
             run.bufferedTodo,
-            (msg.agentSummary as { fileSnapshots?: Array<{ path: string; contentBefore: string | null }> } | undefined)?.fileSnapshots,
+            agentSummary?.fileSnapshots,
             {
               promptTokens: msg.promptTokens as number | undefined,
               completionTokens: msg.completionTokens as number | undefined,
               cacheReadTokens: msg.cacheReadTokens as number | undefined,
               cacheWriteTokens: msg.cacheWriteTokens as number | undefined,
             },
-            ((msg.fullText as string) || run.bufferedText).trim() ? 'done' : 'error',
+            rawDoneText.trim() ? 'done' : 'error',
+            agentSummary?.persistenceStatus,
           )
           // Воркер своё отработал — убиваем поток, иначе течёт ~40-120МБ на каждый запрос
           ;(worker as unknown as { _terminated?: boolean })._terminated = true
           disposeBrowserWorkerBroker(worker)
           worker.terminate()
           break
+        }
 
         case 'error': {
           console.log('[chat.ipc] worker ERROR: %s | fullText=%d steps=%d', msg.error, (msg.fullText as string)?.length ?? run.bufferedText.length, (msg.collectedSteps as unknown[])?.length ?? run.bufferedSteps.length)
@@ -2617,9 +2727,9 @@ if (!recoveryRun && !isIncognitoRun) {
           }
           const errFullText = (msg.fullText as string) || run.bufferedText
           const errSteps = (msg.collectedSteps as unknown[]) || run.bufferedSteps
-          if (errFullText.trim() || errSteps.length > 0) {
+          if (errFullText.trim() || errSteps.length > 0 || run.bufferedLiveState.steers.length > 0) {
             sendDone(
-              errFullText,
+              errFullText || (errSteps.length > 0 ? '' : `⚠ **Ошибка:** ${msg.error}`),
               (msg.thinkingText as string) || run.bufferedThinking,
               (msg.thinkingMs as number) || run.bufferedThinkingMs,
               errSteps,
@@ -2764,7 +2874,7 @@ ${await getSystemPrompt(store, dbChatId, params.incognito, params.oneShotSkill)}
       ...toolSettings,
       planningMode: effectivePlanningMode,
       askMode: effectiveAskMode,
-      imageMode: !!params.imageMode || params.slashCommand?.name === 'image' || getChatModes(params.chatId).imageMode,
+      imageMode: effectiveImageMode,
       browserMode: !!params.browserMode || getChatBrowserMode(params.chatId),
       mode: chatMode,
       mcpTools: params.incognito ? undefined : mcpTools,
@@ -3008,32 +3118,43 @@ export async function chatSendHandler(store: Store, mainWindow: IpcMainWindow, p
   }): Promise<{ userMsg: Message; assistantMsgId: string; queued?: boolean }> {
     const win = mainWindow.getWindow()
     let recoveredTask: Message | undefined
+    let recoveryReservation = false
     if (params.resumePersistence !== undefined) {
-      const request = params.resumePersistence
-      const settings = getAssistantsSettings()
-      if (!request || typeof request.checkpointId !== 'string' || typeof request.taskGeneration !== 'string'
-        || !request.checkpointId || request.checkpointId.length > 200 || !request.taskGeneration || request.taskGeneration.length > 200
-        || typeof params.chatId !== 'string' || !params.chatId || params.chatId.length > 200
-        || !settings.enabled || !settings.persistenceMode?.enabled || params.incognito || params.sideChatParentId) {
-        throw new Error('Возобновление Persistence Mode недоступно.')
+      if (!reservePersistenceRecovery(params.chatId)) {
+        throw new Error('Возобновление уже выполняется для этого чата.')
       }
-      const recovery = await getPersistenceRecovery(app.getPath('userData'), params.chatId, settings.persistenceMode)
-      const currentSettings = getAssistantsSettings()
-      if (!recovery || !recovery.info.resume || recovery.info.resume.checkpointId !== request.checkpointId
-        || recovery.info.resume.taskGeneration !== request.taskGeneration || !currentSettings.enabled
-        || !currentSettings.persistenceMode?.enabled || persistenceChatBusy(params.chatId)) {
-        throw new Error(recovery?.info.reason ?? 'Сохранённый черновик отсутствует или checkpoint устарел.')
+      recoveryReservation = true
+      try {
+        const request = params.resumePersistence
+        const settings = getAssistantsSettings()
+        if (!request || typeof request.checkpointId !== 'string' || typeof request.taskGeneration !== 'string'
+          || !request.checkpointId || request.checkpointId.length > 200 || !request.taskGeneration || request.taskGeneration.length > 200
+          || typeof params.chatId !== 'string' || !params.chatId || params.chatId.length > 200
+          || !settings.enabled || !settings.persistenceMode?.enabled || params.incognito || params.sideChatParentId) {
+          throw new Error('Возобновление Persistence Mode недоступно.')
+        }
+        const recovery = await getPersistenceRecovery(app.getPath('userData'), params.chatId, settings.persistenceMode, true)
+        const currentSettings = getAssistantsSettings()
+        if (!recovery || !recovery.info.resume || recovery.info.resume.checkpointId !== request.checkpointId
+          || recovery.info.resume.taskGeneration !== request.taskGeneration || !currentSettings.enabled
+          || !currentSettings.persistenceMode?.enabled || persistenceChatBusy(params.chatId, false)) {
+          throw new Error(recovery?.info.reason ?? 'Сохранённый черновик отсутствует или checkpoint устарел.')
+        }
+        const recoveryChat = getDB().prepare('SELECT mode, is_incognito FROM chats WHERE id = ?').get(params.chatId) as
+          { mode: string; is_incognito: number } | undefined
+        const recoveryModes = getChatModes(params.chatId)
+        const recoveryGoal = getChatGoal(params.chatId)
+        if (!recoveryChat || recoveryChat.mode !== 'code' || recoveryChat.is_incognito || recoveryModes.askMode
+          || recoveryModes.planningMode || recoveryModes.imageMode || recoveryGoal?.status === 'running' || recoveryGoal?.status === 'paused') {
+          throw new Error('Возобновление доступно только в обычном режиме агента.')
+        }
+        recoveredTask = recovery.userMessage
+        params = { chatId: params.chatId, content: recoveredTask.content, resumePersistence: request }
+      } catch (error) {
+        releasePersistenceRecovery(params.chatId)
+        recoveryReservation = false
+        throw error
       }
-      const recoveryChat = getDB().prepare('SELECT mode, is_incognito FROM chats WHERE id = ?').get(params.chatId) as
-        { mode: string; is_incognito: number } | undefined
-      const recoveryModes = getChatModes(params.chatId)
-      const recoveryGoal = getChatGoal(params.chatId)
-      if (!recoveryChat || recoveryChat.mode !== 'code' || recoveryChat.is_incognito || recoveryModes.askMode
-        || recoveryModes.planningMode || recoveryModes.imageMode || recoveryGoal?.status === 'running' || recoveryGoal?.status === 'paused') {
-        throw new Error('Возобновление доступно только в обычном режиме агента.')
-      }
-      recoveredTask = recovery.userMessage
-      params = { chatId: params.chatId, content: recoveredTask.content, resumePersistence: request }
     }
 
     // Фаза 3: сбрасываем idle-extraction timer — пользователь снова активен.
@@ -3146,6 +3267,10 @@ export async function chatSendHandler(store: Store, mainWindow: IpcMainWindow, p
       chatQueues.set(params.chatId, q)
       // Эмитим обновление очереди — UI покажет новый ожидающий запрос.
       emitQueueUpdate(win, params.chatId)
+      if (recoveryReservation) {
+        releasePersistenceRecovery(params.chatId)
+        recoveryReservation = false
+      }
       // Даже queued-сообщение считается отправленным: Git-проверка запускается
       // отдельно и не ждёт освобождения AI-слота.
       if (!params.incognito) {
@@ -3163,6 +3288,10 @@ export async function chatSendHandler(store: Store, mainWindow: IpcMainWindow, p
 
     // Слот свободен — стартуем сразу. Запоминаем meta как активный запуск.
     activeRunMeta.set(params.chatId, { ...meta, startedAt: Date.now() })
+    if (recoveryReservation) {
+      releasePersistenceRecovery(params.chatId)
+      recoveryReservation = false
+    }
     updateForegroundBusy()
     // Fire-and-forget: runChatSend await-ит processAttachmentsAndStream
     // (vision-модель, чтение файлов — секунды), но chat:send должен вернуть

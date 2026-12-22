@@ -1,0 +1,133 @@
+/* Shared settings primitives: keep layout decisions close to the components that
+   render them. SettingsPage.css still owns the page surface and card treatment. */
+.settings-root {
+  --settings-label-color: var(--text-primary);
+  --settings-description-color: var(--ui-hint-color, var(--text-secondary));
+  --settings-focus-ring: var(--ui-focus-ring, var(--accent));
+  --settings-field-gap: clamp(20px, 3vw, 32px);
+}
+
+@supports (color: color-mix(in srgb, white, black)) {
+  .settings-root {
+    --settings-description-color: color-mix(
+      in srgb,
+      var(--ui-hint-color, var(--text-secondary)) 75%,
+      var(--text-primary)
+    );
+  }
+}
+
+/* The available content width changes when the right panel is open, even if
+   the viewport itself is wide. Container queries keep fields usable there. */
+.settings-section {
+  container: settings-surface / inline-size;
+}
+
+.settings-root .settings-section-desc,
+.settings-root .settings-group-header-note,
+.settings-root .settings-card-intro,
+.settings-root .settings-field-desc {
+  color: var(--settings-description-color);
+}
+
+.settings-root .settings-section-desc,
+.settings-root .settings-field-desc {
+  line-height: 1.5;
+}
+
+.settings-root .settings-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(min(180px, 44%), min(44%, 360px));
+  column-gap: var(--settings-field-gap);
+  row-gap: 8px;
+  align-items: start;
+}
+
+.settings-root .settings-field--block {
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 10px;
+}
+
+.settings-root .settings-field-label {
+  min-width: 0;
+  min-inline-size: 0;
+}
+
+.settings-root .settings-field-label > span {
+  color: var(--settings-label-color);
+  line-height: 1.35;
+}
+
+.settings-root .settings-field-desc {
+  margin-top: 5px;
+  max-inline-size: 62ch;
+}
+
+.settings-root .settings-field-control {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-inline-size: 0;
+  max-inline-size: 360px;
+}
+
+.settings-root .settings-field--block .settings-field-control {
+  justify-content: flex-start;
+  max-inline-size: none;
+}
+
+.settings-root .settings-field-control > .settings-input {
+  max-width: 100%;
+  min-width: min(100%, 200px);
+}
+
+.settings-root .settings-field-control > .ui-select {
+  max-width: 100%;
+}
+
+/* Keyboard focus must remain visible on controls placed inside a settings row,
+   including controls in a GroupHeader's optional right slot. */
+.settings-root .settings-card-header:focus-visible {
+  outline: 2px solid var(--settings-focus-ring);
+  outline-offset: -3px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--settings-focus-ring) 35%, transparent);
+}
+
+.settings-root .settings-field-control :where(button, input, textarea, select, [role="button"], [tabindex]):focus-visible,
+.settings-root .settings-group-header-right :where(button, input, textarea, select, [role="button"], [tabindex]):focus-visible {
+  outline: 2px solid var(--settings-focus-ring);
+  outline-offset: 3px;
+}
+
+@container settings-surface (max-width: 640px) {
+  .settings-root .settings-field {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 10px;
+  }
+
+  .settings-root .settings-field-control,
+  .settings-root .settings-field--block .settings-field-control {
+    justify-content: flex-start;
+    max-inline-size: none;
+  }
+
+  /* Select exposes minWidth as an inline style. Relax it only when the
+     container cannot hold the requested width, so the control never spills
+     outside a narrow settings panel. */
+  .settings-root .settings-field-control > .ui-select {
+    min-width: min(100%, 220px) !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .settings-root .settings-card-header:focus-visible,
+  .settings-root .settings-field-control :where(button, input, textarea, select, [role="button"], [tabindex]):focus-visible,
+  .settings-root .settings-group-header-right :where(button, input, textarea, select, [role="button"], [tabindex]):focus-visible {
+    outline-color: Highlight;
+    box-shadow: none;
+  }
+}

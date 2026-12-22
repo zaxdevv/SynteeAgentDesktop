@@ -189,13 +189,23 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
     const attachments = Array.isArray(msg.attachments)
       ? msg.attachments as import('../../shared/types').SteerAttachmentMeta[]
       : undefined
-    if (!text.trim() && !imageParts?.length) return
+    if (runAbort.signal.aborted || (!text.trim() && !imageParts?.length)) {
+      send({ type: 'steer_ack', steerId, accepted: false })
+      return
+    }
     const entry: SteerEntry = { id: steerId, text }
     if (typeof msg.displayText === 'string' && msg.displayText.trim()) entry.displayText = msg.displayText
     if (imageParts?.length) entry.imageParts = imageParts
     if (attachments?.length) entry.attachments = attachments
-    if (steerAgent) steerAgent.pushSteer(steerId, text, entry)
-    else earlySteers.push(entry)
+    if (steerAgent) {
+      steerAgent.pushSteer(steerId, text, entry)
+      send({ type: 'steer_ack', steerId, accepted: true })
+    } else if (!agentStarted) {
+      earlySteers.push(entry)
+    } else {
+      // done/error may be in flight to main, where the run still looks active.
+      send({ type: 'steer_ack', steerId, accepted: false })
+    }
     return
   }
   // --- §steer: пользователь передумал, реплику снимаем до внедрения ---
@@ -439,7 +449,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       // Персистентный кэш файлов — обновлённые записи для main-процесса
       fileCacheUpdates,
       // Структурированный результат агента (файлы, diff-и, команды) — для суб-агентов
-      agentSummary: details,
+      agentSummary: agent?.persistenceStatus ? { ...(details as Record<string, unknown> | undefined), persistenceStatus: agent.persistenceStatus } : details,
       incognito,
       content,
     })
@@ -459,7 +469,10 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       // §steer — exposing the instance to the shared on('message') handler +
       // сливаем реплики, пришедшие пока воркер ещё не был готов.
       steerAgent = agent
-      for (const s of earlySteers.splice(0)) agent.pushSteer(s.id, s.text, s)
+      for (const s of earlySteers.splice(0)) {
+        if (!runAbort.signal.aborted) agent.pushSteer(s.id, s.text, s)
+        send({ type: 'steer_ack', steerId: s.id, accepted: !runAbort.signal.aborted })
+      }
       for (const h of earlyHints.splice(0)) agent.pushHint(h)
       if (earlyAssistantsSettings) { agent.setAssistantsSettings(earlyAssistantsSettings); earlyAssistantsSettings = null }
       else {
@@ -534,6 +547,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       if (typeof persistenceData.persistenceCheckpointId === 'string') {
         agent.resumePersistence = { checkpointId: persistenceData.persistenceCheckpointId }
       }
+      agent.persistenceEligible = persistenceData.persistenceEligible === true
       // Персист мини-агентов (конституция + recall-архив): main-чат, не
       // инкогнито — инкогнито не должен оставлять след на диске.
       agent.persistAssistantState = !incognito && !isSubAgent
@@ -809,6 +823,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
             finalize(details)
           },
           onError: (err) => {
+            steerAgent = null
             console.log('[ai-worker] onError: %s | fullText=%d steps=%d iters=%d', err.message, fullText.length, collectedSteps.length, collectedIters.length)
             flushIter()
             send({
@@ -1315,6 +1330,7 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       )
     }
   } catch (err) {
+    steerAgent = null
     const errMsg = err instanceof Error ? err.message : String(err)
     flushIter()
     send({

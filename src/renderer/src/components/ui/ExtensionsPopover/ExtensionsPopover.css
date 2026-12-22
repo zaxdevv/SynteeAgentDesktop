@@ -13,6 +13,12 @@
   --ext-success-bg: color-mix(in srgb, var(--ext-success) 14%, transparent);
   --ext-warning-bg: color-mix(in srgb, var(--ext-warning) 14%, transparent);
   --ext-danger-bg: color-mix(in srgb, var(--ext-danger) 14%, transparent);
+  --ext-surface-subtle: color-mix(in srgb, var(--bg-primary) 70%, transparent);
+  --ext-focus-ring: color-mix(in srgb, var(--accent) 42%, transparent);
+  --ext-space-1: 8px;
+  --ext-space-2: 12px;
+  --ext-space-3: 16px;
+  --ext-space-4: 24px;
 }
 
 .ext-modal-overlay {
@@ -102,7 +108,8 @@
   flex-shrink: 0;
 }
 .ext-tab {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 0;
   background: none;
   border: 1px solid transparent;
   cursor: pointer;
@@ -141,6 +148,20 @@
 .ext-tab--active .ext-tab-count {
   background: color-mix(in srgb, var(--accent) 25%, transparent);
   color: var(--accent);
+}
+.ext-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ext-tab:focus-visible,
+.ext-modal-close:focus-visible,
+.ext-action-btn:focus-visible,
+.ext-installed-filter:focus-visible,
+.ext-filter-chip:focus-visible {
+  outline: 2px solid var(--ext-focus-ring);
+  outline-offset: 2px;
 }
 
 /* ── Body (scroll) ── */
@@ -205,7 +226,13 @@
   color: var(--text-primary);
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+  line-height: 1.35;
+}
+.ext-card-name-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .ext-card-source {
   font-size: 9.5px;
@@ -249,9 +276,7 @@
 .ext-card-status-label {
   font-size: 10px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  padding: 1px 5px;
+  padding: 2px 6px;
   border-radius: 4px;
   white-space: nowrap;
   flex-shrink: 0;
@@ -564,7 +589,11 @@
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
+  max-width: 100%;
+  white-space: normal;
+  text-align: center;
   transition: color 0.12s, border-color 0.12s, background 0.12s;
 }
 .ext-action-btn:hover {
@@ -582,6 +611,12 @@
   color: var(--ext-danger);
   border-color: color-mix(in srgb, var(--ext-danger) 40%, transparent);
 }
+.ext-action-btn:disabled,
+.ext-toggle:disabled,
+.ext-tool-mini-toggle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 
 /* ── Footer ── */
 .ext-footer {
@@ -596,8 +631,10 @@
 }
 .ext-footer-actions {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 /* ── Форма добавления MCP-сервера ── */
@@ -732,9 +769,12 @@
   font-size: 13px;
   font-weight: 700;
   color: var(--text-primary);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 .ext-catalog-card-desc {
   font-size: 11.5px;
@@ -1601,6 +1641,21 @@
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
+.ext-loading-state {
+  padding: 8px 0 16px;
+}
+.ext-loading-state-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 4px 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.ext-loading-skeletons {
+  display: grid;
+  gap: 8px;
+}
 
 /* ── Empty state с кнопкой ── */
 .ext-empty {
@@ -1622,6 +1677,22 @@
 }
 .ext-empty-action {
   margin-top: 4px;
+}
+.ext-empty-copy {
+  display: block;
+  margin-top: 8px;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+.ext-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+.ext-empty--compact {
+  padding: 24px 16px;
+  gap: 12px;
 }
 
 /* ── Валидация env в реальном времени ── */
@@ -1681,6 +1752,25 @@
 }
 
 /* ── Адаптив модалки ── */
+@media (max-width: 840px) {
+  .ext-modal-header,
+  .ext-footer {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .ext-body {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .ext-footer {
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .ext-footer-actions {
+    justify-content: flex-start;
+  }
+}
+
 @media (max-width: 700px) {
   .ext-modal {
     width: 100vw;
@@ -1695,6 +1785,25 @@
   }
   .ext-catalog-grid {
     grid-template-columns: 1fr;
+  }
+  .ext-catalog-header {
+    align-items: stretch;
+    flex-wrap: wrap;
+  }
+  .ext-catalog-header .ext-action-btn {
+    flex: 0 0 auto;
+  }
+  .ext-catalog-search {
+    min-width: 0;
+    order: 2;
+    flex-basis: 100%;
+  }
+  .ext-catalog-cta {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .ext-catalog-cta-actions {
+    flex-wrap: wrap;
   }
   .ext-tab {
     font-size: 12px;

@@ -7,7 +7,7 @@ import { useGatewayModelsStore, GATEWAY_PROVIDER_ID } from '../../../store/gatew
 import AppIcon from '../AppIcon/AppIcon'
 import BrandAvatar from '../BrandAvatar/BrandAvatar'
 import ModelMenu from './ModelMenu'
-import { availableCatalog, currentChoice, modelName, type Filters } from './modelChoices'
+import { availableCatalog, currentChoice, modelName, providerCategoryLabel, type Filters } from './modelChoices'
 import './ModelPicker.css'
 
 interface ModelPickerProps {
@@ -103,7 +103,8 @@ function PickerControl(props: ModelPickerProps) {
   const gatewayLoading = useGatewayModelsStore(s => s.loading)
   const missing = !!modelId && !model && !loading && !error && !(provider?.id === GATEWAY_PROVIDER_ID && gatewayLoading)
   const label = model ? modelName(model) : modelId || placeholder || 'Выберите модель'
-  const title = [label, provider?.name, current.providerId, missing && 'Нет в каталоге'].filter(Boolean).join(' · ')
+  const providerLabel = provider ? `${provider.name || provider.id} (${providerCategoryLabel(provider)})` : current.providerId
+  const title = [label, providerLabel, model && model.id !== label ? model.id : '', missing && 'Модель недоступна'].filter(Boolean).join(' · ')
   const close = useCallback((restoreFocus: boolean) => {
     setAnchor(null)
     if (restoreFocus) trigger.current?.focus({ preventScroll: true })

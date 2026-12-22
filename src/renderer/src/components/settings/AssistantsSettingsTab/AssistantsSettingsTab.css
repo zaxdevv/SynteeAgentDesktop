@@ -276,3 +276,66 @@
 .assistants-log-entry--navigator .assistants-log-role { color: #a78bfa; }
 .assistants-log-entry--archivist .assistants-log-role { color: #34d399; }
 .assistants-log-entry--economist .assistants-log-role { color: #4ade80; }
+
+/* Auto-review: объяснение лимитов и фактический live-статус текущего чата. */
+.assistants-review-explainer {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 13px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-tertiary) 72%, transparent);
+}
+.assistants-review-explainer-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+.assistants-review-cost {
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.assistants-review-explainer ul {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding-left: 17px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.assistants-review-explainer p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.assistants-review-status {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: 9px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.assistants-review-status-label { color: var(--text-primary); font-weight: 600; }
+.assistants-review-status--running { border-left-color: #60a5fa; background: rgba(96, 165, 250, 0.08); }
+.assistants-review-status--accepted { border-left-color: #34d399; background: rgba(52, 211, 153, 0.08); }
+.assistants-review-status--stopped,
+.assistants-review-status--ineligible { border-left-color: #fbbf24; background: rgba(251, 191, 36, 0.08); }
+.assistants-review-status--failed { border-left-color: #fb7185; background: rgba(251, 113, 133, 0.08); }
+
+@media (max-width: 520px) {
+  .assistants-review-explainer-head,
+  .assistants-review-status { align-items: flex-start; flex-direction: column; gap: 3px; }
+  .assistants-review-cost { white-space: normal; }
+}

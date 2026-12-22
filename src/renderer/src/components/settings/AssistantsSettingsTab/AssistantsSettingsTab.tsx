@@ -85,6 +85,37 @@ const logDate = new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short', 
 
 const memoryFormat = new Intl.NumberFormat('ru', { maximumFractionDigits: 1 })
 const contextLabel = (size: number) => `${Math.round(size / 1024)}K токенов`
+type AutoReviewDisplay = {
+  kind: 'running' | 'accepted' | 'stopped' | 'failed' | 'ineligible'
+  label: string
+  detail: string
+}
+
+function describeAutoReviewStatus(status?: string, runError?: string): AutoReviewDisplay | null {
+  const text = status?.trim() || (runError?.includes('Автопроверка') ? runError.trim() : '')
+  if (!text || !text.includes('Автопроверка')) return null
+  const normalized = text.toLocaleLowerCase()
+  if (normalized.includes('сверяю результат') || normalized.includes('исправляю') || normalized.includes('уточняю')) {
+    return { kind: 'running', label: 'Проверяется', detail: text }
+  }
+  if (normalized.includes('завершена') && normalized.includes('критерии выполнены')) {
+    return { kind: 'accepted', label: 'Принято', detail: text }
+  }
+  if (normalized.includes('пропущена')) {
+    return { kind: 'ineligible', label: 'Не запущена', detail: text }
+  }
+  const stopReasons = [
+    'изменились условия', 'истекло время', 'выключена', 'не хватает бюджета',
+    'достигнут лимит проходов', 'нет подтверждённого прогресса', 'исчерпан бюджет',
+  ]
+  if (normalized.includes('остановлена') && stopReasons.some(reason => normalized.includes(reason))) {
+    return { kind: 'stopped', label: 'Остановлено', detail: text }
+  }
+  if (normalized.includes('остановлена')) {
+    return { kind: 'failed', label: 'Не удалось', detail: text }
+  }
+  return { kind: 'running', label: 'Проверяется', detail: text }
+}
 
 const CHECKPOINT_STATUS: Record<PersistenceCheckpointStatus['status'], string> = {
   ready: 'Сохранён', running: 'Запущен', completed: 'Завершён', failed: 'Ошибка',
@@ -95,6 +126,8 @@ export default function AssistantsSettingsTab() {
   const addToast = useToast(s => s.add)
   const reduceMotion = useReducedMotion()
   const chatId = useChatStore(state => state.currentChatId)
+  const liveReviewStatus = useChatStore(state => chatId ? state.liveByChat[chatId]?.agentStatus : undefined)
+  const [reviewStatus, setReviewStatus] = useState<{ chatId: string; text: string } | null>(null)
   const [checkpointState, setCheckpointState] = useState<{ chatId: string; value: PersistenceCheckpointStatus | null; failed?: boolean } | null>(null)
   const [resuming, setResuming] = useState(false)
   const resumeInFlight = useRef(false)
@@ -214,8 +247,27 @@ export default function AssistantsSettingsTab() {
   const review = normalizeAutoReviewSettings(s.autoReview)
   const persistence = normalizePersistenceModeSettings(s.persistenceMode)
   const persistenceEnabled = loaded && s.enabled && persistence.enabled
+  const currentRunStatus = useChatStore(state => chatId ? state.runStatusByChat[chatId] : undefined)
+  const reviewStatusText = reviewStatus?.chatId === chatId ? reviewStatus.text : (liveReviewStatus ?? undefined)
+  const autoReviewDisplay = describeAutoReviewStatus(reviewStatusText, currentRunStatus?.error ?? undefined)
+  const autoReviewStatusLabel = autoReviewDisplay?.label
   const currentCheckpoint = checkpointState?.chatId === chatId ? checkpointState : null
   const checkpoint = currentCheckpoint?.value
+  useEffect(() => {
+    if (!chatId) return
+    const onStatus = (event: { chatId: string; text: string }) => {
+      if (event.chatId === chatId && event.text.includes('Автопроверка')) {
+        setReviewStatus({ chatId, text: event.text })
+      }
+    }
+    const onRunStatus = (event: { chatId: string; status: string }) => {
+      if (event.chatId === chatId && event.status === 'running') setReviewStatus(null)
+    }
+    const removeStatus = window.syntee.on('agent:status', onStatus)
+    const removeRunStatus = window.syntee.on('chat:run:status', onRunStatus)
+    return () => { removeStatus(); removeRunStatus() }
+  }, [chatId])
+
   useEffect(() => {
     if (!chatId || !persistenceEnabled) return
     let disposed = false
@@ -462,6 +514,30 @@ export default function AssistantsSettingsTab() {
               onChange={maxPasses => upd({ autoReview: { ...review, maxPasses } })} />
           </div>
         </Field>
+        <div className="assistants-review-explainer">
+          <div className="assistants-review-explainer-head">
+            <strong>Что учитывается</strong>
+            <span className="assistants-review-cost">до 240k токенов на запуск</span>
+          </div>
+          <ul>
+            <li>Критерии: задача, пункты плана и подтверждённые результаты инструментов.</li>
+            <li>Стоимость: отдельные запросы проверяющего и исправления; перед каждым запросом резервируется до 24k токенов.</li>
+            <li>Eligibility: только обычная задача главного агента; режим плана, цель, оркестрация и субагенты исключают проверку.</li>
+          </ul>
+          <p>Итог — «Принято», если критерии выполнены; «Остановлено» при лимите проходов, времени, бюджета или отсутствии прогресса; «Не удалось» при ошибке проверяющего.</p>
+        </div>
+        {autoReviewStatusLabel && autoReviewDisplay && (
+          <div className={`assistants-review-status assistants-review-status--${autoReviewDisplay.kind}`} role="status" aria-live="polite">
+            <span className="assistants-review-status-label">{autoReviewStatusLabel}</span>
+            <span>{autoReviewDisplay.detail}</span>
+          </div>
+        )}
+        {currentRunStatus?.status === 'error' && !autoReviewDisplay && currentRunStatus.error && (
+          <div className="assistants-review-status assistants-review-status--failed" role="alert">
+            <span className="assistants-review-status-label">Не удалось</span>
+            <span>{currentRunStatus.error}</span>
+          </div>
+        )}
         <p className="settings-card-intro">
           Для обычных задач агента, без режима плана, активной цели и оркестрации. Проверка не повторяет команды и внешние действия. Её можно прервать кнопкой «Стоп».
         </p>

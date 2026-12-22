@@ -1,0 +1,62 @@
+:root {
+  --skill-list-space-1: 8px;
+  --skill-list-space-2: 12px;
+  --skill-list-space-3: 16px;
+  --skill-list-space-4: 24px;
+  --skill-list-surface: color-mix(in srgb, var(--bg-primary) 86%, var(--body-bg));
+  --skill-list-surface-hover: color-mix(in srgb, var(--text-primary) 6%, transparent);
+  --skill-list-source: var(--text-secondary);
+  --skill-list-state: var(--text-muted);
+}
+
+.skill-tree-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--skill-list-space-1);
+  margin: 0 0 var(--skill-list-space-2);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.35;
+}
+.skill-tree-summary-separator,
+.skill-tree-meta-separator { color: var(--text-muted); }
+.skill-tree-folder,
+.skill-tree-leaf { min-width: 0; }
+.skill-tree {
+  max-height: min(62vh, 720px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.skill-tree-folder[data-active="true"] > .skill-tree-row,
+.skill-tree-leaf[data-active="true"] > .skill-tree-row { background: var(--skill-list-surface-hover); }
+.skill-tree-row { min-height: 52px; }
+.skill-tree-main:focus-visible { outline: 2px solid var(--ui-focus-ring, var(--accent)); outline-offset: 3px; border-radius: 4px; }
+.skill-tree-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--skill-list-source);
+  font-size: 10px;
+  line-height: 1.35;
+}
+.skill-tree-meta > span { min-width: 0; }
+.skill-tree-path-inline {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, monospace);
+}
+.skill-tree-state { flex-shrink: 0; color: var(--skill-list-state); }
+.skill-tree-state--enabled { color: var(--ext-success, var(--accent)); }
+.skill-tree-details { gap: var(--skill-list-space-2); }
+.skill-tree-path { display: flex; flex-direction: column; gap: var(--skill-list-space-1); }
+.skill-tree-path-label { color: var(--text-secondary); font-family: var(--font-family); font-size: 11px; }
+.skill-tree-hint { line-height: 1.55; }
+
+@media (max-width: 760px) {
+  .skill-tree-meta { flex-wrap: wrap; }
+  .skill-tree-state { display: none; }
+}

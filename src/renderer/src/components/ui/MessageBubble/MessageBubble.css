@@ -823,6 +823,77 @@
   background: color-mix(in srgb, var(--danger, #f87171) 8%, transparent);
 }
 
+/* Durable state lives in the transcript: it is separate from the transient
+   waiting shimmer and never renders the saved draft itself. */
+.message-persistence {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(100%, 620px);
+  margin: 8px 0 2px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--border-strong, var(--border)) 85%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-secondary, #1a1a1f) 88%, transparent);
+  color: var(--text-secondary);
+}
+
+.message-persistence--recoverable {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-secondary, #1a1a1f));
+}
+
+.message-persistence--unavailable {
+  border-color: color-mix(in srgb, var(--warning, #fbbf24) 35%, var(--border));
+}
+
+.message-persistence__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.message-persistence__title {
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.message-persistence__detail {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message-persistence__resume {
+  flex: 0 0 auto;
+  min-height: 26px;
+  padding: 4px 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 52%, var(--border));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.message-persistence__resume:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.message-persistence__resume:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
 .message-avatar--circle {
   width: 28px;
   height: 28px;

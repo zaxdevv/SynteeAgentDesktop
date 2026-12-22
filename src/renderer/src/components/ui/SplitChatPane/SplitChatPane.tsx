@@ -110,7 +110,12 @@ const VirtualMessageItem = memo(function VirtualMessageItem({
 // messagesByChat[chatId] (не из messages — это окно ТЕКУЩЕГО чата), live-статус
 // из liveByChat[chatId] (per-chat). Отправка — через тот же chat:send IPC с
 // chatId = сплит-чат; main не знает про сплит, для него это обычный чат.
-function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => void }) {
+interface SplitChatPaneProps {
+  chatId: string
+  onClose: () => void
+}
+
+function SplitChatContent({ chatId, onClose }: SplitChatPaneProps) {
   // ── Сообщения из LRU-кеша (не из messages — то окно текущего чата) ──
   // Селектор возвращает запись messagesByChat[chatId]; ref меняется только при
   // setMessagesWindow/prependOlderMessages/addMessage ДЛЯ ЭТОГО chatId. Чужой
@@ -162,7 +167,9 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
   const addMessage = useChatStore(s => s.addMessage)
   const clearLiveState = useChatStore(s => s.clearLiveState)
   const chat = useMemo(() => chats.find(c => c.id === chatId), [chats, chatId])
+  const hasChat = !!chat
   const isIncognito = !!chat?.isIncognito
+  const canLoadChatModel = hasChat && !isIncognito
   const currentWorkdir = chat?.workdir
   const activeMode = useChatStore(s => s.activeMode)
   const isTyping = liveIsTyping
@@ -212,52 +219,56 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
   }, [chatId])
 
   const [replyTo, setReplyTo] = useState<Message[]>([])
-  const [mainModelId, setMainModelId] = useState('claude-sonnet-4-6')
-  const [mainModelProviderId, setMainModelProviderId] = useState('anthropic')
+  const [{ modelId: mainModelId, providerId: mainModelProviderId }, setMainModel] = useState({
+    modelId: 'claude-sonnet-4-6',
+    providerId: 'anthropic',
+  })
   const [reasoningValue, setReasoningValue] = useState('')
-  // Pick-guard (см. ChatPage.lastUserPickRef): поздний restore не затирает
-  // свежий ручной выбор пользователя.
-  const lastUserPickRef = useRef<{ chatId: string; ts: number } | null>(null)
+  const modelPickRevision = useRef(0)
+  const reasoningPickRevision = useRef(0)
   const [showContextRing] = useState(true)
   const [customCommands, setCustomCommands] = useState<SlashCommand[]>([])
 
   const scrollContainerRef = useRef<HTMLDivElement>(null)
-  const chatInputWrapRef = useRef<HTMLDivElement>(null)
+  const chatMessageTrackRef = useRef<HTMLDivElement>(null)
 
-  // ── Загрузка модели / reasoning при монтировании ──
+  // Модель и провайдер — одна пара; запоздалый restore не затирает ручной выбор.
   useEffect(() => {
     let cancelled = false
-    ;(async () => {
-      try {
-        const [assignments, reason, chatModel, chatReasoning] = await Promise.all([
-          window.syntee.settings.get('modelAssignments'),
-          window.syntee.settings.get('reasoningValue'),
-          // Per-chat модель имеет приоритет над глобальным назначением.
-          (chat && !isIncognito)
-            ? window.syntee.chat.getModel(chatId).catch(() => null)
-            : Promise.resolve(null),
-          (chat && !isIncognito)
-            ? window.syntee.chat.getReasoning(chatId).catch(() => null)
-            : Promise.resolve(null),
-        ])
-        if (cancelled) return
-        if (chatModel) {
-          setMainModelId(chatModel.modelId)
-          setMainModelProviderId(chatModel.modelProvider)
-        } else if (Array.isArray(assignments)) {
-          const main = (assignments as Array<{ role: string; modelId: string; providerId?: string }>).find(a => a.role === 'main')
-          if (main) {
-            setMainModelId(main.modelId)
-            setMainModelProviderId(main.providerId ?? 'anthropic')
-          }
+    const modelRevision = modelPickRevision.current
+    const reasoningRevision = reasoningPickRevision.current
+
+    void Promise.allSettled([
+      canLoadChatModel ? window.syntee.chat.getModel(chatId) : null,
+      canLoadChatModel ? window.syntee.chat.getReasoning(chatId) : null,
+      window.syntee.settings.get('modelAssignments'),
+      window.syntee.settings.get('reasoningValue'),
+    ]).then(([chatModel, chatReasoning, assignments, defaultReasoning]) => {
+      if (cancelled) return
+
+      if (chatModel.status === 'rejected') {
+        console.warn('[SplitChatPane] chat:getModel', chatModel.reason)
+      } else if (modelPickRevision.current === modelRevision) {
+        if (chatModel.value) {
+          setMainModel({ modelId: chatModel.value.modelId, providerId: chatModel.value.modelProvider })
+        } else if (assignments.status === 'fulfilled' && Array.isArray(assignments.value)) {
+          const main = (assignments.value as Array<{ role: string; modelId: string; providerId?: string }>)
+            .find(a => a.role === 'main')
+          if (main) setMainModel({ modelId: main.modelId, providerId: main.providerId ?? 'anthropic' })
         }
-        // Per-chat reasoning имеет приоритет; глобальный — дефолт.
-        if (typeof chatReasoning === 'string') setReasoningValue(chatReasoning)
-        else if (typeof reason === 'string' && reason) setReasoningValue(reason)
-      } catch { /* ok */ }
-    })()
+      }
+
+      if (chatReasoning.status === 'rejected') {
+        console.warn('[SplitChatPane] chat:getReasoning', chatReasoning.reason)
+      } else if (reasoningPickRevision.current === reasoningRevision) {
+        if (typeof chatReasoning.value === 'string') setReasoningValue(chatReasoning.value)
+        else if (defaultReasoning.status === 'fulfilled' && typeof defaultReasoning.value === 'string') {
+          setReasoningValue(defaultReasoning.value)
+        }
+      }
+    })
     return () => { cancelled = true }
-  }, [])
+  }, [chatId, canLoadChatModel])
 
   // Загрузка кастомных команд и modes/draft для этого chatId
   useEffect(() => {
@@ -267,7 +278,8 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
         const cmds = await window.syntee.commands.list({ projectWorkdir: currentWorkdir }) as SlashCommand[]
         if (!cancelled) setCustomCommands(cmds)
       } catch { /* ok */ }
-      if (!chat || isIncognito) {
+      if (cancelled) return
+      if (!hasChat || isIncognito) {
         setDraft('')
         setPlanningMode(false)
         setImageMode(false)
@@ -279,24 +291,6 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
         // Сбрасываем режимы синхронно — чтобы UI не показывал вспышку
         // режимов предыдущего чата пока async-load не завершится.
         setPlanningMode(false); setImageMode(false); setAskMode(false)
-        // Модель + reasoning — ОТДЕЛЬНАЯ цепочка (как в ChatPage): падение
-        // modes/draft-загрузки не должно блокировать их восстановление.
-        // PICK-GUARD: поздний restore не затирает свежий ручной выбор.
-        const targetChatId = chatId
-        const restoreStartedAt = Date.now()
-        Promise.all([
-          window.syntee.chat.getModel(targetChatId).catch(() => null),
-          window.syntee.chat.getReasoning(targetChatId).catch(() => null),
-        ]).then(([m, r]) => {
-          if (cancelled || targetChatId !== chatId) return
-          const pick = lastUserPickRef.current
-          if (pick && pick.chatId === targetChatId && pick.ts > restoreStartedAt) return
-          if (m) {
-            setMainModelId(m.modelId)
-            setMainModelProviderId(m.modelProvider)
-          }
-          if (typeof r === 'string') setReasoningValue(r)
-        }).catch(() => {})
         const [modes, draftText, history, attachments] = await Promise.all([
           window.syntee.chat.getModes(chatId).catch(() => null),
           window.syntee.chat.getDraft(chatId).catch(() => null),
@@ -315,7 +309,7 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
       } catch { /* ok */ }
     })()
     return () => { cancelled = true }
-  }, [chatId, currentWorkdir, isIncognito, chat])
+  }, [chatId, currentWorkdir, hasChat, isIncognito])
 
   // ── Загрузка сообщений (первая страница) + гидрация live ──
   useEffect(() => {
@@ -438,19 +432,6 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
     }
   }, [messages.length, isTyping, pinAutoscroll])
 
-  // Отступ под ChatInput
-  useEffect(() => {
-    const holder = chatInputWrapRef.current
-    const container = holder?.parentElement
-    const wrap = holder?.firstElementChild as HTMLElement | null
-    if (!wrap || !container) return
-    const apply = () => container.style.setProperty('--chat-input-h', `${wrap.offsetHeight}px`)
-    apply()
-    const ro = new ResizeObserver(apply)
-    ro.observe(wrap)
-    return () => ro.disconnect()
-  }, [])
-
   // Звук завершения — только по явному terminal run-status. isTyping может
   // сбрасываться при гидрации/смене live-буфера и не является сигналом done.
   const prevRunSoundStatusRef = useRef<{ chatId: string; status?: string }>({ chatId })
@@ -515,22 +496,21 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
   }, [chatId, isIncognito])
 
   const handleReasoningChange = useCallback((value: string) => {
+    reasoningPickRevision.current++
     setReasoningValue(value)
     // Per-chat reasoning (см. ChatPage.handleReasoningChange): пишем в чат,
     // глобальная настройка — дефолт для новых чатов.
     if (!isIncognito) {
-      lastUserPickRef.current = { chatId, ts: Date.now() }
       window.syntee.chat.setReasoning(chatId, value).catch(() => {})
     }
     window.syntee.settings.set('reasoningValue', value).catch(() => {})
   }, [chatId, isIncognito])
 
   const handleMainModelChange = useCallback(async (modelId: string, providerId: string) => {
-    setMainModelId(modelId)
-    setMainModelProviderId(providerId)
+    modelPickRevision.current++
+    setMainModel({ modelId, providerId })
     // Per-chat модель сплит-чата (см. ChatPage.handleMainModelChange).
     if (!isIncognito) {
-      lastUserPickRef.current = { chatId, ts: Date.now() }
       window.syntee.chat.setModel(chatId, modelId, providerId).catch((e: unknown) => {
         console.error('[SplitChatPane] chat:setModel', e)
       })
@@ -615,57 +595,36 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
     [displayMessages],
   )
 
-  // ── Module-level кэш высот рядов (переживает remount виртуализатора) ──
-  // См. подробное описание в ChatPage.tsx — идентичная логика для сплит-панели.
-  const rowHeightsRef = useRef<Map<string, number>>(new Map())
-
-  const estimateSize = useCallback(
-    (index: number) => {
-      const id = displayMessages[index]?.id
-      if (id) {
-        const cached = rowHeightsRef.current.get(id)
-        if (cached) return cached
-      }
-      return 120
-    },
-    [displayMessages],
-  )
-
-  // Сброс кэша при смене chatId сплит-панели.
-  useEffect(() => {
-    rowHeightsRef.current.clear()
-  }, [chatId])
-
+  const showMessages = !showSkeleton && (displayMessages.length > 0 || isTyping)
   const virtualizer = useVirtualizer({
     count: displayMessages.length,
     getScrollElement: () => scrollContainerRef.current,
-    estimateSize,
+    estimateSize: () => 120,
     getItemKey,
     overscan: 5,
     useAnimationFrameWithResizeObserver: true,
   })
 
-  // Обёртка над virtualizer.measureElement (после virtualizer, т.к. зависит от него)
-  const measureRef = useCallback((el: Element | null) => {
-    if (el) {
-      const id = el.getAttribute('data-msg-id')
-      if (id) {
-        const h = (el as HTMLElement).getBoundingClientRect().height
-        if (h > 0) rowHeightsRef.current.set(id, h)
-      }
-    }
-    return virtualizer.measureElement(el)
-  }, [virtualizer])
+  // При изменении ширины высоты скрытых строк устаревают. Сбрасываем их
+  // и сразу используем фактические высоты строк, которые уже есть в DOM.
+  useLayoutEffect(() => {
+    const track = chatMessageTrackRef.current
+    if (!showMessages || !track || typeof ResizeObserver === 'undefined') return
+    let width = track.getBoundingClientRect().width
+    const observer = new ResizeObserver(([entry]) => {
+      const nextWidth = entry.contentRect.width
+      if (nextWidth <= 0 || nextWidth === width) return
+      width = nextWidth
+      virtualizer.measure()
+      track.querySelectorAll<HTMLDivElement>(':scope > [data-index]').forEach(virtualizer.measureElement)
+    })
+    observer.observe(track)
+    return () => observer.disconnect()
+  }, [showMessages, virtualizer])
 
   const requestRemeasure = useCallback(() => {
-    const el = scrollContainerRef.current
-    if (!el) return
-    const rows = el.querySelectorAll('[data-index]')
-    if (rows.length === 0) return
-    rows.forEach((node) => {
-      const idx = Number((node as HTMLElement).getAttribute('data-index'))
-      if (!Number.isFinite(idx)) return
-      virtualizer.resizeItem(idx, Math.ceil(node.getBoundingClientRect().height))
+    chatMessageTrackRef.current?.querySelectorAll<HTMLDivElement>(':scope > [data-index]').forEach(row => {
+      virtualizer.resizeItem(Number(row.dataset.index), Math.ceil(row.getBoundingClientRect().height))
     })
   }, [virtualizer])
 
@@ -776,14 +735,15 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
   const chatTitle = chat?.title ?? 'Чат'
 
   return (
-    <main className="chat-main split-chat-pane">
-      <div className="split-chat-header no-drag">
+    <section className="chat-main split-chat-pane" aria-label={`Сплит-чат: ${chatTitle}`}>
+      <header className="split-chat-header no-drag">
         <span className="split-chat-header-icon">
           <AppIcon name="columns" size="xs" tone="accent" />
         </span>
         <span className="split-chat-header-title" title={chatTitle}>{chatTitle}</span>
         {!isIncognito && (
           <button
+            type="button"
             className={`split-chat-editor-btn${splitEditorMode ? ' split-chat-editor-btn--active' : ''}`}
             onClick={() => { if (!splitEditorMode) useChatStore.getState().enterEditorMode(chatId) }}
             title={splitEditorMode ? 'Редактор активен' : 'Редактор чата'}
@@ -792,10 +752,10 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
             <AppIcon name="edit" size="xs" />
           </button>
         )}
-        <button className="split-chat-close" onClick={onClose} title="Закрыть сплит">
+        <button type="button" className="split-chat-close" onClick={onClose} aria-label="Закрыть сплит" title="Закрыть сплит">
           <AppIcon name="x" size="sm" />
         </button>
-      </div>
+      </header>
       <LiveTodoBar items={overlayTodo} active={overlayActive} />
 
       {/* ── Редактор чата: компактная плашка режима правки (общий хук
@@ -805,10 +765,10 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
           <motion.div
             key="split-editor-bar"
             className="chat-editor-bar chat-editor-bar--split"
-            initial={{ opacity: 0, y: -14, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -14, scale: 0.97 }}
-            transition={{ type: 'spring', stiffness: 420, damping: 30 }}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.15 }}
           >
             <span className="chat-editor-bar__icon">
               <AppIcon name="edit" size="xs" />
@@ -847,98 +807,105 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
         )}
       </AnimatePresence>
 
-      {showSkeleton ? (
-        <motion.div key="skel" className="chat-skeleton" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-          {[0.4, 0.7, 0.5, 0.9, 0.6, 0.8].map((w, i) => (
-            <div key={i} className={`chat-skeleton-row ${i % 3 === 0 ? 'chat-skeleton-row--user' : ''}`}>
-              <div className="chat-skeleton-bubble" style={{ width: `${w * 100}%` }} />
-            </div>
-          ))}
-        </motion.div>
-      ) : displayMessages.length === 0 && !isTyping ? (
-        <div className="chat-empty-state">
-          <div className="chat-empty-icon"><Logo size={40} /></div>
-          <h2>{chatTitle}</h2>
-          <p>Сплит-чат. Напишите сообщение…</p>
-        </div>
-      ) : (
-        <div className="chat-messages" ref={scrollContainerRef} onScroll={handleScroll} onWheel={handleWheel} onMouseDown={handleMouseDown} onTouchStart={handleTouchStart} onTouchMove={handleTouchMove}>
-          {isLoadingOlder && isLargeChat && (
-            <div style={{ position: 'absolute', top: 0, left: 0, right: 0, display: 'flex', justifyContent: 'center', padding: '6px 0', zIndex: 2, pointerEvents: 'none' }}>
-              <div style={{ width: 18, height: 18, borderRadius: '50%', border: '2px solid rgba(127,127,127,0.25)', borderTopColor: 'rgba(127,127,127,0.7)', animation: 'chat-older-spin 0.7s linear infinite' }} />
-            </div>
-          )}
-          <ChatRemeasureContext.Provider value={requestRemeasure}>
-            <div style={{ height: virtualizer.getTotalSize(), width: '100%', position: 'relative' }}>
-              {virtualizer.getVirtualItems().map(vItem => {
-                const msg = displayMessages[vItem.index]
-                const isLive = msg.id === 'split-live-streaming-bubble'
-                const liveThinking = isLive && (liveIsThinkingLive || liveThinkingMs !== undefined)
-                  ? { isLive: liveIsThinkingLive, ms: liveThinkingMs, storeChatId: chatId }
-                  : undefined
-                const shouldAnimate = !animatedMsgIdsRef.current.has(msg.id)
-                if (shouldAnimate) animatedMsgIdsRef.current.add(msg.id)
-                return (
-                  <VirtualMessageItem
-                    key={msg.id}
-                    msg={msg}
-                    vItemStart={vItem.start}
-                    vItemIndex={vItem.index}
-                    measureRef={measureRef}
-                    toolOutputMode={toolOutputMode}
-                    onPin={handlePin}
-                    onCopy={handleCopy}
-                    onReply={handleReply}
-                    onRewind={handleRewind}
-                    liveThinking={liveThinking}
-                    isStreaming={isLive && isTyping}
-                    isWaiting={isLive && isTyping}
-                    rateLimitSec={isLive ? liveRateLimitSec : undefined}
-                    shouldAnimate={shouldAnimate}
-                    editorAvailable={!isIncognito}
-                  />
-                )
-              })}
-            </div>
-          </ChatRemeasureContext.Provider>
-        </div>
-      )}
-
-      {/* Миникарта сообщений — точки навигации справа по центру панели. */}
-      <ChatMinimap
-        virtualizer={virtualizer}
-        messages={displayMessages}
-        scrollContainerRef={scrollContainerRef}
-        onJump={unpinAutoscroll}
-      />
-
-      <AnimatePresence>
-        {showScrollDownBtn && (
-          <motion.button
-            className="chat-scroll-down-btn"
-            onClick={handleScrollDownClick}
-            initial={{ opacity: 0, y: 8, scale: 0.8 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 8, scale: 0.8 }}
-            transition={{ type: 'spring', stiffness: 500, damping: 30 }}
-            whileTap={{ scale: 0.9 }}
-            whileHover={{ scale: 1.08 }}
-            title="Прокрутить вниз"
-          >
-            <AppIcon name="chevronDown" size="sm" />
-          </motion.button>
+      <div className="split-chat-timeline">
+        {showSkeleton ? (
+          <motion.div key="skel" className="chat-skeleton" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+            {[0.4, 0.7, 0.5, 0.9, 0.6, 0.8].map((w, i) => (
+              <div key={i} className={`chat-skeleton-row ${i % 3 === 0 ? 'chat-skeleton-row--user' : ''}`}>
+                <div className="chat-skeleton-bubble" style={{ width: `${w * 100}%` }} />
+              </div>
+            ))}
+          </motion.div>
+        ) : displayMessages.length === 0 && !isTyping ? (
+          <div className="chat-empty-state">
+            <div className="chat-empty-icon"><Logo size={40} /></div>
+            <h2>{chatTitle}</h2>
+            <p>Сплит-чат. Напишите сообщение…</p>
+          </div>
+        ) : (
+          <div className="chat-messages" ref={scrollContainerRef} onScroll={handleScroll} onWheel={handleWheel} onMouseDown={handleMouseDown} onTouchStart={handleTouchStart} onTouchMove={handleTouchMove}>
+            {isLoadingOlder && isLargeChat && (
+              <div style={{ position: 'absolute', top: 0, left: 0, right: 0, display: 'flex', justifyContent: 'center', padding: '6px 0', zIndex: 2, pointerEvents: 'none' }}>
+                <div style={{ width: 18, height: 18, borderRadius: '50%', border: '2px solid rgba(127,127,127,0.25)', borderTopColor: 'rgba(127,127,127,0.7)', animation: 'chat-older-spin 0.7s linear infinite' }} />
+              </div>
+            )}
+            <ChatRemeasureContext.Provider value={requestRemeasure}>
+              <div
+                ref={chatMessageTrackRef}
+                className="chat-message-track"
+                style={{ height: virtualizer.getTotalSize() }}
+              >
+                {virtualizer.getVirtualItems().map(vItem => {
+                  const msg = displayMessages[vItem.index]
+                  const isLive = msg.id === 'split-live-streaming-bubble'
+                  const liveThinking = isLive && (liveIsThinkingLive || liveThinkingMs !== undefined)
+                    ? { isLive: liveIsThinkingLive, ms: liveThinkingMs, storeChatId: chatId }
+                    : undefined
+                  const shouldAnimate = !animatedMsgIdsRef.current.has(msg.id)
+                  if (shouldAnimate) animatedMsgIdsRef.current.add(msg.id)
+                  return (
+                    <VirtualMessageItem
+                      key={msg.id}
+                      msg={msg}
+                      vItemStart={vItem.start}
+                      vItemIndex={vItem.index}
+                      measureRef={virtualizer.measureElement}
+                      toolOutputMode={toolOutputMode}
+                      onPin={handlePin}
+                      onCopy={handleCopy}
+                      onReply={handleReply}
+                      onRewind={handleRewind}
+                      liveThinking={liveThinking}
+                      isStreaming={isLive && isTyping}
+                      isWaiting={isLive && isTyping}
+                      rateLimitSec={isLive ? liveRateLimitSec : undefined}
+                      shouldAnimate={shouldAnimate}
+                      editorAvailable={!isIncognito}
+                    />
+                  )
+                })}
+              </div>
+            </ChatRemeasureContext.Provider>
+          </div>
         )}
-      </AnimatePresence>
 
-      <div ref={chatInputWrapRef} style={{ display: 'contents' }}>
-          <ChatInput
-            chatId={chatId}
-            onSend={handleSend}
-            disabled={isTyping || runStatusBusy || splitEditorMode}
+        {/* Миникарта сообщений — точки навигации справа по центру панели. */}
+        <ChatMinimap
+          virtualizer={virtualizer}
+          messages={displayMessages}
+          scrollContainerRef={scrollContainerRef}
+          onJump={unpinAutoscroll}
+        />
+
+        <AnimatePresence>
+          {showScrollDownBtn && (
+            <motion.button
+              type="button"
+              className="chat-scroll-down-btn"
+              onClick={handleScrollDownClick}
+              initial={{ opacity: 0, y: 8, scale: 0.8 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 8, scale: 0.8 }}
+              transition={{ type: 'spring', stiffness: 500, damping: 30 }}
+              whileTap={{ scale: 0.9 }}
+              whileHover={{ scale: 1.08 }}
+              title="Прокрутить вниз"
+            >
+              <AppIcon name="chevronDown" size="sm" />
+            </motion.button>
+          )}
+        </AnimatePresence>
+      </div>
+
+      <div className="split-chat-composer">
+        <ChatInput
+          chatId={chatId}
+          onSend={handleSend}
+          disabled={isTyping || runStatusBusy || splitEditorMode}
           isIncognito={isIncognito}
           replyTo={replyTo}
           onCancelReply={handleCancelReply}
-            isGenerating={isTyping || isAgentRunning || runStatusBusy}
+          isGenerating={isTyping || isAgentRunning || runStatusBusy}
           onStop={handleStop}
           contextInfo={contextInfo}
           showContextRing={showContextRing}
@@ -965,8 +932,12 @@ function SplitChatPane({ chatId, onClose }: { chatId: string; onClose: () => voi
           badgeLive={badgeLive}
         />
       </div>
-    </main>
+    </section>
   )
 }
 
-export default memo(SplitChatPane)
+export default memo(function SplitChatPane(props: SplitChatPaneProps) {
+  // При ресайзе сохраняем состояние, при смене chatId не наследуем чужие
+  // draft, reply, модель и координаты виртуализатора.
+  return <SplitChatContent key={props.chatId} {...props} />
+})

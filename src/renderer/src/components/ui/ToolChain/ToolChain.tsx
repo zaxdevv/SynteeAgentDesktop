@@ -1238,10 +1238,11 @@ const LiveHeader = memo(function LiveHeader({
   return (
     <>
       <span className="tc2-spinner" />
-      {/* key по имени тула: при смене действия строка плавно проявляется
-          (CSS-анимация fade+slide), а не мигает пустотой между шагами. */}
-      <span key={currentTool} className="tc2-header-title tc2-live-title">{currentTool}</span>
-      {currentArg && <code className="tc2-header-current-arg">{currentArg}</code>}
+      <span className="tc2-header-live-operation">
+        {/* key по имени тула: при смене действия строка плавно проявляется. */}
+        <span key={currentTool} className="tc2-header-title tc2-live-title">{currentTool}</span>
+        {currentArg && <code className="tc2-header-current-arg">{currentArg}</code>}
+      </span>
       <span className="tc2-elapsed tc2-elapsed--live">{elapsedStr}</span>
     </>
   )
@@ -1339,9 +1340,15 @@ const ToolChips = memo(function ToolChips({
 }) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const [hovered, setHovered] = useState(false)
+  const [detailsOpen, setDetailsOpen] = useState(false)
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null)
   const openTimer = useRef<number | null>(null)
   const closeTimer = useRef<number | null>(null)
+  // Frequent tools keep the useful signal in the header. Rare tools stay
+  // available without competing with the current operation and elapsed time.
+  const visibleGroups = chipGroups.filter(group => group.count > 1).slice(0, 3)
+  const visibleGroupSet = new Set(visibleGroups)
+  const hiddenGroups = chipGroups.filter(group => !visibleGroupSet.has(group))
 
   const show = useCallback(() => {
     if (closeTimer.current) { clearTimeout(closeTimer.current); closeTimer.current = null }
@@ -1365,6 +1372,17 @@ const ToolChips = memo(function ToolChips({
     if (closeTimer.current) clearTimeout(closeTimer.current)
   }, [])
 
+  const renderChip = ({ meta, count, toolName }: typeof chipGroups[number], i: number) => (
+    <span
+      key={toolName ?? i}
+      className="tc2-mini-chip"
+      style={{ background: meta.color + '22', color: meta.color }}
+    >
+      <AppIcon name={meta.icon as 'zap'} size="xs" />
+      {count > 1 && <span className="tc2-mini-chip-count">{count}</span>}
+    </span>
+  )
+
   return (
     <>
       <div
@@ -1373,17 +1391,30 @@ const ToolChips = memo(function ToolChips({
         onMouseEnter={show}
         onMouseLeave={hide}
       >
-        {chipGroups.map(({ meta, count, toolName }, i) => (
-          <span
-            key={toolName ?? i}
-            className="tc2-mini-chip"
-            style={{ background: meta.color + '22', color: meta.color }}
-          >
-            <AppIcon name={meta.icon as 'zap'} size="xs" />
-            {count > 1 && <span className="tc2-mini-chip-count">{count}</span>}
-          </span>
-        ))}
-        {isRunning && <span className="tc2-mini-chip tc2-mini-chip--pulse">···</span>}
+        <div className="tc2-header-chips-visible">
+          {visibleGroups.map(renderChip)}
+          {isRunning && <span className="tc2-mini-chip tc2-mini-chip--pulse">···</span>}
+          {hiddenGroups.length > 0 && (
+            <button
+              type="button"
+              className="tc2-tools-details"
+              aria-expanded={detailsOpen}
+              aria-label={detailsOpen ? 'Скрыть остальные инструменты' : `Показать ещё ${hiddenGroups.length} инструментов`}
+              onClick={event => {
+                event.stopPropagation()
+                setDetailsOpen(open => !open)
+              }}
+            >
+              <span>{detailsOpen ? 'свернуть' : `ещё ${hiddenGroups.length}`}</span>
+              <AppIcon name={detailsOpen ? 'chevronUp' : 'chevronDown'} size="xs" tone="muted" />
+            </button>
+          )}
+        </div>
+        {detailsOpen && (
+          <div className="tc2-header-chips-more" role="list" aria-label="Остальные инструменты">
+            {hiddenGroups.map(renderChip)}
+          </div>
+        )}
       </div>
       {createPortal(
         <AnimatePresence>
@@ -1821,19 +1852,34 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
           individual-свойство rotate (композитится на GPU) вместо анимации
           CSS-переменной внутри conic-gradient (repaint каждый кадр). */}
       <span className="tc2-border-arc" aria-hidden="true" />
-      <div className="tc2-header" role="button" tabIndex={0} aria-expanded={!collapsed}
+      <div
+        className="tc2-header"
+        role="group"
+        aria-label="Цепочка инструментов"
+        tabIndex={0}
         onClick={() => setCollapsed(c => !c)}
-        onKeyDown={e => {
-          if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return
-          e.preventDefault()
+        onKeyDown={event => {
+          if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
+          event.preventDefault()
           setCollapsed(c => !c)
-        }}>
+        }}
+      >
+
         {/* Дымка-блик шапки: градиент бежит через transform, а не через
             background-position — иначе repaint шапки каждый кадр. */}
         <span className="tc2-header-glow" aria-hidden="true" />
-        <span className="tc2-collapse-btn">
+        <button
+          type="button"
+          className="tc2-collapse-btn"
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? 'Развернуть цепочку инструментов' : 'Свернуть цепочку инструментов'}
+          onClick={event => {
+            event.stopPropagation()
+            setCollapsed(c => !c)
+          }}
+        >
           <AppIcon name={collapsed ? 'chevronRight' : 'chevronDown'} size="xs" />
-        </span>
+        </button>
 
         <div className="tc2-header-summary">
           {label
@@ -1848,8 +1894,10 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
                   // что работа продолжается (без врущего таймера).
                   : <>
                       <span className="tc2-spinner" />
-                      <span key={headerMeta.label} className="tc2-header-title tc2-live-title">{headerMeta.label}</span>
-                      {headerArg && <code className="tc2-header-current-arg">{headerArg}</code>}
+                      <span className="tc2-header-live-operation">
+                        <span key={headerMeta.label} className="tc2-header-title tc2-live-title">{headerMeta.label}</span>
+                        {headerArg && <code className="tc2-header-current-arg">{headerArg}</code>}
+                      </span>
                     </>
                 : <><span className="tc2-spinner" /><span className="tc2-header-title">Агент работает</span></>
               : (() => {
@@ -1886,7 +1934,9 @@ const ToolChain = memo(function ToolChain({ steps, sections, mode, isRunning, bu
           )}
         </div>
 
-        <ToolChips chipGroups={chipGroups} isRunning={liveMode} toolsStr={toolsStr} />
+        <div className="tc2-header-tools">
+          <ToolChips chipGroups={chipGroups} isRunning={liveMode} toolsStr={toolsStr} />
+        </div>
       </div>
 
 

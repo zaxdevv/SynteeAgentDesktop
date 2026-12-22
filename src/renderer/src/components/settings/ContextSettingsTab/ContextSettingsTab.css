@@ -8,13 +8,14 @@
    ContextSettingsTab. Класс .ctx-section больше
    не нужен — карточку рендерит компонент Group. */
 
-.ctx-fields { display: flex; flex-direction: column; gap: 12px; padding: 4px 10px 6px; }
-.ctx-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.ctx-fields { display: flex; flex-direction: column; gap: var(--space-4, 16px); padding: var(--space-2, 8px) var(--space-3, 12px) var(--space-2, 8px); }
+.ctx-row2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4, 16px); }
 
 .ctx-field {
   display: flex;
+  min-width: 0;
   flex-direction: column;
-  gap: 5px;
+  gap: var(--space-2, 8px);
 }
 
 .ctx-field label {
@@ -30,8 +31,9 @@
 
 .ctx-slider-row {
   display: flex;
+  min-width: 0;
   align-items: center;
-  gap: 10px;
+  gap: var(--space-3, 12px);
 }
 
 .ctx-slider-row input[type=range] {
@@ -50,11 +52,16 @@
 }
 
 .ctx-hint {
-  font-size: 11px;
-  color: var(--text-muted);
-  line-height: 1.4;
   display: block;
-  padding: 0 10px 4px;
+  padding: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+@media (max-width: 560px) {
+  .ctx-row2 { grid-template-columns: minmax(0, 1fr); }
+  .ctx-slider-row { gap: var(--space-2, 8px); }
 }
 
 .ctx-select {

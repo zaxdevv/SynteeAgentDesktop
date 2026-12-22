@@ -346,6 +346,24 @@ test('errors/stopped status and restart checkpoints are preserved; FK deletion d
   assert.equal(requestDB.getDelegationParent(crashed.chat_id), undefined)
 })
 
+test('startup recovery prunes terminal metadata by age while preserving pending requests', () => {
+  const f = fixture()
+  const old = Date.now() - settings.DELEGATED_REQUEST_RETENTION_MS - 1000
+  const child = chatDB.createChat()
+  requestDB.linkDelegatedChat(child.id, f.source.id, 'Retention test')
+  requestDB.saveDelegatedRequest({ requestId: 'old-done', chatId: child.id, sourceChatId: f.source.id, userMessageId: 'old-user-done',
+    status: 'done', task: 'old result', createdAt: old, updatedAt: old })
+  requestDB.saveDelegatedRequest({ requestId: 'old-running', chatId: child.id, sourceChatId: f.source.id, userMessageId: 'old-user-running',
+    status: 'running', task: 'pending row', createdAt: old, updatedAt: old })
+  service.shutdownDelegatedChats()
+  runtime.runStatusListeners.clear()
+  cache.delete(servicePath)
+  service = load(servicePath)
+  service.initializeDelegatedChats()
+  assert.equal(requestDB.getDelegatedRequest(child.id, 'old-done', f.source.id), undefined)
+  assert.equal(requestDB.getDelegatedRequest(child.id, 'old-running', f.source.id).status, 'interrupted')
+})
+
 test('failed startup returns error and retains failed request instead of waiting', async () => {
   const f = fixture()
   f.backend.send = async () => { throw new Error('Startup failed') }
@@ -354,6 +372,27 @@ test('failed startup returns error and retains failed request instead of waiting
   const list = await f.call({ action: 'list' })
   assert.equal(list.chats[0].status, 'error')
   assert.equal(list.chats[0].error, 'Startup failed')
+})
+
+test('startup retries known transient IPC failures without changing per-run identity', async () => {
+  const f = fixture()
+  const originalSend = f.backend.send
+  let attempts = 0
+  f.backend.send = async params => {
+    attempts++
+    if (attempts === 1) {
+      f.firstAttemptId = params.assistantMsgId
+      const error = new Error('temporary runner contention')
+      error.code = 'EBUSY'
+      throw error
+    }
+    return originalSend(params)
+  }
+  const reply = await f.call({ action: 'create', message: 'Retry once' })
+  assert.equal(attempts, 2)
+  assert.equal(reply.request_id, f.firstAttemptId)
+  assert.equal(f.sends.length, 1)
+  assert.equal(requestDB.getDelegatedRequest(reply.chat_id, reply.request_id, f.source.id).status, 'running')
 })
 
 test('full messages distinguish long tasks; retries survive a rename, completion and restart', async () => {

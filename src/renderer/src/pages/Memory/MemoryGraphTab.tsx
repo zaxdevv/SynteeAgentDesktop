@@ -165,7 +165,7 @@ function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: Me
     for (const n of graph.nodes) {
       if (n.label.toLowerCase().includes(q)) matches.add(n.id)
     }
-    return matches.size > 0 ? matches : null
+    return matches
   }, [searchQuery, graph])
 
   // ─── Actions ───────────────────────────────────────────────────────────────
@@ -232,6 +232,10 @@ function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: Me
     const node = graph?.nodes.find(n => n.id === id) ?? null
     setSelectedNode(node)
   }, [graph])
+
+  const handleSelectHub = useCallback((id: string) => {
+    handleSelectNode(id)
+  }, [handleSelectNode])
 
   // ─── Filter helpers ────────────────────────────────────────────────────────
 
@@ -363,10 +367,15 @@ function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: Me
               {stats.hubs.length > 0 && (
                 <div className="graph-stat-hubs">
                   {stats.hubs.slice(0, 3).map(h => (
-                    <span key={h.id} className="graph-hub-chip">
-                      {h.label.length > 14 ? h.label.slice(0, 12) + '…' : h.label}
-                      <span className="graph-hub-chip-degree">·{h.degree}</span>
-                    </span>
+                    <button
+                      key={h.id}
+                      className={`graph-hub-chip ${selectedNode?.id === h.id ? 'graph-hub-chip--active' : ''}`}
+                      onClick={() => handleSelectHub(h.id)}
+                      title={`Открыть узел «${h.label}» · ${h.degree} связей`}
+                    >
+                      <span className="graph-hub-chip-label">{h.label.length > 18 ? h.label.slice(0, 16) + '…' : h.label}</span>
+                      <span className="graph-hub-chip-degree">{h.degree}</span>
+                    </button>
                   ))}
                 </div>
               )}
@@ -555,19 +564,33 @@ function ProjectMemoryGraph({ selectedProjectId, onSelectProject, projects }: Me
         )}
       </AnimatePresence>
 
-      {error && <div className="memory-graph-error" role="alert">{error}</div>}
+      {error && (
+        <div className="memory-graph-error" role="alert">
+          <span><AppIcon name="alertTriangle" size="sm" tone="warning" /> {error}</span>
+          <button onClick={() => { void load() }}>Повторить</button>
+        </div>
+      )}
 
       {/* Content: canvas + side panel */}
       <div className="memory-graph-content">
         <div className="memory-graph-canvas-wrap">
-          <GraphCanvas
-            ref={canvasRef}
-            nodes={filteredData.nodes}
-            edges={filteredData.edges}
-            selectedNodeId={selectedNode?.id ?? null}
-            searchMatchIds={searchMatchIds}
-            onSelectNode={handleSelectNode}
-          />
+          {(filteredData.nodes.length === 0 || (searchQuery.trim() && searchMatchIds?.size === 0)) && !loading ? (
+            <div className="memory-graph-filter-empty" role="status">
+              <AppIcon name={graph?.nodes.length ? 'filter' : 'gitBranch'} size="lg" tone="muted" />
+              <strong>{searchQuery && searchMatchIds?.size === 0 ? 'По запросу ничего не найдено' : graph?.nodes.length ? 'Нет узлов с такими фильтрами' : 'Граф пока не содержит узлов'}</strong>
+              <p>{searchQuery && searchMatchIds?.size === 0 ? 'Попробуйте другое слово или проверьте написание.' : graph?.nodes.length ? 'Снимите часть ограничений или измените поисковый запрос.' : 'Обновите граф после появления новых записей или сводок проекта.'}</p>
+              {graph?.nodes.length ? <button onClick={() => { setFilterTypes(new Set()); setFilterEdgeTypes(new Set()); setMinWeight(0); setMinDegree(0); setSearchQuery('') }}>Сбросить фильтры</button> : null}
+            </div>
+          ) : (
+            <GraphCanvas
+              ref={canvasRef}
+              nodes={filteredData.nodes}
+              edges={filteredData.edges}
+              selectedNodeId={selectedNode?.id ?? null}
+              searchMatchIds={searchMatchIds}
+              onSelectNode={handleSelectNode}
+            />
+          )}
 
           {/* Legend overlay */}
           {graph && graph.nodes.length > 0 && (

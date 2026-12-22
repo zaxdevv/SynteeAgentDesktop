@@ -25,6 +25,8 @@ interface MemoryItem {
   content: string
   source: string
   confidence: number
+  /** Present on semantic search results; absent in the regular list. */
+  score?: number
   importance: number
   accessCount: number
   lastAccessedAt: number | null
@@ -147,6 +149,9 @@ export default function MemoryPage() {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [hasMore, setHasMore] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
+  const [listLoading, setListLoading] = useState(true)
+  const [listError, setListError] = useState<string | null>(null)
+  const [reindexState, setReindexState] = useState<'idle' | 'running' | 'failed'>('idle')
   const loadingRef = useRef(false)
 
   // Виртуализация списка — рендерим только видимые элементы
@@ -171,24 +176,34 @@ export default function MemoryPage() {
 
   // Сброс и загрузка первой страницы
   const load = useCallback(async () => {
-    if (searchMode === 'semantic' && search.trim()) {
-      const results = await (window.syntee as any).memory?.search({
-        query: search,
-        scope: filterScope || 'all',
-        kind: filterKind || undefined,
-        limit: 50,
-      }) || []
-      setItems(results)
+    setListLoading(true)
+    setListError(null)
+    try {
+      if (searchMode === 'semantic' && search.trim()) {
+        const results = await window.syntee.memory.search({
+          query: search,
+          scope: filterScope || 'all',
+          kind: filterKind || undefined,
+          limit: 50,
+        }) || []
+        setItems(results)
+        setHasMore(false)
+      } else {
+        const filter: Filter = { limit: PAGE_SIZE, offset: 0 }
+        if (filterScope) filter.scope = filterScope
+        if (filterKind) filter.kind = filterKind
+        if (filterCategory) filter.category = filterCategory
+        if (search) filter.search = search
+        const all = await window.syntee.memory.getAll(filter) || []
+        setItems(all)
+        setHasMore(all.length >= PAGE_SIZE)
+      }
+    } catch (error) {
+      setListError(error instanceof Error ? error.message : String(error))
+      setItems([])
       setHasMore(false)
-    } else {
-      const filter: Filter = { limit: PAGE_SIZE, offset: 0 }
-      if (filterScope) filter.scope = filterScope
-      if (filterKind) filter.kind = filterKind
-      if (filterCategory) filter.category = filterCategory
-      if (search) filter.search = search
-      const all = await (window.syntee as any).memory?.getAll(filter) || []
-      setItems(all)
-      setHasMore(all.length >= PAGE_SIZE)
+    } finally {
+      setListLoading(false)
     }
   }, [searchMode, search, filterScope, filterKind, filterCategory])
 
@@ -322,8 +337,15 @@ export default function MemoryPage() {
 
   const handleReindex = async () => {
     setShowOverflow(false)
-    const count = await (window.syntee as any).memory?.reindex()
-    addToast(`Переиндексировано ${count} записей`, 'success')
+    setReindexState('running')
+    try {
+      const count = await window.syntee.memory.reindex()
+      setReindexState('idle')
+      addToast(`Переиндексировано ${count} записей`, 'success')
+    } catch (error) {
+      setReindexState('failed')
+      addToast(`Не удалось обновить индекс: ${error instanceof Error ? error.message : String(error)}`, 'error')
+    }
   }
 
   const handleDeleteCategory = async (id: string) => {
@@ -345,6 +367,7 @@ export default function MemoryPage() {
 
   const shownCount = items.length
   const totalCount = stats?.total ?? items.length
+  const bestSemanticScore = Math.max(0, ...items.map(item => item.score ?? 0))
 
   return (
     <div className="memory-page">
@@ -638,18 +661,40 @@ export default function MemoryPage() {
       </div>
 
       {/* Список — виртуализированный */}
+      {searchMode === 'semantic' && search.trim() && (
+        <div className="memory-search-status" role="status">
+          <AppIcon name={listLoading ? 'refreshCw' : 'sparkles'} size="xs" tone="muted" animation={listLoading ? 'spin' : undefined} />
+          {listLoading ? 'Сопоставляем смысл…' : `${shownCount} наиболее близких совпадений`}
+        </div>
+      )}
+      {reindexState !== 'idle' && (
+        <div className={`memory-index-status memory-index-status--${reindexState}`} role="status">
+          <AppIcon name={reindexState === 'running' ? 'refreshCw' : 'alertTriangle'} size="xs" tone={reindexState === 'failed' ? 'warning' : 'muted'} animation={reindexState === 'running' ? 'spin' : undefined} />
+          {reindexState === 'running' ? 'Обновляем семантический индекс…' : 'Семантический индекс не обновлён. Повторите переиндексацию.'}
+        </div>
+      )}
+      {listError && <div className="memory-load-error" role="alert">Не удалось загрузить память: {listError}</div>}
       <div className="memory-list" ref={listRef}>
         {sortedItems.length === 0 ? (
           <div className="memory-empty">
-            <AppIcon name="brain" size="xl" tone="muted" />
+            <AppIcon name={listLoading ? 'refreshCw' : 'brain'} size="xl" tone="muted" animation={listLoading ? 'spin' : undefined} />
+            <strong>{listError ? 'Память временно недоступна' : listLoading ? 'Загружаем записи' : searchMode === 'semantic' && search ? 'Совпадений пока нет' : hasAnyFilter ? 'Записи не найдены' : 'Начните собирать полезную память'}</strong>
             <p>
-              {hasAnyFilter
-                ? 'Ничего не найдено по фильтрам.'
-                : searchMode === 'semantic' && search
-                  ? 'Ничего не найдено по смыслу. Попробуйте переформулировать.'
-                  : 'Память пуста. Syntee запоминает факты автоматически, или добавьте вручную.'}
+              {listError
+                ? 'Проверьте состояние хранилища и попробуйте снова.'
+                : listLoading
+                  ? 'Список появится сразу после ответа хранилища.'
+                  : hasAnyFilter
+                    ? 'Измените область или тип записи, либо сбросьте фильтры.'
+                    : searchMode === 'semantic' && search
+                      ? 'Переформулируйте запрос или проверьте другой scope.'
+                      : 'Добавьте важный факт вручную или продолжайте работу, чтобы Syntee сохранила контекст.'}
             </p>
-            {hasAnyFilter && (
+            {listError ? (
+              <motion.button className="memory-empty-reset" onClick={() => { void load() }} whileHover={whileHoverSm} whileTap={whileTapSm} transition={springHover}>
+                <AppIcon name="refreshCw" size="sm" /> Повторить
+              </motion.button>
+            ) : hasAnyFilter && (
               <motion.button
                 className="memory-empty-reset"
                 onClick={resetAllFilters}
@@ -748,10 +793,16 @@ export default function MemoryPage() {
                             {m.accessCount}
                           </span>
                         )}
-                        <span className="memory-meta-text">
+                        <span className="memory-meta-text memory-meta-text--source" title={`Источник: ${m.source}`}>
                           <AppIcon name="database" size="xs" tone="muted" />
-                          {m.source}
+                          {m.source || 'память'}
                         </span>
+                        {typeof m.score === 'number' && (
+                          <span className="memory-relevance" title="Сходство с запросом относительно самого близкого результата">
+                            <span className="memory-relevance-bar"><span style={{ width: `${bestSemanticScore > 0 ? Math.round((m.score / bestSemanticScore) * 100) : 0}%` }} /></span>
+                            {bestSemanticScore > 0 ? Math.round((m.score / bestSemanticScore) * 100) : 0}% от лучшего
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div className="memory-item-meta">

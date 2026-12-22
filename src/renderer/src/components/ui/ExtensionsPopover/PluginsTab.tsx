@@ -9,7 +9,7 @@
  * Данные — из extensions.store (loadPlugins через IPC plugins:getAll),
  * push-события plugins:changed / plugins:logs обновляют список в реалтайме.
  */
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -34,8 +34,33 @@ function pluginScopeLabel(scope: ExtensionScope): string {
 const STATUS_META: Record<PluginRuntime['status'], { label: string; color: string }> = {
   running: { label: 'запущен', color: 'var(--success, #4ade80)' },
   stopped: { label: 'остановлен', color: 'var(--text-muted, #94a3b8)' },
-  error: { label: 'ошибка', color: 'var(--danger, #f87171)' },
+  error: { label: 'ошибка запуска', color: 'var(--danger, #f87171)' },
   starting: { label: 'запуск…', color: 'var(--warning, #f59e0b)' },
+}
+
+function describePluginError(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message
+  if (typeof error === 'string' && error) return error
+  return 'Неизвестная ошибка. Откройте журнал плагина и повторите действие.'
+}
+
+function getPluginReadiness(p: PluginRuntime): { label: string; tone: 'ready' | 'off' | 'error' | 'pending'; detail: string } {
+  if (p.status === 'error') {
+    return { label: 'Не готов', tone: 'error', detail: p.error || 'Запуск завершился ошибкой. Откройте журнал или перезагрузите плагин.' }
+  }
+  if (!p.state.enabled) {
+    return { label: 'Выключен', tone: 'off', detail: 'Плагин не запускается и не использует заявленные права.' }
+  }
+  if (p.status === 'starting') {
+    return { label: 'Запускается', tone: 'pending', detail: 'Ожидается регистрация тулов и других вкладов.' }
+  }
+  if (p.deps && p.deps.required.length > 0 && !p.deps.installed) {
+    return { label: 'Нужны зависимости', tone: 'pending', detail: 'Установите зависимости перед запуском, чтобы плагин был готов.' }
+  }
+  if (p.status === 'running') {
+    return { label: 'Готов', tone: 'ready', detail: 'Плагин запущен и его вклады доступны приложению.' }
+  }
+  return { label: 'Ожидает запуска', tone: 'off', detail: 'Включите плагин, чтобы запустить его в изолированном процессе.' }
 }
 
 /** Фильтр списка плагинов. */
@@ -52,7 +77,50 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
   /** Модалка «Системный промпт»: previewSystemPrompt активного чата. */
   const [promptView, setPromptView] = useState<string | null>(null)
   const [promptLoading, setPromptLoading] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const consentDialogRef = useRef<HTMLDivElement>(null)
+  const promptDialogRef = useRef<HTMLDivElement>(null)
   const openPanel = usePluginPanelStore(s => s.openPanel)
+
+  useEffect(() => {
+    const dialog = pendingConsent ? consentDialogRef.current : promptView !== null ? promptDialogRef.current : null
+    if (!dialog) return
+    const focusable = dialog.querySelector<HTMLElement>('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')
+    focusable?.focus()
+  }, [pendingConsent, promptView])
+
+  useEffect(() => {
+    const dialog = pendingConsent ? consentDialogRef.current : promptView !== null ? promptDialogRef.current : null
+    if (!dialog) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        if (pendingConsent) setPendingConsent(null)
+        else setPromptView(null)
+        return
+      }
+      if (event.key !== 'Tab') return
+      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ))
+      if (focusable.length === 0) {
+        event.preventDefault()
+        dialog.focus()
+        return
+      }
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [pendingConsent, promptView])
 
   // Поиск: имя, id, описание, имена тулов и команд
   const q = search.trim().toLowerCase()
@@ -72,22 +140,24 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
 
   /** Открыть модалку с финальным system prompt активного чата. */
   const showSystemPrompt = async () => {
+    setActionError(null)
     setPromptLoading(true)
     try {
       const res = await window.syntee.chat.previewSystemPrompt() as { ok: boolean; prompt?: string; error?: string }
       if (!res.ok || res.prompt === undefined) {
-        window.alert(res.error || 'Не удалось собрать системный промпт')
+        setActionError(`Не удалось собрать системный промпт: ${res.error || 'неизвестная ошибка'}`)
         return
       }
       setPromptView(res.prompt)
     } catch (e) {
-      window.alert(`Не удалось собрать системный промпт: ${(e as Error).message}`)
+      setActionError(`Не удалось собрать системный промпт: ${describePluginError(e)}`)
     } finally {
       setPromptLoading(false)
     }
   }
 
   const toggleEnabled = async (p: PluginRuntime) => {
+    setActionError(null)
     // Первое включение плагина с правами → consent-диалог.
     if (!p.state.enabled && !p.state.consented && (p.manifest.permissions?.length ?? 0) > 0) {
       setPendingConsent(p)
@@ -98,7 +168,7 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
       await window.syntee.plugins.setState({ pluginId: p.id, enabled: !p.state.enabled })
       await useExtensionsStore.getState().loadPlugins(projectId)
     } catch (e) {
-      window.alert(`Не удалось ${p.state.enabled ? 'выключить' : 'включить'} плагин: ${(e as Error).message}`)
+      setActionError(`Не удалось ${p.state.enabled ? 'выключить' : 'включить'} «${p.manifest.name}»: ${describePluginError(e)}`)
     } finally {
       setBusy(null)
     }
@@ -109,13 +179,14 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
     const p = pendingConsent
     setPendingConsent(null)
     if (!p) return
+    setActionError(null)
     setBusy(p.id)
     try {
       await window.syntee.plugins.setState({ pluginId: p.id, consented: true })
       await window.syntee.plugins.setState({ pluginId: p.id, enabled: true })
       await useExtensionsStore.getState().loadPlugins(projectId)
     } catch (e) {
-      window.alert(`Не удалось включить плагин: ${(e as Error).message}`)
+      setActionError(`Не удалось включить «${p.manifest.name}»: ${describePluginError(e)}`)
     } finally {
       setBusy(null)
     }
@@ -127,10 +198,13 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
   }
 
   const reload = async (p: PluginRuntime) => {
+    setActionError(null)
     setBusy(p.id)
     try {
       await window.syntee.plugins.reload(p.id)
       await useExtensionsStore.getState().loadPlugins(projectId)
+    } catch (e) {
+      setActionError(`Не удалось перезагрузить «${p.manifest.name}»: ${describePluginError(e)}`)
     } finally {
       setBusy(null)
     }
@@ -138,11 +212,16 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
 
   /** Установка Python-зависимостей плагина (кнопка в карточке). */
   const installDeps = async (p: PluginRuntime) => {
+    setActionError(null)
     setBusy(`deps:${p.id}`)
     try {
       const res = await window.syntee.plugins.installDeps({ pluginId: p.id }) as { ok: boolean; error?: string }
-      if (!res.ok && res.error) window.alert(`Установка зависимостей не удалась:\n${res.error}`)
+      if (!res.ok) {
+        setActionError(`Установка зависимостей для «${p.manifest.name}» не удалась: ${res.error || 'неизвестная ошибка'}`)
+      }
       await useExtensionsStore.getState().loadPlugins(projectId)
+    } catch (e) {
+      setActionError(`Установка зависимостей для «${p.manifest.name}» не удалась: ${describePluginError(e)}`)
     } finally {
       setBusy(null)
     }
@@ -160,13 +239,16 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
   }
 
   const installFromFolder = async () => {
+    setActionError(null)
     setBusy('__install')
     try {
       const res = await window.syntee.plugins.installFromFolder() as { ok: boolean; canceled?: boolean; error?: string }
-      if (!res.ok && !res.canceled && res.error) {
-        window.alert(res.error)
+      if (!res.ok && !res.canceled) {
+        setActionError(`Установка плагина не удалась: ${res.error || 'неизвестная ошибка'}`)
       }
       await useExtensionsStore.getState().loadPlugins(projectId)
+    } catch (e) {
+      setActionError(`Установка плагина не удалась: ${describePluginError(e)}`)
     } finally {
       setBusy(null)
     }
@@ -174,6 +256,21 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
 
   return (
     <>
+      {actionError && (
+        <div className="plugins-tab-action-error" role="alert">
+          <AppIcon name="alertTriangle" size="sm" tone="danger" />
+          <span>{actionError}</span>
+          <button
+            className="plugins-tab-dismiss"
+            type="button"
+            onClick={() => setActionError(null)}
+            aria-label="Скрыть сообщение об ошибке"
+            title="Скрыть"
+          >
+            <AppIcon name="x" size="xs" />
+          </button>
+        </div>
+      )}
       <div className="ext-catalog-cta">
         <div className="ext-catalog-cta-actions">
           <button
@@ -234,6 +331,8 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
         const isOpen = expanded === p.id
         const enabled = p.state.enabled
         const status = STATUS_META[p.status]
+        const readiness = getPluginReadiness(p)
+        const permissions = p.manifest.permissions ?? []
         return (
           <div key={p.id} className={`ext-card${enabled ? ' ext-card--enabled' : ''}`}>
             <div className="ext-card-head">
@@ -277,7 +376,10 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
                   )}
                 </div>
                 {p.manifest.description && <div className="ext-card-desc">{p.manifest.description}</div>}
-                {p.error && <div className="plugin-error-line">{p.error}</div>}
+                <div className={`plugins-tab-readiness plugins-tab-readiness--${readiness.tone}`} role={readiness.tone === 'error' ? 'alert' : 'status'}>
+                  <span className="plugins-tab-readiness-label">{readiness.label}</span>
+                  <span className="plugins-tab-readiness-detail">{readiness.detail}</span>
+                </div>
                 {/* Возможности (что реально делает плагин) — краткая витрина. */}
                 {(() => {
                   const caps = pluginCapabilities(p.manifest.permissions ?? [])
@@ -321,17 +423,21 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
                 )}
               </div>
               <button
+                type="button"
                 className={`ext-toggle${enabled ? ' ext-toggle--on' : ''}`}
                 onClick={() => toggleEnabled(p)}
                 disabled={busy === p.id}
-                title={enabled ? 'Выключить' : 'Включить'}
-                aria-label={enabled ? 'Выключить' : 'Включить'}
+                title={`${enabled ? 'Выключить' : 'Включить'} ${p.manifest.name}`}
+                aria-label={`${enabled ? 'Выключить' : 'Включить'} ${p.manifest.name}`}
+                aria-pressed={enabled}
+                aria-busy={busy === p.id}
               />
             </div>
 
             <AnimatePresence initial={false}>
               {isOpen && (
                 <motion.div
+                  id={`plugins-tab-details-${p.id}`}
                   className="ext-card-details"
                   initial={{ height: 0, opacity: 0 }}
                   animate={{ height: 'auto', opacity: 1 }}
@@ -365,11 +471,11 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
                   </div>
 
                   {/* Права */}
-                  {p.manifest.permissions && p.manifest.permissions.length > 0 && (
+                  {permissions.length > 0 && (
                     <div className="ext-card-row ext-card-row--start">
                       <span className="ext-card-row-label">Права</span>
-                      <div className="plugin-perms">
-                        {p.manifest.permissions.map(perm => (
+                      <div className="plugin-perms" aria-label={`Права: ${permissions.map(perm => PERMISSION_LABELS[perm] ?? perm).join(', ')}`}>
+                        {permissions.map(perm => (
                           <span
                             key={perm}
                             className={`plugin-perm-badge plugin-perm-badge--${permSeverity(perm)}`}
@@ -493,7 +599,13 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
             </AnimatePresence>
 
             <div className="ext-actions">
-              <button className="ext-action-btn" onClick={() => setExpanded(isOpen ? null : p.id)}>
+              <button
+                type="button"
+                className="ext-action-btn"
+                onClick={() => setExpanded(isOpen ? null : p.id)}
+                aria-expanded={isOpen}
+                aria-controls={`plugins-tab-details-${p.id}`}
+              >
                 <AppIcon name={isOpen ? 'chevronUp' : 'chevronDown'} size="xs" />
                 {isOpen ? 'Свернуть' : 'Подробнее'}
               </button>
@@ -531,13 +643,18 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
             onMouseDown={e => { if (e.target === e.currentTarget) setPendingConsent(null) }}
           >
             <motion.div
+              ref={consentDialogRef}
               className="plugin-consent"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="plugins-tab-consent-title"
+              tabIndex={-1}
               initial={{ opacity: 0, y: 16, scale: 0.97 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 10, scale: 0.98 }}
               transition={{ type: 'spring', stiffness: 380, damping: 32 }}
             >
-              <div className="plugin-consent-title">
+              <div className="plugin-consent-title" id="plugins-tab-consent-title">
                 <AppIcon name="shieldAlert" size="md" tone="accent" />
                 Подтверждение прав плагина
               </div>
@@ -599,13 +716,18 @@ export default function PluginsTab({ projectId, projects }: { projectId?: string
             onMouseDown={e => { if (e.target === e.currentTarget) setPromptView(null) }}
           >
             <motion.div
+              ref={promptDialogRef}
               className="plugin-consent plugin-prompt-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="plugins-tab-prompt-title"
+              tabIndex={-1}
               initial={{ opacity: 0, y: 16, scale: 0.97 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 10, scale: 0.98 }}
               transition={{ type: 'spring', stiffness: 380, damping: 32 }}
             >
-              <div className="plugin-consent-title">
+              <div className="plugin-consent-title" id="plugins-tab-prompt-title">
                 <AppIcon name="fileText" size="md" tone="accent" />
                 Системный промпт (активный чат)
               </div>

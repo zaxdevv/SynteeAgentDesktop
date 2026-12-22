@@ -2,8 +2,9 @@ export type SettingsViewMode = 'simple' | 'detailed'
 export const SETTINGS_VIEW_MODE_KEY = 'settingsViewMode'
 
 // Статус моделей и диагностика нужны в подробном виде. Подключения и
-// автопроверка живут в разных вкладках и нужны в обоих режимах.
-const basicSections = new Set(['general', 'profile', 'appearance', 'ai', 'autoReview', 'security', 'voice', 'notifications', 'preferences'])
+// автопроверка живут в разных вкладках и нужны в обоих режимах. Раздел
+// мини-агентов остаётся доступен в простом режиме как путь к Persistence.
+const basicSections = new Set(['general', 'profile', 'appearance', 'ai', 'assistants', 'autoReview', 'security', 'voice', 'notifications', 'preferences'])
 
 export function resolveSettingsViewMode(value: unknown): SettingsViewMode {
   return value === 'detailed' ? 'detailed' : 'simple'

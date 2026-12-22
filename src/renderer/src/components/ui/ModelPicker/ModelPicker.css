@@ -6,9 +6,10 @@
 .model-picker-btn {
   width: 100%;
   min-width: 0;
+  min-height: 38px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   padding: 8px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -18,7 +19,7 @@
   font: inherit;
   font-size: 13px;
   text-align: left;
-  transition: border-color var(--transition), background var(--transition);
+  transition: border-color var(--transition-fast), background var(--transition-fast), box-shadow var(--transition-fast);
 }
 .model-picker-btn:hover,
 .model-picker-btn[aria-expanded="true"] {
@@ -27,7 +28,7 @@
 }
 .model-picker-btn:focus-visible,
 .model-menu :is(button, input):focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--ui-focus-ring, var(--accent));
   outline-offset: 2px;
 }
 .model-picker-label {
@@ -43,9 +44,12 @@
   z-index: 10000;
   display: flex;
   flex-direction: column;
+  width: min(396px, calc(100vw - 16px));
   min-width: 0;
   min-height: min(260px, calc(100vh - 16px));
-  overflow: auto;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: hidden;
   overscroll-behavior: contain;
   font: var(--font-size-sm)/1.35 var(--font-family);
   border: 1px solid var(--border-strong);
@@ -53,77 +57,100 @@
   background: var(--bg-primary);
   box-shadow: var(--shadow-lg);
   color: var(--text-primary);
+  isolation: isolate;
   backdrop-filter: blur(var(--glass-blur));
   -webkit-backdrop-filter: blur(var(--glass-blur));
 }
 .model-menu-top {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   flex: 0 0 auto;
-  padding: 7px 10px 0;
+  min-height: 42px;
+  padding: 7px 12px 0;
   border-bottom: 1px solid var(--border);
 }
 .model-menu-top button {
-  padding: 6px 10px 8px;
+  min-height: 35px;
+  padding: 6px 11px 8px;
   border: 0;
   border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   cursor: pointer;
   font: inherit;
   font-size: 12px;
+  font-weight: 600;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
 }
-.model-menu-top button[aria-pressed="true"],
-.model-menu-top button:hover {
+.model-menu-top button[aria-pressed="true"] {
   border-bottom-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--text-primary);
+}
+.model-menu-top button:hover {
+  background: var(--overlay-3);
   color: var(--text-primary);
 }
 .model-menu-top [role="status"] {
   margin-left: auto;
   padding: 0 4px 8px;
-  color: var(--text-muted);
-  font-size: 10px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
 }
 .model-menu-search {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   flex: 0 0 auto;
-  padding: 9px 10px;
-  border-bottom: 1px solid var(--border);
+  min-height: 46px;
+  margin: 10px 12px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  box-shadow: inset 0 1px 0 var(--overlay-2);
 }
-.model-menu-search > svg { color: var(--text-muted); flex-shrink: 0; }
+.model-menu-search:focus-within {
+  border-color: var(--border-strong);
+  box-shadow: 0 0 0 2px var(--accent-subtle), inset 0 1px 0 var(--overlay-2);
+}
+.model-menu-search > svg { color: var(--text-secondary); flex-shrink: 0; }
 .model-menu-search input {
   flex: 1;
   min-width: 0;
+  height: 44px;
   padding: 5px 0;
   border: 0;
   outline: 0;
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
 }
-.model-menu-search input::placeholder { color: var(--text-muted); }
+.model-menu-search input::placeholder { color: var(--text-secondary); }
 .model-menu-search button,
 .model-filter-toggle {
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  flex: 0 0 24px;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
 .model-menu-search button:hover,
-.model-filter-toggle:hover { background: var(--accent-subtle); color: var(--text-primary); }
+.model-filter-toggle:hover,
+.model-filter-toggle[aria-expanded="true"] { background: var(--accent-subtle); color: var(--text-primary); }
 .model-filter-toggle-dot {
   position: absolute;
   top: 3px;
@@ -138,8 +165,10 @@
   max-height: min(36vh, 172px);
   overflow-y: auto;
   overflow-wrap: anywhere;
+  scrollbar-gutter: stable;
 }
 .model-menu-scope span {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -148,77 +177,93 @@
 .model-menu-scope {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: calc(100% - 20px);
-  margin: 5px 10px 0;
-  padding: 4px 7px;
-  border: 0;
-  border-radius: 5px;
+  gap: 6px;
+  max-width: calc(100% - 24px);
+  margin: 2px 12px 8px;
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border));
+  border-radius: var(--radius-sm);
   background: var(--accent-subtle);
-  color: var(--text-secondary);
+  color: var(--text-primary);
   cursor: pointer;
   font: inherit;
-  font-size: 10px;
+  font-size: var(--font-size-xs);
+  text-align: left;
+}
+.model-menu-scope:hover {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+  background: var(--overlay-3);
 }
 .model-menu-notice {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 28px;
-  padding: 5px 10px;
+  gap: 9px;
+  min-height: 36px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--border);
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: var(--font-size-xs);
 }
 .model-menu-notice > span { flex: 1; min-width: 0; }
 .model-menu-notice button,
 .model-menu-empty button {
-  padding: 4px 8px;
+  min-height: 30px;
+  padding: 5px 10px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--bg-tertiary);
   color: var(--text-primary);
   cursor: pointer;
   font: inherit;
-  font-size: 10px;
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+}
+.model-menu-notice button:hover,
+.model-menu-empty button:hover {
+  border-color: var(--border-strong);
+  background: var(--overlay-3);
 }
 .model-menu-empty {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 10px;
   flex-direction: column;
-  min-height: 120px;
-  padding: 20px;
-  color: var(--text-muted);
-  font-size: 12px;
+  min-height: 132px;
+  padding: 24px 20px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
   text-align: center;
 }
 .model-menu-list {
   position: relative;
   flex: 1 1 auto;
-  min-height: 68px;
+  min-height: 88px;
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
+  scrollbar-color: var(--border-strong) transparent;
 }
 .model-menu-row {
   position: absolute;
   left: 0;
   right: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 34px;
+  grid-template-columns: minmax(0, 1fr) 40px;
   align-items: stretch;
-  border-left: 2px solid transparent;
-  transition: background var(--transition), border-color var(--transition);
+  border-left: 3px solid transparent;
+  transition: background var(--transition-fast), border-color var(--transition-fast), box-shadow var(--transition-fast);
 }
 .model-menu-row:hover,
 .model-menu-row[data-active="true"] { background: var(--overlay-3); }
 .model-menu-row[aria-selected="true"] {
   border-left-color: var(--accent);
   background: var(--accent-subtle);
+  box-shadow: inset 0 1px 0 var(--overlay-2), inset 0 -1px 0 var(--overlay-2);
 }
+.model-menu-row[aria-selected="true"] .model-menu-heading strong { color: var(--text-primary); }
 .model-menu-main,
 .model-menu-row > [role="gridcell"] { min-width: 0; }
 .model-menu-main > button {
@@ -226,9 +271,9 @@
   height: 100%;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
-  padding: 6px 8px;
+  padding: 8px 12px 8px 11px;
   border: 0;
   background: transparent;
   color: inherit;
@@ -239,69 +284,89 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
   overflow: hidden;
 }
 .model-menu-heading {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
+  min-height: 17px;
+  line-height: 1.25;
 }
 .model-menu-heading strong {
   min-width: 0;
   overflow: hidden;
   color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.25;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.model-menu-heading > svg { flex-shrink: 0; color: var(--text-muted); }
+.model-menu-heading > svg { flex-shrink: 0; color: var(--text-secondary); }
 .model-menu-heading small {
   flex-shrink: 0;
   color: var(--text-secondary);
-  font-size: 9px;
+  font-size: var(--font-size-xs);
+  line-height: 1.25;
 }
 .model-menu-subtitle,
 .model-menu-facts {
+  min-width: 0;
   overflow: hidden;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: var(--font-size-xs);
+  line-height: 1.25;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.model-menu-facts { color: var(--text-secondary); font-family: var(--font-family); }
-.model-menu-uptime { display: inline-flex; gap: 2px; height: 9px; align-items: stretch; margin-left: auto; }
+.model-menu-facts {
+  color: var(--text-primary);
+  font-family: var(--font-family);
+  font-size: var(--font-size-sm);
+  line-height: 1.3;
+}
+.model-menu-uptime { display: inline-flex; gap: 2px; height: 10px; align-items: stretch; margin-left: auto; }
 .model-menu-uptime i { width: 3px; border-radius: 1px; background: var(--text-secondary); }
+.model-menu-main > button > svg { flex: 0 0 auto; color: var(--text-secondary); }
+.model-menu-row[aria-selected="true"] .model-menu-main > button > svg { color: var(--accent); }
 .model-menu-pin {
   width: 100%;
   height: 100%;
+  min-width: 40px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 0;
+  border-radius: 8px;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
 .model-menu-pin:hover,
 .model-menu-pin[aria-pressed="true"] { background: var(--overlay-4); color: var(--text-primary); }
-.model-menu-pin[aria-pressed="true"] { color: var(--accent); }
+.model-menu-pin[aria-pressed="true"] {
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
 .model-menu-pin:disabled { cursor: wait; opacity: 0.45; }
 .model-menu-hint {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px 12px;
   flex: 0 0 auto;
-  padding: 6px 10px;
+  padding: 9px 12px;
   border-top: 1px solid var(--border);
-  color: var(--text-muted);
-  font-size: 9px;
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
 }
-.model-menu :is(.model-menu-facts, .model-menu-subtitle, .model-menu-hint, .model-menu-notice,
+.model-menu :is(.model-menu-subtitle, .model-menu-hint, .model-menu-notice,
   .model-menu-scope, .model-menu-empty button, .model-menu-notice button, .model-menu-heading small,
   .model-menu-top [role="status"]) {
   color: var(--text-secondary);
@@ -331,5 +396,14 @@
   .model-menu-hint { gap: 3px 8px; padding-block: 3px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .model-menu-row, .model-picker-btn { transition: none; }
+  .model-menu-top button, .model-menu-search button, .model-menu-row, .model-menu-pin, .model-picker-btn { transition: none; }
+}
+@media (forced-colors: active) {
+  .model-picker-btn:focus-visible,
+  .model-menu :is(button, input):focus-visible {
+    outline-color: Highlight;
+  }
+  .model-menu-row[aria-selected="true"] { border-left-color: Highlight; }
+  .model-menu-row[data-active="true"] { outline-color: Highlight; }
+  .model-menu-pin[aria-pressed="true"] { color: Highlight; }
 }

@@ -1,21 +1,22 @@
 .usercard {
   flex-shrink: 0;
-  border-top: none;
-  padding: 4px 8px 8px;
-  background: transparent;
+  border-top: 1px solid var(--workspace-edge, var(--border));
+  padding: 10px 10px 12px;
+  background: color-mix(in srgb, var(--workspace-lens, var(--bg-secondary)) 72%, transparent);
   position: relative;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
 }
 
 .usercard-btn {
   flex: 1;
   min-width: 0;
+  min-height: 40px;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 6px;
+  padding: 6px 8px;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -28,10 +29,17 @@
 .usercard-btn:hover {
   background: var(--overlay-3);
 }
+.usercard-btn:focus-visible,
+.usercard-quick:focus-visible,
+.usercard-signin:focus-visible,
+.usercard-panel-action:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 75%, transparent);
+  outline-offset: 2px;
+}
 
 .usercard-quick {
-  width: 28px;
-  height: 28px;
+  width: 36px;
+  height: 36px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -74,10 +82,11 @@
 /* Гостевая карточка */
 .usercard-signin {
   width: 100%;
+  min-height: 44px;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 6px 8px;
+  padding: 8px 10px;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -108,8 +117,8 @@
 .usercard-panel {
   display: flex;
   flex-direction: column;
-  padding: 8px;
-  gap: 6px;
+  padding: 10px;
+  gap: 8px;
   background: color-mix(in srgb, var(--bg-primary) 88%, transparent);
   backdrop-filter: blur(24px) saturate(var(--glass-saturate, 1.4));
   -webkit-backdrop-filter: blur(24px) saturate(var(--glass-saturate, 1.4));
@@ -274,10 +283,11 @@
 
 .usercard-panel-action {
   width: 100%;
+  min-height: 38px;
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 7px 8px;
+  padding: 8px 10px;
   border: none;
   border-radius: 8px;
   background: transparent;

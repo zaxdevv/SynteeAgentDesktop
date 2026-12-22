@@ -7,7 +7,7 @@
  */
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { createPortal } from 'react-dom'
-import { AnimatePresence, motion } from 'framer-motion'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import AppIcon from '../AppIcon/AppIcon'
 import GlassCapsule from '../GlassCapsule/GlassCapsule'
 import IconButton from '../IconButton/IconButton'
@@ -37,6 +37,7 @@ function shellIconLabel(shell: string): string {
 }
 
 export default function BottomDock() {
+  const reduceMotion = useReducedMotion()
   const dockOpen = useTerminalStore(s => s.dockOpen)
   const dockHeight = useTerminalStore(s => s.dockHeight)
   const activeSessionId = useTerminalStore(s => s.activeSessionId)
@@ -133,10 +134,10 @@ export default function BottomDock() {
             ref={dockRef}
             className="bottom-dock"
             style={{ height: dockHeight }}
-            initial={{ height: 0, opacity: 0 }}
+            initial={reduceMotion ? false : { height: 0, opacity: 0 }}
             animate={{ height: dockHeight, opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ type: 'spring', stiffness: 500, damping: 40 }}
+            exit={reduceMotion ? undefined : { height: 0, opacity: 0 }}
+            transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 500, damping: 40, mass: 0.8 }}
           >
             <div className="bottom-dock__resize-bar" onMouseDown={handleDragStart} />
 
@@ -147,8 +148,8 @@ export default function BottomDock() {
                     key={s.id}
                     className={`bottom-dock__tab ${s.id === activeSessionId ? 'bottom-dock__tab--active' : ''} ${aiBusySessionIds.has(s.id) ? 'bottom-dock__tab--ai-busy' : ''} ${s.dead ? 'bottom-dock__tab--dead' : ''}`}
                     onClick={() => switchSession(s.id)}
-                    whileHover={whileHoverListItem}
-                    whileTap={whileTapListItem}
+                    whileHover={reduceMotion ? undefined : whileHoverListItem}
+                    whileTap={reduceMotion ? undefined : whileTapListItem}
                     transition={springHover}
                   >
                     {s.id === activeSessionId && <GlassCapsule layoutId="dock-active-terminal" />}
@@ -172,8 +173,8 @@ export default function BottomDock() {
                       setPickerPos({ x: r.left, y: r.bottom + 4 })
                     }}
                     title="Новая сессия"
-                    whileHover={whileHoverTiny}
-                    whileTap={whileTapTiny}
+                    whileHover={reduceMotion ? undefined : whileHoverTiny}
+                    whileTap={reduceMotion ? undefined : whileTapTiny}
                     transition={springHover}
                   >
                     <AppIcon name="plus" size="xs" />
@@ -209,14 +210,14 @@ export default function BottomDock() {
               ref={pickerRef}
               className="bottom-dock__shell-picker"
               style={{ position: 'fixed', left: pickerPos.x, top: pickerPos.y, zIndex: 9999 }}
-              initial={{ opacity: 0, scale: 0.95, y: -6 }}
+              initial={reduceMotion ? false : { opacity: 0, scale: 0.97, y: -3 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: -4 }}
-              transition={{ type: 'spring', stiffness: 500, damping: 32 }}
+              exit={reduceMotion ? undefined : { opacity: 0, scale: 0.985, y: -2 }}
+              transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 500, damping: 36, mass: 0.78 }}
             >
               {shells.length === 0 && <div className="bottom-dock__shell-empty">Shells не найдены</div>}
               {shells.map(sh => (
-                <motion.button key={sh.type + sh.label} className="bottom-dock__shell-item" onClick={() => handleCreate(sh.type)} whileHover={whileHoverListItem} whileTap={whileTapListItem} transition={springHover}>
+                <motion.button key={sh.type + sh.label} className="bottom-dock__shell-item" onClick={() => handleCreate(sh.type)} whileHover={reduceMotion ? undefined : whileHoverListItem} whileTap={reduceMotion ? undefined : whileTapListItem} transition={springHover}>
                   <AppIcon name="terminal" size="xs" />
                   <span>{sh.label}</span>
                 </motion.button>

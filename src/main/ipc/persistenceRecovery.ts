@@ -1,25 +1,47 @@
-import { join } from 'path'
+import { join, resolve } from 'path'
 import { getChatGoal, getChatModes, getChatWorkdirContext, getDB, getMessagesPage } from '../../core/db'
 import { FilePersistenceCheckpointStore, persistenceResumeIssue, persistenceTaskFingerprint } from '../../core/agent/persistenceMode'
 import type { PersistenceCheckpointStatus, PersistenceModeSettings } from '../../shared/assistants'
 import type { Message } from '../../shared/types'
 import { activeRunMeta, activeRuns, chatQueues, compactRuns } from './chatShared'
 
-export function persistenceChatBusy(chatId: string): boolean {
-  return activeRuns.has(chatId) || activeRunMeta.has(chatId) || compactRuns.has(chatId) || !!chatQueues.get(chatId)?.length
+const persistenceRecoveryReservations = new Set<string>()
+
+export function persistenceChatBusy(chatId: string, includeRecoveryReservation = true): boolean {
+  return (includeRecoveryReservation && persistenceRecoveryReservations.has(chatId))
+    || activeRuns.has(chatId) || activeRunMeta.has(chatId) || compactRuns.has(chatId) || !!chatQueues.get(chatId)?.length
+}
+
+export function reservePersistenceRecovery(chatId: string): boolean {
+  if (persistenceRecoveryReservations.has(chatId)) return false
+  persistenceRecoveryReservations.add(chatId)
+  return true
+}
+
+export function releasePersistenceRecovery(chatId: string): void {
+  persistenceRecoveryReservations.delete(chatId)
 }
 
 function latestUserMessage(chatId: string): Message | undefined {
   const messages = getMessagesPage(chatId, 12).messages
+  let latest: Message | undefined
+  let latestIndex = -1
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]
     if (message.role === 'user') {
       if (message.chatId !== chatId || message.hiddenFromContext || message.attachments?.length
         || message.replyTo?.length || message.slashCommand) return undefined
-      return message
+      latest = message
+      latestIndex = index
+      break
     }
   }
-  return undefined
+  if (!latest) return undefined
+  // A hold-Enter steer changes the in-flight task without creating another user row.
+  // Its content is not part of the durable task fingerprint, so never resume that task.
+  if (messages.slice(latestIndex + 1).some(message => message.role === 'assistant'
+    && Array.isArray(message.toolSteps) && message.toolSteps.some(step => step?.type === 'steer'))) return undefined
+  return latest
 }
 
 function recoveryModeIssue(chatId: string, workdir: string | undefined): string | null {
@@ -31,7 +53,12 @@ function recoveryModeIssue(chatId: string, workdir: string | undefined): string 
     || modes.imageMode || goal?.status === 'running' || goal?.status === 'paused') {
     return 'Возобновление доступно только в обычном режиме агента.'
   }
-  return getChatWorkdirContext(chatId).workdir === workdir ? null
+  const currentWorkdir = getChatWorkdirContext(chatId).workdir
+  const normalizeWorkdir = (value: string | undefined): string | undefined => {
+    if (!value) return undefined
+    try { return resolve(value).toLowerCase().replace(/[\\/]+$/, '') } catch { return value.toLowerCase().replace(/[\\/]+$/, '') }
+  }
+  return normalizeWorkdir(currentWorkdir) === normalizeWorkdir(workdir) ? null
     : 'Рабочая папка изменилась. Проверьте состояние вручную.'
 }
 
@@ -57,7 +84,9 @@ export async function assertPersistenceTaskCurrent(
 }
 
 /** The renderer cannot supply task content or choose an old generation. */
-export async function getPersistenceRecovery(userData: string, chatId: string, settings?: PersistenceModeSettings) {
+export async function getPersistenceRecovery(
+  userData: string, chatId: string, settings?: PersistenceModeSettings, ignoreRecoveryReservation = false,
+) {
   const latest = latestUserMessage(chatId)
   if (!latest) return null
   const storage = new FilePersistenceCheckpointStore(join(userData, 'persistence-checkpoints'), latest.id)
@@ -66,7 +95,7 @@ export async function getPersistenceRecovery(userData: string, chatId: string, s
   const current = latestUserMessage(chatId)
   if (!checkpoint || !current || current.id !== checkpoint.taskGeneration
     || persistenceTaskFingerprint(current.content) !== checkpoint.taskFingerprint) return null
-  const reason = persistenceChatBusy(chatId) ? 'В чате уже идёт работа.'
+  const reason = persistenceChatBusy(chatId, !ignoreRecoveryReservation) ? 'В чате уже идёт работа.'
     : recoveryModeIssue(chatId, checkpoint.workdir) ?? (storage.resumeClaimed(chatId)
       ? 'Попытка возобновления уже использована.' : persistenceResumeIssue(checkpoint, settings))
   const info: PersistenceCheckpointStatus = {

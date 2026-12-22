@@ -10,7 +10,7 @@ import AppIcon from '../AppIcon/AppIcon'
 import BrandAvatar from '../BrandAvatar/BrandAvatar'
 import ModelFilterBar, { CAP_NAMES } from '../ModelFilterBar/ModelFilterBar'
 import {
-  indexChoices, modelFacts, modelName, nextIndex, orderChoices, searchChoices, visibleRange,
+  indexChoices, modelFacts, modelName, nextIndex, orderChoices, providerCategoryLabel, searchChoices, visibleRange,
   type Choice, type Filters, type PickerCatalog,
 } from './modelChoices'
 
@@ -52,7 +52,7 @@ function Notice({ text, retry }: { text: string; retry?: () => void }) {
 
 const STATUS = { operational: 'Работает', degraded: 'Есть перебои', down: 'Недоступна', unknown: '' }
 
-function ChoiceText({ row, recent }: { row: Choice; recent: boolean }) {
+function ChoiceText({ row, recent, pinned }: { row: Choice; recent: boolean; pinned: boolean }) {
   const { provider } = row
   const model = row.kind === 'model' ? row.model : undefined
   const hosted = model?.providerId === GATEWAY_PROVIDER_ID
@@ -60,16 +60,21 @@ function ChoiceText({ row, recent }: { row: Choice; recent: boolean }) {
   const buckets = useGatewayModelsStore(s => hosted ? s.modelStatusBuckets.find(b => b.model === model.id)?.buckets : undefined)
   const title = model ? modelName(model) : provider.name || provider.id
   const source = provider.name && provider.name !== provider.id ? `${provider.name} (${provider.id})` : provider.id
-  const subtitle = row.kind === 'model' ? `${source} · ${row.model.id}` : `${provider.id} · Моделей: ${row.count}`
+  const category = providerCategoryLabel(provider)
+  const subtitle = row.kind === 'model'
+    ? `${source} · ${row.model.id}`
+    : `${category} · ${provider.id} · ${row.count} ${row.count === 1 ? 'модель' : 'моделей'}`
   const facts = model ? modelFacts(model) : []
   const caps = model?.capabilities.filter(cap => matchesCaps(model, [cap])).map(cap => CAP_NAMES[cap]).filter(Boolean) ?? []
   const health = STATUS[normalizeStatus(status)]
-  const description = [title, subtitle, health, ...facts, caps.join(', '), model?.description].filter(Boolean).join('\n')
+  const description = [title, subtitle, recent && 'Недавно использовалась', pinned && 'В избранном', health, ...facts, caps.join(', '), model?.description].filter(Boolean).join('\n')
   return (
     <span className="model-menu-content" title={description}>
       <span className="model-menu-heading">
         <strong>{title}</strong>
-        {recent && <span title="Недавно использовалась"><AppIcon name="clock" size="xs" /></span>}
+        {model && <small>{category}</small>}
+        {pinned && <span role="img" aria-label="В избранном" title="В избранном"><AppIcon name="pin" size="xs" /></span>}
+        {recent && <span role="img" aria-label="Недавно использовалась" title="Недавно использовалась"><AppIcon name="clock" size="xs" /></span>}
         {health && <small>{health}</small>}
         {buckets?.some(b => b.requests > 0) && <span className="model-menu-uptime" aria-label="Успешные запросы по часам">
           {buckets.slice(-12).map(b => <i key={b.timestamp} title={b.requests > 0 ? `${b.success} из ${b.requests}` : 'Нет запросов'}
@@ -296,14 +301,14 @@ export default function ModelMenu({ id, anchor, chat, catalog, current, missing,
             const pinned = model ? models.keys.has(row.key) : providers.keys.has(provider.id)
             const action = `${pinned ? 'Открепить' : 'Закрепить'} ${model ? 'модель' : 'провайдера'}`
             const ready = (model ? models : providers).state === 'ready'
-            const isRecent = !!model && !pinned && recent.some(r => r.modelId === model.id && r.providerId === provider.id)
+            const isRecent = !!model && recent.some(r => r.modelId === model.id && r.providerId === provider.id)
             return <div key={row.key} className="model-menu-row" role="row" aria-rowindex={index + 1}
               data-active={active === index} aria-selected={selected} style={{ height: rowHeight, top: index * rowHeight }}>
               <div role="gridcell" id={`${id}-${index}`} className="model-menu-main">
                 <button type="button" tabIndex={-1} onClick={() => choose(row)}>
                   <BrandAvatar logo={getBrandLogo(provider.type, model?.id ?? '', model?.name ?? '', provider.iconUrl)}
                     size={18} fallbackColor={getProviderColor(provider.id)} />
-                  <ChoiceText row={row} recent={isRecent} />
+                  <ChoiceText row={row} recent={isRecent} pinned={pinned} />
                   {selected && <AppIcon name="check" size="sm" />}
                   {!model && <AppIcon name="chevronRight" size="xs" />}
                 </button>

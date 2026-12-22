@@ -16,6 +16,7 @@
  * и выбора scope). Может быть undefined.
  */
 import { useState, useEffect, useRef } from 'react'
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { v4 as uuid } from 'uuid'
 import { copyToClipboard } from '@renderer/utils/clipboard'
@@ -67,12 +68,34 @@ function SearchProgress({
   onCancel?: () => void
 }): JSX.Element {
   return (
-    <div className="ext-search-progress">
+    <div className="ext-search-progress" role="status" aria-live="polite">
       <AppIcon name="loader" size="sm" tone="muted" animation="spin" />
       <span className="ext-search-progress-text">{label}… {elapsed}с</span>
       {onCancel && (
         <button className="ext-search-progress-cancel" onClick={onCancel}>Отмена</button>
       )}
+    </div>
+  )
+}
+
+function ExtensionLoadingState({ label }: { label: string }): JSX.Element {
+  return (
+    <div className="ext-loading-state" role="status" aria-live="polite" aria-busy="true">
+      <div className="ext-loading-state-label">
+        <AppIcon name="loader" size="sm" tone="muted" animation="spin" />
+        <span>{label}</span>
+      </div>
+      <div className="ext-loading-skeletons" aria-hidden="true">
+        {[0, 1, 2].map(index => (
+          <div className="ext-skeleton-card" key={index}>
+            <div className="ext-skeleton-avatar" />
+            <div className="ext-skeleton-body">
+              <div className="ext-skeleton-line ext-skeleton-name" />
+              <div className="ext-skeleton-line ext-skeleton-desc" />
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   )
 }
@@ -105,10 +128,13 @@ export default function ExtensionsPopover({ open, projectId, onClose, onInstalle
   const [tab, setTab] = useState<Tab>('skills')
   const [pendingInstall, setPendingInstall] = useState<PendingInstall | null>(null)
   const [projects, setProjects] = useState<Project[]>([])
+  const tabRefs = useRef<Partial<Record<Tab, HTMLButtonElement | null>>>({})
 
   const skills = useExtensionsStore(s => s.skills)
   const mcpServers = useExtensionsStore(s => s.mcpServers)
+  const mcpLoading = useExtensionsStore(s => s.mcpLoading)
   const plugins = useExtensionsStore(s => s.plugins)
+  const pluginsLoading = useExtensionsStore(s => s.pluginsLoading)
   const loadSkills = useExtensionsStore(s => s.loadSkills)
   const loadMcpServers = useExtensionsStore(s => s.loadMcpServers)
   const loadPlugins = useExtensionsStore(s => s.loadPlugins)
@@ -129,7 +155,7 @@ export default function ExtensionsPopover({ open, projectId, onClose, onInstalle
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { onClose(); return }
       if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
-        const input = document.querySelector<HTMLInputElement>('.ext-modal .ext-installed-search-wrap input')
+        const input = document.querySelector<HTMLInputElement>('.ext-modal input[placeholder^="Поиск"]')
         if (input) {
           e.preventDefault()
           input.focus()
@@ -140,6 +166,17 @@ export default function ExtensionsPopover({ open, projectId, onClose, onInstalle
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [open, pendingInstall, onClose])
+
+  const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+    event.preventDefault()
+    const tabs: Tab[] = ['mcp', 'skills', 'plugins']
+    const current = tabs.indexOf(tab)
+    const next = event.key === 'ArrowRight' ? (current + 1) % tabs.length : (current + tabs.length - 1) % tabs.length
+    const nextTab = tabs[next]
+    setTab(nextTab)
+    tabRefs.current[nextTab]?.focus()
+  }
 
   const enabledSkills = skills.filter(s => s.state.enabled).length
   const enabledMcp = mcpServers.filter(s => s.enabled).length
@@ -193,43 +230,72 @@ export default function ExtensionsPopover({ open, projectId, onClose, onInstalle
               </button>
             </div>
 
-            <div className="ext-tabs">
+            <div className="ext-tabs" role="tablist" aria-label="Тип расширения">
               <button
+                ref={element => { tabRefs.current.mcp = element }}
+                role="tab"
+                id="extensions-tab-mcp"
+                aria-controls="extensions-panel"
+                aria-selected={tab === 'mcp'}
+                tabIndex={tab === 'mcp' ? 0 : -1}
                 className={`ext-tab${tab === 'mcp' ? ' ext-tab--active' : ''}`}
                 onClick={() => setTab('mcp')}
+                onKeyDown={handleTabKeyDown}
               >
                 <AppIcon name="server" size="sm" />
-                MCP-серверы
+                <span className="ext-tab-label">MCP-серверы</span>
                 <span className="ext-tab-count">{enabledMcp}</span>
               </button>
               <button
+                ref={element => { tabRefs.current.skills = element }}
+                role="tab"
+                id="extensions-tab-skills"
+                aria-controls="extensions-panel"
+                aria-selected={tab === 'skills'}
+                tabIndex={tab === 'skills' ? 0 : -1}
                 className={`ext-tab${tab === 'skills' ? ' ext-tab--active' : ''}`}
                 onClick={() => setTab('skills')}
+                onKeyDown={handleTabKeyDown}
               >
                 <AppIcon name="puzzle" size="sm" />
-                Skills
+                <span className="ext-tab-label">Skills</span>
                 <span className="ext-tab-count">{enabledSkills}</span>
               </button>
               <button
+                ref={element => { tabRefs.current.plugins = element }}
+                role="tab"
+                id="extensions-tab-plugins"
+                aria-controls="extensions-panel"
+                aria-selected={tab === 'plugins'}
+                tabIndex={tab === 'plugins' ? 0 : -1}
                 className={`ext-tab${tab === 'plugins' ? ' ext-tab--active' : ''}`}
                 onClick={() => setTab('plugins')}
+                onKeyDown={handleTabKeyDown}
               >
                 <AppIcon name="layers" size="sm" />
-                Плагины
+                <span className="ext-tab-label">Плагины</span>
                 <span className="ext-tab-count">{enabledPlugins}</span>
               </button>
             </div>
 
-            <div className="ext-body">
+            <div
+              id="extensions-panel"
+              role="tabpanel"
+              aria-labelledby={`extensions-tab-${tab}`}
+              className="ext-body"
+            >
               {tab === 'skills' ? (
                 <SkillsTab projectId={projectId} projects={projects} onInstallRequest={skill => setPendingInstall({ kind: 'skill', skill })} onInstalled={handleInstalled} />
               ) : tab === 'plugins' ? (
-                <PluginsTab projectId={projectId} projects={projects} />
+                pluginsLoading && plugins.length === 0
+                  ? <ExtensionLoadingState label="Загружаем плагины…" />
+                  : <PluginsTab projectId={projectId} projects={projects} />
               ) : (
                 <McpTab
                   projectId={projectId}
                   projects={projects}
                   servers={mcpServers}
+                  loading={mcpLoading}
                   onInstallRequest={(server, choice) => setPendingInstall({ kind: 'mcp', server, choice })}
                   onInstalled={handleInstalled}
                 />
@@ -312,14 +378,17 @@ function SkillsTab({ projectId, projects, onInstallRequest, onInstalled }: { pro
   void onInstalled
   const view = useExtensionsStore(s => s.skillsCatalogView)
   const setView = useExtensionsStore(s => s.setSkillsCatalogView)
-
+  const skills = useExtensionsStore(s => s.skills)
+  const skillsLoading = useExtensionsStore(s => s.skillsLoading)
   if (view === 'catalog') {
     return <SkillsCatalog onBack={() => setView('installed')} onInstallRequest={onInstallRequest} />
   }
   if (view === 'detail') {
     return <SkillsDetail onBack={() => setView('catalog')} onInstallRequest={onInstallRequest} />
   }
-  return <SkillsInstalledList projectId={projectId} projects={projects} onBrowseCatalog={() => setView('catalog')} />
+  return skillsLoading && skills.length === 0
+    ? <ExtensionLoadingState label="Загружаем Skills…" />
+    : <SkillsInstalledList projectId={projectId} projects={projects} onBrowseCatalog={() => setView('catalog')} />
 }
 
 // ── MCP tab ─────────────────────────────────────────────────────────────────
@@ -334,10 +403,12 @@ function McpTab({
   servers,
   onInstallRequest,
   onInstalled,
+  loading,
 }: {
   projectId?: string
   projects: Project[]
   servers: McpServerRuntime[]
+  loading: boolean
   onInstallRequest: (server: MarketplaceMcpServer, choice: McpInstallChoice) => void
   onInstalled?: (chatId: string, projectId: string | undefined, userMsg: Message) => void
 }): JSX.Element {
@@ -350,13 +421,13 @@ function McpTab({
   if (view === 'detail') {
     return <McpDetail onBack={() => setView('catalog')} onInstallRequest={onInstallRequest} />
   }
-  return <McpInstalledList servers={servers} projects={projects} projectId={projectId} onBrowseCatalog={() => setView('catalog')} />
+  return <McpInstalledList servers={servers} projects={projects} projectId={projectId} loading={loading} onBrowseCatalog={() => setView('catalog')} />
 }
 
 /** Фильтр списка MCP-серверов. */
 type McpFilter = 'all' | 'enabled' | 'disabled' | 'error'
 
-function McpInstalledList({ servers, projects, projectId, onBrowseCatalog }: { servers: McpServerRuntime[]; projects: Project[]; projectId?: string; onBrowseCatalog: () => void }) {
+function McpInstalledList({ servers, projects, projectId, loading, onBrowseCatalog }: { servers: McpServerRuntime[]; projects: Project[]; projectId?: string; loading: boolean; onBrowseCatalog: () => void }) {
   const [showForm, setShowForm] = useState(false)
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<McpFilter>('all')
@@ -451,22 +522,27 @@ function McpInstalledList({ servers, projects, projectId, onBrowseCatalog }: { s
           Добавить из каталога
         </button>
       </div>
-      {servers.length === 0 && !showForm && (
+      {loading && servers.length === 0 && !showForm ? (
+        <ExtensionLoadingState label="Загружаем MCP-серверы…" />
+      ) : servers.length === 0 && !showForm ? (
         <div className="ext-empty">
           <div className="ext-empty-icon"><AppIcon name="server" size="xl" tone="muted" /></div>
           <div>
-            MCP-серверы не настроены.<br />
-            Добавьте сервер через .mcp.json в проекте,<br />
-            вручную кнопкой ниже, либо найдите в каталоге.
+            <strong>Нет настроенных MCP-серверов</strong>
+            <span className="ext-empty-copy">Добавьте сервер из каталога, через .mcp.json в проекте или вручную.</span>
           </div>
-          <div className="ext-empty-action">
+          <div className="ext-empty-actions">
             <button className="ext-action-btn ext-action-btn--primary" onClick={onBrowseCatalog}>
               <AppIcon name="search" size="xs" />
               Открыть каталог
             </button>
+            <button className="ext-action-btn" onClick={() => setShowForm(true)}>
+              <AppIcon name="plus" size="xs" />
+              Добавить вручную
+            </button>
           </div>
         </div>
-      )}
+      ) : null}
       {servers.length > 0 && (
         <ExtListToolbar
           search={search}
@@ -483,7 +559,16 @@ function McpInstalledList({ servers, projects, projectId, onBrowseCatalog }: { s
         />
       )}
       {servers.length > 0 && filteredServers.length === 0 && (q !== '' || filter !== 'all') && (
-        <div className="ext-empty">Ничего не найдено по запросу «{search}»</div>
+        <div className="ext-empty ext-empty--compact" role="status">
+          <AppIcon name="search" size="lg" tone="muted" />
+          <div>
+            <strong>Ничего не найдено</strong>
+            <span className="ext-empty-copy">Для «{search || 'текущего фильтра'}» нет MCP-серверов.</span>
+          </div>
+          <button className="ext-action-btn" onClick={() => { setSearch(''); setFilter('all') }}>
+            Сбросить поиск и фильтр
+          </button>
+        </div>
       )}
       {renderGroup('Глобальные', globalServers)}
       {Array.from(byProject.entries()).map(([pid, group]) =>
@@ -506,10 +591,10 @@ function McpInstalledList({ servers, projects, projectId, onBrowseCatalog }: { s
 /** Текстовая подпись статуса подключения MCP для UI. */
 export function mcpStatusLabel(status: McpServerRuntime['status']): string {
   switch (status) {
-    case 'connected': return 'Подключено'
-    case 'connecting': return 'Подключение…'
-    case 'error': return 'Ошибка'
-    case 'disconnected': return 'Отключено'
+    case 'connected': return 'Подключён'
+    case 'connecting': return 'Подключается…'
+    case 'error': return 'Ошибка подключения'
+    case 'disconnected': return 'Отключён'
   }
 }
 
@@ -614,6 +699,7 @@ function McpToolTimeoutField({ server, projectId }: { server: McpServerRuntime; 
 function McpServerCard({ server, projects, projectId }: { server: McpServerRuntime; projects: Project[]; projectId?: string }): JSX.Element {
   const [expanded, setExpanded] = useState(false)
   const [approvalBusy, setApprovalBusy] = useState(false)
+  const [reconnecting, setReconnecting] = useState(false)
   const [showError, setShowError] = useState(false)
   // null = авто (показывать журнал при ошибке), true = принудительно открыть,
   // false = принудительно закрыть. Избегает setState-в-effect: showLogs
@@ -623,6 +709,7 @@ function McpServerCard({ server, projects, projectId }: { server: McpServerRunti
   const [copied, setCopied] = useState(false)
   const [editingEnv, setEditingEnv] = useState(false)
   const [envText, setEnvText] = useState('')
+  const [envError, setEnvError] = useState('')
   const [savingEnv, setSavingEnv] = useState(false)
   const reloadMcp = useExtensionsStore(s => s.loadMcpServers)
   const [now, setNow] = useState(() => Date.now())
@@ -655,10 +742,16 @@ function McpServerCard({ server, projects, projectId }: { server: McpServerRunti
   }
 
   const reconnect = async () => {
+    if (reconnecting) return
     setShowError(false)
     setLogsToggle(true) // показываем журнал новой попытки подключения
-    await window.syntee.mcp.reconnect(server.id)
-    reloadMcp()
+    setReconnecting(true)
+    try {
+      await window.syntee.mcp.reconnect(server.id)
+      await reloadMcp(projectId)
+    } finally {
+      setReconnecting(false)
+    }
   }
 
   const removeServer = async () => {
@@ -719,21 +812,24 @@ function McpServerCard({ server, projects, projectId }: { server: McpServerRunti
     // Сериализуем текущий env в текст KEY=value по строкам
     const env = server.env ?? {}
     setEnvText(Object.entries(env).map(([k, v]) => `${k}=${v}`).join('\n'))
+    setEnvError('')
     setEditingEnv(true)
   }
 
   const saveEnv = async () => {
     setSavingEnv(true)
+    setEnvError('')
     try {
       const env = parseKeyValue(envText)
-      await window.syntee.mcp.updateServer({
+      const result = await window.syntee.mcp.updateServer({
         serverId: server.id,
         env: Object.keys(env).length > 0 ? env : undefined,
       })
-      await reloadMcp()
+      if (!result.ok) throw new Error(result.error || 'Не удалось сохранить переменные окружения')
+      await reloadMcp(projectId)
       setEditingEnv(false)
-    } catch (e) {
-      // молча — ошибка в логах
+    } catch (error) {
+      setEnvError(error instanceof Error && error.message ? error.message : 'Не удалось сохранить переменные окружения')
     } finally {
       setSavingEnv(false)
     }
@@ -742,20 +838,28 @@ function McpServerCard({ server, projects, projectId }: { server: McpServerRunti
   return (
     <div className={`ext-card${server.enabled ? ' ext-card--enabled' : ''}`}>
       <div className="ext-card-head">
-        <span className={`ext-card-status ext-card-status--${server.status}`} title={server.status} />
+        <span
+          className={`ext-card-status ext-card-status--${server.status}`}
+          title={mcpStatusLabel(server.status)}
+          aria-label={mcpStatusLabel(server.status)}
+        />
         <span className="ext-card-icon">
           <AppIcon name="server" size="sm" tone={server.enabled ? 'accent' : 'muted'} />
         </span>
         <div className="ext-card-main">
           <div className="ext-card-name">
-            {server.name}
+            <span className="ext-card-name-text" title={server.name}>{server.name}</span>
             <span
               className={`ext-card-source ext-card-source--${server.scope.type === 'global' ? 'global' : 'project'}`}
               title={`Источник: ${server.source === 'global' ? 'глобальный файл' : 'проектный .mcp.json'}`}
             >
               {scopeLabel(server.scope)}
             </span>
-            <span className={`ext-card-status-label ext-card-status-label--${server.status}`}>
+            <span
+              className={`ext-card-status-label ext-card-status-label--${server.status}`}
+              role="status"
+              aria-live={server.status === 'connecting' ? 'polite' : undefined}
+            >
               {mcpStatusLabel(server.status)}
             </span>
           </div>
@@ -871,6 +975,7 @@ function McpServerCard({ server, projects, projectId }: { server: McpServerRunti
                     Отмена
                   </button>
                 </div>
+                {envError && <div className="ext-form-error" role="alert">{envError}</div>}
               </div>
             ) : (
               <div className="ext-env-view-row">
@@ -964,8 +1069,14 @@ function McpServerCard({ server, projects, projectId }: { server: McpServerRunti
           <AppIcon name="fileText" size="xs" />
           {showLogs ? 'Скрыть логи' : 'Логи'}
         </button>
-        <button className="ext-action-btn" onClick={reconnect} title="Переподключить">
-          <AppIcon name="refreshCw" size="xs" />
+        <button
+          className="ext-action-btn"
+          onClick={reconnect}
+          disabled={reconnecting}
+          title={reconnecting ? 'Подключение…' : 'Переподключить'}
+          aria-label={reconnecting ? 'Подключение MCP-сервера' : 'Переподключить MCP-сервер'}
+        >
+          <AppIcon name="refreshCw" size="xs" animation={reconnecting ? 'spin' : undefined} />
         </button>
         {server.source === 'global' && (
           <button className="ext-action-btn ext-action-btn--danger" onClick={removeServer} title="Удалить">
@@ -1336,6 +1447,10 @@ function McpCatalog({
   void onInstallRequest
   const [query, setQuery] = useState('')
   const [remoteTriggered, setRemoteTriggered] = useState(false)
+  const [remoteQuery, setRemoteQuery] = useState('')
+  const [remoteReady, setRemoteReady] = useState(false)
+  const [remoteRequestError, setRemoteRequestError] = useState<string | null>(null)
+  const remoteRequestRef = useRef(0)
   const results = useExtensionsStore(s => s.mcpCatalogResults)
   const loading = useExtensionsStore(s => s.mcpCatalogLoading)
   const error = useExtensionsStore(s => s.mcpCatalogError)
@@ -1383,6 +1498,7 @@ function McpCatalog({
 
   // Remote поиск — ТОЛЬКО по кнопке. Не запускаем автоматически при вводе.
   const triggerRemoteSearch = () => {
+    setRemoteQuery(q)
     setRemoteTriggered(true)
     search(query)
   }
@@ -1399,7 +1515,7 @@ function McpCatalog({
         <input
           className="ext-catalog-search"
           value={query}
-onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSearch() }}
+onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); setRemoteQuery(''); cancelSearch() }}
           placeholder="Поиск MCP-серверов…"
           autoFocus
         />
@@ -1453,7 +1569,7 @@ onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSear
       )}
 
       {/* Кнопка запуска remote-поиска — только если ещё не запущен */}
-      {query.trim() !== '' && !remoteTriggered && !loading && results.length === 0 && (
+      {query.trim() !== '' && !remoteTriggered && !loading && remoteResults.length === 0 && (
         <div className="ext-remote-search-cta">
           <div className="ext-remote-search-hint">
             {localFiltered.length > 0
@@ -1474,7 +1590,7 @@ onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSear
             <AppIcon name="globe" size="sm" tone="muted" />
             Из реестра MCP
           </div>
-          {error ? (
+          {remoteError ? (
             <div className="ext-empty">
               <AppIcon name="alertCircle" size="lg" tone="danger" />
               <div className="ext-empty-extra">{error}</div>
@@ -1482,13 +1598,13 @@ onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSear
                 <button className="ext-action-btn" onClick={() => search(query)}>Повторить</button>
               </div>
             </div>
-          ) : loading && results.length === 0 ? (
+          ) : loading && remoteResults.length === 0 ? (
             <SearchProgress
               label="Поиск в реестре MCP"
               elapsed={elapsed}
               onCancel={() => { cancelSearch(); setRemoteTriggered(false) }}
             />
-          ) : results.length === 0 ? (
+          ) : remoteResults.length === 0 ? (
             <div className="ext-empty">
               <div className="ext-empty-extra">Ничего не найдено в реестре.</div>
               <div style={{ color: 'var(--text-muted)' }}>Попробуйте установить по URL выше.</div>
@@ -1499,7 +1615,7 @@ onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSear
                 <SearchProgress label="Догрузка результатов" elapsed={elapsed} onCancel={() => { cancelSearch(); setRemoteTriggered(false) }} />
               )}
               <div className="ext-catalog-grid">
-                {results.map(item => (
+                {remoteResults.map(item => (
                   <div key={item.id} className="ext-catalog-card" onClick={() => openDetail(item)}>
                     <div className="ext-catalog-card-title">{item.title}</div>
                     <div className="ext-catalog-card-desc">{item.description || 'Без описания'}</div>
@@ -1514,7 +1630,7 @@ onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSear
                   </div>
                 ))}
               </div>
-              {cursor && (
+              {cursor && remoteResults.length > 0 && (
                 <div className="ext-actions ext-actions--center">
                   <button className="ext-action-btn" onClick={loadMore} disabled={loading}>
                     {loading ? 'Загрузка…' : 'Загрузить ещё'}
@@ -1743,6 +1859,7 @@ function SkillsCatalog({
   const loadMore = useExtensionsStore(s => s.loadMoreSkillsCatalog)
   const openDetail = useExtensionsStore(s => s.openSkillDetail)
   const [remoteTriggered, setRemoteTriggered] = useState(false)
+  const [remoteQuery, setRemoteQuery] = useState('')
   const elapsed = useSearchTimer(loading && remoteTriggered)
 
   // Локальный мгновенный фильтр по curated-списку
@@ -1750,6 +1867,8 @@ function SkillsCatalog({
   const localFiltered = q === '' ? CURATED_SKILL_REPOS : CURATED_SKILL_REPOS.filter(s =>
     s.name.toLowerCase().includes(q) || s.fullName.toLowerCase().includes(q) || s.description.toLowerCase().includes(q),
   )
+  const remoteResults = remoteQuery.trim().toLowerCase() === q ? results : []
+  const remoteError = remoteQuery.trim().toLowerCase() === q ? error : null
 
   // Установка кураторного skill-репозитория — конвертируем в MarketplaceSkill
   const handleCuratedInstall = (repo: CuratedSkillRepo) => {
@@ -1776,6 +1895,7 @@ function SkillsCatalog({
 
   // Remote поиск — ТОЛЬКО по кнопке
   const triggerRemoteSearch = () => {
+    setRemoteQuery(q)
     setRemoteTriggered(true)
     search(query)
   }
@@ -1792,7 +1912,7 @@ function SkillsCatalog({
         <input
           className="ext-catalog-search"
           value={query}
-onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSearch() }}
+onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); setRemoteQuery(''); cancelSearch() }}
           placeholder="Поиск скиллов…"
           autoFocus
         />
@@ -1838,7 +1958,7 @@ onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSear
       )}
 
       {/* Кнопка запуска remote-поиска */}
-      {query.trim() !== '' && !remoteTriggered && !loading && results.length === 0 && (
+      {query.trim() !== '' && !remoteTriggered && !loading && remoteResults.length === 0 && (
         <div className="ext-remote-search-cta">
           <div className="ext-remote-search-hint">
             {localFiltered.length > 0
@@ -1859,7 +1979,7 @@ onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSear
             <AppIcon name="globe" size="sm" tone="muted" />
             Поиск на GitHub
           </div>
-          {error ? (
+          {remoteError ? (
             <div className="ext-empty">
               <AppIcon name="alertCircle" size="lg" tone="danger" />
               <div className="ext-empty-extra">{error}</div>
@@ -1867,13 +1987,13 @@ onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSear
                 <button className="ext-action-btn" onClick={() => search(query)}>Повторить</button>
               </div>
             </div>
-          ) : loading && results.length === 0 ? (
+          ) : loading && remoteResults.length === 0 ? (
             <SearchProgress
               label="Поиск на GitHub"
               elapsed={elapsed}
               onCancel={() => { cancelSearch(); setRemoteTriggered(false) }}
             />
-          ) : results.length === 0 ? (
+          ) : remoteResults.length === 0 ? (
             <div className="ext-empty">
               <div className="ext-empty-extra">Ничего не найдено на GitHub.</div>
               <div style={{ color: 'var(--text-muted)' }}>Попробуйте установить по URL выше.</div>
@@ -1884,7 +2004,7 @@ onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSear
                 <SearchProgress label="Догрузка результатов" elapsed={elapsed} onCancel={() => { cancelSearch(); setRemoteTriggered(false) }} />
               )}
               <div className="ext-catalog-grid">
-                {results.map(item => (
+                {remoteResults.map(item => (
                   <div key={item.id} className="ext-catalog-card" onClick={() => openDetail(item)}>
                     <div className="ext-catalog-card-title">{item.name}</div>
                     <div className="ext-catalog-card-desc">{item.description || 'Без описания'}</div>
@@ -1897,7 +2017,7 @@ onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); cancelSear
                   </div>
                 ))}
               </div>
-              {hasMore && (
+              {hasMore && remoteResults.length > 0 && (
                 <div className="ext-actions ext-actions--center">
                   <button className="ext-action-btn" onClick={loadMore} disabled={loading}>
                     {loading ? 'Загрузка…' : 'Загрузить ещё'}

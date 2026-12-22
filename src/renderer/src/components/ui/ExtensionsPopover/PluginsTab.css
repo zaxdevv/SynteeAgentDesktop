@@ -585,3 +585,87 @@
   background: none;
   padding: 0;
 }
+
+/* Local readiness and feedback primitives. Keep the plugin tab quiet and scannable. */
+.plugins-tab-action-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin: 0 0 12px;
+  padding: 12px 16px;
+  border: 1px solid color-mix(in srgb, var(--danger, #f87171) 38%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--danger, #f87171) 8%, var(--surface, transparent));
+  color: var(--text-primary, #e5e7eb);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.plugins-tab-action-error > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.plugins-tab-dismiss {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin: -4px -4px 0 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted, #94a3b8);
+  cursor: pointer;
+}
+
+.plugins-tab-dismiss:hover,
+.plugins-tab-dismiss:focus-visible {
+  background: color-mix(in srgb, var(--text-primary, #fff) 8%, transparent);
+  color: var(--text-primary, #fff);
+}
+
+.plugins-tab-readiness {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.plugins-tab-readiness-label {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.plugins-tab-readiness-detail {
+  color: var(--text-muted, #94a3b8);
+}
+
+.plugins-tab-readiness--ready .plugins-tab-readiness-label {
+  color: var(--success, #4ade80);
+}
+
+.plugins-tab-readiness--off .plugins-tab-readiness-label {
+  color: var(--text-secondary, #cbd5e1);
+}
+
+.plugins-tab-readiness--pending .plugins-tab-readiness-label {
+  color: var(--warning, #f59e0b);
+}
+
+.plugins-tab-readiness--error .plugins-tab-readiness-label {
+  color: var(--danger, #f87171);
+}
+
+@media (max-width: 640px) {
+  .plugins-tab-readiness {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 2px;
+  }
+}

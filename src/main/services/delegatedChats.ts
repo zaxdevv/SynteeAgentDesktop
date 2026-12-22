@@ -10,11 +10,17 @@ import {
   updateDelegatedRequest, countPendingDelegations, recoverDelegatedRequests, markDelegatedRequestRead,
   type DelegatedChatRow,
 } from '../../core/db/delegatedChats'
-import { DELEGATED_PENDING_LIMIT, DEFAULT_DELEGATED_CONCURRENCY, normalizeDelegatedConcurrency } from '../../shared/delegatedChatsSettings'
+import {
+  DELEGATED_PENDING_LIMIT, DELEGATED_REQUEST_RETENTION_MS, DELEGATED_STARTUP_MAX_ATTEMPTS,
+  DELEGATED_STARTUP_RETRY_BASE_MS, DELEGATED_STARTUP_RETRY_MAX_MS,
+  DEFAULT_DELEGATED_CONCURRENCY, normalizeDelegatedConcurrency,
+} from '../../shared/delegatedChatsSettings'
 import { activeRuns, activeRunMeta, chatQueues, compactRuns, runStatusListeners } from '../ipc/chatShared'
 import { stripFinalMarkers } from '../../shared/finalAnswer'
 import type { DelegatedRequestStatus, ManageChatsParams, ManageChatsResult } from '../../shared/delegatedChats'
 import type { ProgrammaticChatSendParams } from '../ipc/chat.ipc'
+import { runDelegatedStartupWithRetry } from './delegatedChatRuntime'
+import { log } from '../../core/logger'
 
 export interface DelegationContext {
   chatId: string
@@ -40,6 +46,7 @@ interface DelegatedJob {
   params: ProgrammaticChatSendParams
   backend: DelegationBackend
   startup?: Promise<string | undefined>
+  controller: AbortController
   stopOnAck?: boolean
 }
 
@@ -78,6 +85,7 @@ function changed(backend: DelegationBackend, chatId: string): void {
 
 function finishJob(job: DelegatedJob, status: DelegatedRequestStatus, error?: string): void {
   updateDelegatedRequest(job.requestId, status, error)
+  log(`[delegation] Request ${job.requestId} in ${job.chatId} finished as ${status}${error ? `: ${error}` : ''}`)
   // During preparation chat:stop emits once to acknowledge the stop and once
   // after failRunCleanup actually removes the reservation. Hold the slot until then.
   if (status === 'cancelled' && activeRunMeta.get(job.chatId)?.msgId === job.requestId) return
@@ -102,11 +110,31 @@ async function submit(job: DelegatedJob): Promise<string | undefined> {
       release(job)
       return
     }
+    log(`[delegation] Request ${requestId} in ${chatId} is starting`)
     // Respect restrictions added while the request waited, without dropping
     // those inherited at admission. Never send the truncated task-summary text.
     const modes = getChatModes(chatId)
-    const sent = await backend.send({ ...params, planningMode: params.planningMode || modes.planningMode,
-      askMode: params.askMode || modes.askMode, imageMode: params.imageMode && modes.imageMode })
+    const sendParams = { ...params, planningMode: params.planningMode || modes.planningMode,
+      askMode: params.askMode || modes.askMode, imageMode: params.imageMode && modes.imageMode }
+    const sent = await runDelegatedStartupWithRetry(
+      () => backend.send(sendParams),
+      job.controller.signal,
+      {
+        maxAttempts: DELEGATED_STARTUP_MAX_ATTEMPTS,
+        baseDelayMs: DELEGATED_STARTUP_RETRY_BASE_MS,
+        maxDelayMs: DELEGATED_STARTUP_RETRY_MAX_MS,
+        shouldRetry: error => {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code
+          return ['EBUSY', 'EAGAIN', 'ECONNRESET', 'ETIMEDOUT'].includes(code ?? '')
+            && getDelegatedRequest(chatId, requestId, sourceChatId)?.status === 'starting'
+            && !activeRunMeta.has(chatId) && !chatQueues.get(chatId)?.some(item => item.meta.msgId === requestId)
+            && !job.controller.signal.aborted
+        },
+        onRetry: (attempt, delayMs) => {
+          log(`[delegation] Startup retry ${attempt}/3 for request ${requestId} in ${chatId}; delay ${delayMs}ms`)
+        },
+      },
+    )
     if (jobs.get(requestId) !== job) return // synchronous terminal event won
     if (sent.assistantMsgId !== requestId) throw new Error('Unexpected delegated request ID from chat runner')
     if (job.stopOnAck) {
@@ -119,8 +147,9 @@ async function submit(job: DelegatedJob): Promise<string | undefined> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     if (jobs.get(requestId) === job) {
-      finishJob(job, 'error', message)
-      return message
+      const cancelled = job.controller.signal.aborted || job.stopOnAck
+      finishJob(job, cancelled ? 'cancelled' : 'error', cancelled ? undefined : message)
+      return cancelled ? undefined : message
     }
   } finally {
     changed(backend, chatId)
@@ -144,6 +173,7 @@ function drainDelegations(): void {
 
 function stopJob(job: DelegatedJob): boolean {
   const { chatId, requestId, backend } = job
+  job.controller.abort()
   if (slots.get(chatId) === requestId) {
     if (backend.stop(chatId, requestId)) {
       finishJob(job, 'cancelled')
@@ -191,7 +221,17 @@ export function delegatedChatDeleted(chatId: string): void {
 }
 
 export function shutdownDelegatedChats(): void {
-  closing = true // never drain on sendDone during shutdown; recovery marks the remaining rows interrupted
+  closing = true // recovery marks persisted requests interrupted on the next startup
+  for (const job of jobs.values()) {
+    job.controller.abort()
+    try { job.backend.stop(job.chatId, job.requestId) } catch (error) {
+      log(`[delegation] Shutdown stop failed for ${job.requestId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  jobs.clear()
+  slots.clear()
+  runStatusListeners.delete(handleDelegatedRunStatus)
+  initialized = false
 }
 
 export function setDelegatedConcurrency(value: unknown): void {
@@ -199,24 +239,36 @@ export function setDelegatedConcurrency(value: unknown): void {
   drainDelegations() // lowering the limit never aborts existing work
 }
 
+function handleDelegatedRunStatus(
+  chatId: string, status: 'running' | 'done' | 'error' | 'cancelled' | 'queued' | 'compacting', requestId?: string, error?: string,
+): void {
+  if (status === 'compacting') return
+  const job = requestId && jobs.get(requestId)
+  if (!job || job.chatId !== chatId || slots.get(chatId) !== requestId) {
+    // A manual run or compaction may have been blocking this child.
+    if (status !== 'running' && status !== 'queued') scheduleDrain()
+    return
+  }
+  if (status === 'running' || status === 'queued') {
+    updateDelegatedRequest(job.requestId, status)
+    log(`[delegation] Request ${job.requestId} in ${chatId} is ${status}`)
+    return
+  }
+  const finish = status === 'done' ? getMessageById(job.requestId)?.finishReason : undefined
+  finishJob(job, finish === 'stopped' ? 'cancelled' : finish === 'error' ? 'error' : status, error)
+}
+
 export function initializeDelegatedChats(): void {
   if (initialized) return
+  closing = false
   recoverDelegatedRequests()
-  runStatusListeners.add((chatId, status, requestId, error) => {
-    if (status === 'compacting') return
-    const job = requestId && jobs.get(requestId)
-    if (!job || job.chatId !== chatId || slots.get(chatId) !== requestId) {
-      // A manual run or compaction may have been blocking this child.
-      if (status !== 'running' && status !== 'queued') scheduleDrain()
-      return
-    }
-    if (status === 'running' || status === 'queued') {
-      updateDelegatedRequest(job.requestId, status)
-      return
-    }
-    const finish = status === 'done' ? getMessageById(job.requestId)?.finishReason : undefined
-    finishJob(job, finish === 'stopped' ? 'cancelled' : finish === 'error' ? 'error' : status, error)
-  })
+  // Keep terminal run metadata bounded while preserving every pending request.
+  const cutoff = Date.now() - DELEGATED_REQUEST_RETENTION_MS
+  const prune = getDB().prepare(`DELETE FROM delegated_chat_requests
+    WHERE status IN ('done','error','cancelled','interrupted') AND updated_at < ?`)
+  const pruned = prune.run(cutoff).changes
+  if (pruned) log(`[delegation] Pruned ${pruned} terminal request records beyond 90-day retention`)
+  runStatusListeners.add(handleDelegatedRunStatus)
   initialized = true
 }
 function integer(value: unknown, fallback: number, min: number, max: number): number {
@@ -335,7 +387,7 @@ async function acceptRequest(params: ManageChatsParams, source: DelegatedChatRow
       status: 'queued', task: message.slice(0, 6000), sourceMessageId: context.sourceMessageId,
       createdAt: now, updatedAt: now }, replayKey)
     const modes = getChatModes(chatId)
-    return { requestId, chatId, sourceChatId: source.id, backend,
+    return { requestId, chatId, sourceChatId: source.id, backend, controller: new AbortController(),
       params: { chatId, content: message, userMsgId: userMessageId, assistantMsgId: requestId,
         browserMode: context.allowedTools.includes('browser_navigate'),
         imageMode: modes.imageMode && context.allowedTools.includes('generate_image'),

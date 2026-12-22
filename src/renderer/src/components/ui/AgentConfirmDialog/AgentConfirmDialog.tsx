@@ -1,9 +1,10 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import AppIcon from '../AppIcon/AppIcon'
 import { getToolMeta } from '../../../../../shared/toolMeta'
 import { playConfirmSound } from '../../../utils/sounds'
+import AgentPermissionCard, { type AgentPermissionLevel } from '../AgentPermissionCard/AgentPermissionCard'
 import './AgentConfirmDialog.css'
 
 interface ConfirmRequest {
@@ -20,6 +21,7 @@ export default function AgentConfirmDialog() {
   // §allowlist — «Всегда разрешать»: чекбокс + scope. Скрывается для
   // dangerous-действий (их allowlist не покрывает) и сбрасывается на новом запросе.
   const currentRequestId = useRef<string | undefined>(undefined)
+  const denyButtonRef = useRef<HTMLButtonElement | null>(null)
   const [always, setAlways] = useState(false)
   const [toolWide, setToolWide] = useState(false)
   const [allowScope, setAllowScope] = useState<'session' | 'project' | 'global'>('session')
@@ -48,45 +50,47 @@ export default function AgentConfirmDialog() {
     }
   }, [])
 
-  const respond = (reqId: string, approved: boolean, alwaysScope?: 'session' | 'project' | 'global', matchTool = false) => {
-    window.syntee.agent.confirmResponse(reqId, approved, approved ? alwaysScope : undefined, approved && alwaysScope ? matchTool : false)
+  const respond = useCallback((reqId: string, approved: boolean, alwaysScope?: 'session' | 'project' | 'global', matchTool = false) => {
+    const request = queue.find(item => item.reqId === reqId)
+    const requestCanApprove = request?.dangerLevel === 'safe' || request?.dangerLevel === 'warn' || request?.dangerLevel === 'dangerous'
+    const finalApproved = approved && requestCanApprove
+    window.syntee.agent.confirmResponse(reqId, finalApproved, finalApproved ? alwaysScope : undefined, finalApproved && alwaysScope ? matchTool : false)
     setAlways(false)
     setToolWide(false)
     setAllowScope('session')
     setQueue(q => q.filter(r => r.reqId !== reqId))
-  }
+  }, [queue])
 
   const current = queue[0]
   useEffect(() => {
     currentRequestId.current = current?.reqId
-  }, [current?.reqId])
+    if (current) denyButtonRef.current?.focus()
+  }, [current])
   const meta = current ? getToolMeta(current.toolName) : null
-  // Опасность из единого источника (commandSafety), не локальная эвристика
-  const level = current?.dangerLevel ?? 'safe'
+  // Неизвестный или повреждённый уровень опасности трактуем как blocked.
+  // Это сохраняет default-deny при изменении IPC-контракта или старом клиенте.
+  const level: AgentPermissionLevel = current?.dangerLevel === 'safe' || current?.dangerLevel === 'warn' || current?.dangerLevel === 'dangerous'
+    ? current.dangerLevel
+    : 'blocked'
   const isDanger = level === 'dangerous' || level === 'blocked'
   const isWarn = level === 'warn'
-  // Dangerous нельзя разрешить «навсегда» — только разово
-  const canAlways = level !== 'dangerous' && level !== 'blocked'
+  // Dangerous/blocked нельзя разрешить «навсегда» — blocked нельзя разрешить вообще.
+  const canAlways = level === 'safe' || level === 'warn'
+  const canApprove = level !== 'blocked'
 
-  // §visual — горячие клавиши: Enter — разрешить, Esc — отклонить.
-  // Не срабатывает, когда фокус в поле ввода/селекте (иначе Enter в select
-  // «Всегда разрешать» открывал бы диалог заново).
+  // Escape отклоняет запрос; Enter/Space активируют только кнопку в фокусе,
+  // поэтому глобальное нажатие Enter не может случайно подтвердить действие.
   useEffect(() => {
     if (!current) return
     const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement | null
-      if (t && (t.tagName === 'SELECT' || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return
-      if (e.key === 'Enter') {
-        e.preventDefault()
-        respond(current.reqId, true, always && canAlways ? allowScope : undefined, always && canAlways && toolWide)
-      } else if (e.key === 'Escape') {
+      if (e.key === 'Escape') {
         e.preventDefault()
         respond(current.reqId, false)
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [current, always, allowScope, toolWide, canAlways])
+  }, [current, always, allowScope, toolWide, canAlways, canApprove, respond])
 
   return createPortal(
     <AnimatePresence>
@@ -100,6 +104,11 @@ export default function AgentConfirmDialog() {
         >
           <motion.div
             className={`agent-confirm-dialog agent-confirm-dialog--${level}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="agent-confirm-title"
+            aria-describedby="agent-confirm-details"
+            tabIndex={-1}
             initial={{ opacity: 0, y: 14 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 8 }}
@@ -117,31 +126,22 @@ export default function AgentConfirmDialog() {
               {isDanger && <div className="agent-confirm-icon-pulse" />}
             </div>
 
-            <div className="agent-confirm-body">
-              <div className="agent-confirm-title">
-                {isDanger ? '⚠ Опасное действие' : isWarn ? 'Требует подтверждения' : 'Агент хочет выполнить действие'}
+            <div className="agent-confirm-body" id="agent-confirm-details">
+              <div className="agent-confirm-title" id="agent-confirm-title">
+                {level === 'blocked' ? '⚠ Действие заблокировано' : isDanger ? '⚠ Опасное действие' : isWarn ? 'Требует подтверждения' : 'Агент хочет выполнить действие'}
               </div>
-              <div className="agent-confirm-tool">{meta.label}</div>
-              {current.dangerReason && (
-                <div className="agent-confirm-reason">{current.dangerReason}</div>
+              <div className="agent-confirm-tool" title={current.toolName}>{current.toolName}</div>
+              {level === 'blocked' && (
+                <div className="agent-confirm-reason">Это действие нельзя подтвердить из интерфейса. Выберите «Отклонить».</div>
               )}
 
-              {/* Аргументы */}
-              <div className="agent-confirm-args">
-                {Object.entries(current.args).map(([k, v]) => (
-                  <div key={k} className="agent-confirm-arg">
-                    <span className="agent-confirm-arg-key">{k}</span>
-                    <span className="agent-confirm-arg-val">
-                      {typeof v === 'string' && v.length > 120 ? v.slice(0, 120) + '…' : String(v)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-
-              {/* Diff-превью для файловых тулов (§4.1) */}
-              {current.previewDiff && (
-                <pre className="agent-confirm-diff">{current.previewDiff.slice(0, 2000)}</pre>
-              )}
+              <AgentPermissionCard
+                toolName={current.toolName}
+                args={current.args}
+                dangerLevel={level}
+                dangerReason={current.dangerReason}
+                previewDiff={current.previewDiff}
+              />
 
               {queue.length > 1 && (
                 <div className="agent-confirm-queue">
@@ -184,6 +184,7 @@ export default function AgentConfirmDialog() {
 
             <div className="agent-confirm-actions">
               <motion.button
+                ref={denyButtonRef}
                 className="agent-confirm-btn agent-confirm-btn--deny"
                 onClick={() => respond(current.reqId, false)}
                 whileHover={{ y: -1 }}
@@ -194,17 +195,17 @@ export default function AgentConfirmDialog() {
                 Отклонить
                 <span className="agent-confirm-key">Esc</span>
               </motion.button>
-              <motion.button
-                className="agent-confirm-btn agent-confirm-btn--allow"
-                onClick={() => respond(current.reqId, true, always && canAlways ? allowScope : undefined, always && canAlways && toolWide)}
-                whileHover={{ y: -1 }}
-                whileTap={{ scale: 0.96 }}
-                title="Enter"
-              >
-                <AppIcon name="check" size="sm" />
-                Разрешить
-                <span className="agent-confirm-key">↵</span>
-              </motion.button>
+              {canApprove && (
+                <motion.button
+                  className="agent-confirm-btn agent-confirm-btn--allow"
+                  onClick={() => respond(current.reqId, true, always && canAlways ? allowScope : undefined, always && canAlways && toolWide)}
+                  whileHover={{ y: -1 }}
+                  whileTap={{ scale: 0.96 }}
+                >
+                  <AppIcon name="check" size="sm" />
+                  Разрешить
+                </motion.button>
+              )}
             </div>
           </motion.div>
         </motion.div>

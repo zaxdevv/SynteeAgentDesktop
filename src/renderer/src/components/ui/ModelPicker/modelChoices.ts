@@ -30,6 +30,24 @@ export function modelName(model: ModelMeta): string {
   return model.displayAlias || model.name || model.id
 }
 
+export type ProviderCategory = 'gateway' | 'local' | 'api'
+
+/** Keep the source visible without guessing from a custom provider's display name. */
+export function providerCategory(provider: Provider): ProviderCategory {
+  if (provider.id === GATEWAY_PROVIDER_ID || provider.type === 'syntee-gateway') return 'gateway'
+  if (['ollama', 'lm-studio', 'llama-cpp'].includes(provider.type)
+    || /^(?:https?:\/\/)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::|\/|$)/i.test(provider.baseUrl)) return 'local'
+  return 'api'
+}
+
+export function providerCategoryLabel(provider: Provider): string {
+  switch (providerCategory(provider)) {
+    case 'gateway': return 'Syntee Gateway'
+    case 'local': return 'Локально'
+    case 'api': return 'API'
+  }
+}
+
 interface SourceChoice {
   kind: 'provider'
   key: string
@@ -67,7 +85,7 @@ export function indexChoices(catalog: PickerCatalog, groups: ReadonlySet<string>
   for (const provider of catalog.sources.values()) {
     const source: SourceChoice = {
       kind: 'provider', key: JSON.stringify([provider.id]), provider, count: 0,
-      search: normalize(`${provider.name} ${provider.id}`),
+      search: normalize(`${provider.name} ${provider.id} ${provider.type} ${providerCategoryLabel(provider)}`),
     }
     sources.push(source)
     bySource.set(provider.id, { source, models: [] })

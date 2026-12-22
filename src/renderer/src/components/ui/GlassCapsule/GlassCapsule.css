@@ -1,0 +1,32 @@
+.workspace-capsule {
+  position: absolute;
+  inset: 1px;
+  z-index: -1;
+  pointer-events: none;
+  overflow: hidden;
+  border: 1px solid var(--workspace-edge, var(--border));
+  border-radius: inherit;
+  background:
+    radial-gradient(90% 115% at 14% 0%, var(--workspace-reflection, rgb(255 255 255 / 14%)), transparent 69%),
+    linear-gradient(165deg, var(--workspace-focus, var(--accent-subtle)), var(--workspace-glass, var(--bg-secondary)));
+  box-shadow:
+    inset 0 1px 0 var(--workspace-rim, rgb(255 255 255 / 24%)),
+    inset 0 -1px 0 var(--workspace-edge, var(--border)),
+    0 4px 12px -8px rgba(var(--shadow-rgb), 0.24);
+}
+
+.workspace-capsule::after {
+  position: absolute;
+  inset: 1px 18% auto;
+  height: 1px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--workspace-rim, rgb(255 255 255 / 32%)), transparent);
+  content: '';
+  opacity: 0.82;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .workspace-capsule {
+    background: var(--workspace-surface, var(--bg-secondary));
+  }
+}

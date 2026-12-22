@@ -97,7 +97,7 @@ import { getDelegatedRequest } from '../../core/db/delegatedChats'
 import { registerTaskSummaryIPC } from './taskSummary.ipc'
 import { getSystemPrompt } from './chatSystemPrompt'
 import { processAttachmentsAndStream } from './chatAttachments'
-import { runChatSend, chatSendHandler } from './chatSendEngine'
+import { runChatSend, chatSendHandler, submitRunSteer, acknowledgeSteerCancellation } from './chatSendEngine'
 import { compactDividerCreatedAt, createCompactDivider, emitChatCompacted, getLiveMessages, persistTailToolTrim } from './chatCompaction'
 import {
   broadcastGoal, buildFinalIters, buildLiveIters, cancelledDelegatedStarts, cancelledRegularStarts,
@@ -746,7 +746,7 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
   ipcMain.handle('chat:steer', async (_, chatId: string, text: string, steerId: string, attachments?: Attachment[]) => {
     const raw = typeof text === 'string' ? text.trim() : ''
     if (!raw) return { accepted: false, reason: 'empty' }
-    const id = typeof steerId === 'string' && steerId ? steerId : `steer-${Date.now()}`
+    const id = typeof steerId === 'string' && steerId ? steerId : `steer-${uuid()}`
     const run = activeRuns.get(chatId)
     if (!run || run.doneSent) return { accepted: false, reason: 'no_active_run' }
     // ── Вложения ── те же лимиты и тот же пайплайн, что в runChatSend
@@ -769,31 +769,17 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
       // Обработка картинок заняла время — ран мог завершиться в паузе. Тогда
       // внедрять некуда: accepted:false → renderer откатится на обычную
       // отправку (текст + вложения), ничего не потеряется.
-      if (run.doneSent) return { accepted: false, reason: 'no_active_run' }
     }
-    run.bufferedLiveState.steers.push({
-      steerId: id,
-      text: raw,
-      ts: Date.now(),
-      applied: false,
+    const accepted = await submitRunSteer(run, {
+      steerId: id, text: raw, ts: Date.now(), applied: false, attachments: steerMeta,
+    }, {
+      text: aiText,
+      ...(raw !== aiText ? { displayText: raw } : {}),
+      ...(steerImageParts.length ? { imageParts: steerImageParts } : {}),
       ...(steerMeta?.length ? { attachments: steerMeta } : {}),
     })
-    try {
-      run.worker.postMessage({
-        type: 'steer',
-        steerId: id,
-        text: aiText,
-        ...(raw !== aiText ? { displayText: raw } : {}),
-        ...(steerImageParts.length ? { imageParts: steerImageParts } : {}),
-        ...(steerMeta?.length ? { attachments: steerMeta } : {}),
-      })
-    } catch (e) {
-      log('[chat:steer] worker недоступен chatId=%s: %s', chatId, (e as Error).message)
-      const card = run.bufferedLiveState.steers.find(s => s.steerId === id)
-      if (card) run.bufferedLiveState.steers = run.bufferedLiveState.steers.filter(s => s !== card)
-      return { accepted: false, reason: 'worker_dead' }
-    }
-    log('[chat:steer] внедряю в активный ран chatId=%s steerId=%s len=%d atts=%d', chatId, id, aiText.length, steerMeta?.length ?? 0)
+    if (!accepted) return { accepted: false, reason: 'no_active_run' }
+    log('[chat:steer] реплика обработана chatId=%s steerId=%s len=%d atts=%d', chatId, id, aiText.length, steerMeta?.length ?? 0)
     return { accepted: true, steerId: id }
   })
 
@@ -807,6 +793,7 @@ export function registerChatIPC(store: Store, mainWindow: { getWindow: () => Bro
     if (!run) return { cancelled: false }
     const card = run.bufferedLiveState.steers.find(s => s.steerId === steerId)
     if (card?.applied) return { cancelled: false, reason: 'already_applied' }
+    acknowledgeSteerCancellation(run, steerId)
     run.bufferedLiveState.steers = run.bufferedLiveState.steers.filter(s => s.steerId !== steerId)
     try {
       run.worker.postMessage({ type: 'steer_cancel', steerId })

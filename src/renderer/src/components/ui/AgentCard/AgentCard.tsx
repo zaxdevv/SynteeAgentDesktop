@@ -33,27 +33,27 @@ interface AgentCardProps {
 
 // Short activity labels match the role names (subagent-roles.nameEn).
 const FEED_LABELS: Record<string, string> = {
-  search_code: 'Search content',
-  find_files: 'Search files',
-  search_web: 'Search web',
-  search_images: 'Search images',
-  read_file: 'Read file',
-  read_files: 'Read files',
-  edit_file: 'Edit file',
-  write_file: 'Write file',
-  list_directory: 'List directory',
-  get_diagnostics: 'Diagnostics',
-  execute_code: 'Run code',
-  fetch_page: 'Fetch page',
-  generate_image: 'Generate image',
-  analyze_image: 'Analyze image',
-  spawn_agent: 'Spawn agent',
-  get_agent_status: 'Agent status',
-  update_todo: 'Update plan',
-  recall_memory: 'Recall memory',
-  save_memory: 'Save memory',
-  update_working_memory: 'Update memory',
-  ask_user: 'Ask user',
+  search_code: 'Поиск в коде',
+  find_files: 'Поиск файлов',
+  search_web: 'Поиск в интернете',
+  search_images: 'Поиск изображений',
+  read_file: 'Чтение файла',
+  read_files: 'Чтение файлов',
+  edit_file: 'Правка файла',
+  write_file: 'Создание файла',
+  list_directory: 'Список файлов',
+  get_diagnostics: 'Проверка проекта',
+  execute_code: 'Запуск кода',
+  fetch_page: 'Загрузка страницы',
+  generate_image: 'Создание изображения',
+  analyze_image: 'Анализ изображения',
+  spawn_agent: 'Запуск субагента',
+  get_agent_status: 'Статус агента',
+  update_todo: 'Обновление плана',
+  recall_memory: 'Поиск в памяти',
+  save_memory: 'Сохранение памяти',
+  update_working_memory: 'Обновление памяти',
+  ask_user: 'Вопрос пользователю',
 }
 
 function humanize(name: string): string {
@@ -63,7 +63,7 @@ function humanize(name: string): string {
 }
 
 function labelFor(name: string, done: boolean): string {
-  if (name === 'run_command') return done ? 'Terminal command ran' : 'Running command'
+  if (name === 'run_command') return done ? 'Команда выполнена' : 'Выполняет команду'
   return FEED_LABELS[name] ?? humanize(name)
 }
 
@@ -166,11 +166,11 @@ const LiveStatus = memo(function LiveStatus({ status, createdAt, finishedAt }: {
     return () => clearInterval(id)
   }, [status])
   const t = formatElapsed((finishedAt ?? Date.now()) - createdAt)
-  if (status === 'running') return <span className="agent-c__status">Subagent running for {t}</span>
-  if (status === 'pending') return <span className="agent-c__status">Subagent starting…</span>
-  if (status === 'done') return <span className="agent-c__status">Subagent finished in {t}</span>
-  if (status === 'error') return <span className="agent-c__status agent-c__status--error">Subagent failed</span>
-  return <span className="agent-c__status">Subagent cancelled</span>
+  if (status === 'running') return <span className="agent-c__status">Работает · {t}</span>
+  if (status === 'pending') return <span className="agent-c__status">В очереди…</span>
+  if (status === 'done') return <span className="agent-c__status">Завершён · {t}</span>
+  if (status === 'error') return <span className="agent-c__status agent-c__status--error">Ошибка</span>
+  return <span className="agent-c__status">Остановлен</span>
 })
 
 const FeedRow = memo(function FeedRow({ item }: { item: FeedItem }) {
@@ -205,13 +205,37 @@ const FeedRow = memo(function FeedRow({ item }: { item: FeedItem }) {
 const AgentCard = memo(function AgentCard({ agent, onClick }: AgentCardProps) {
   const isLive = agent.status === 'running' || agent.status === 'pending'
   const [expanded, setExpanded] = useState(isLive)
-  const roleName = agent.role ? getSubagentRole(agent.role).nameEn : 'Sub-agent'
+  const [stopping, setStopping] = useState(false)
+  const [stopError, setStopError] = useState<string | null>(null)
+  const roleName = agent.role ? getSubagentRole(agent.role).nameEn : 'Субагент'
+  const localizedRoleNames: Record<string, string> = {
+    researcher: 'Исследователь',
+    'deep-researcher': 'Глубокий поиск',
+    editor: 'Редактор',
+    implementer: 'Исполнитель',
+    reviewer: 'Ревьюер',
+  }
+  const displayRoleName = agent.role ? localizedRoleNames[agent.role] ?? roleName : roleName
 
   // Не схлопываем прочитанный пользователем поток по запоздалому done.
   const task = sanitizeVisibleText(agent.task)
   const summary = sanitizeVisibleText(agent.summary)
   const error = sanitizeVisibleText(agent.error)
   const toggle = () => setExpanded(v => !v)
+  const stop = async (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation()
+    if (stopping || !isLive) return
+    setStopping(true)
+    setStopError(null)
+    try {
+      await window.syntee.agent.cancel(agent.id)
+    } catch (reason: unknown) {
+      const message = reason instanceof Error ? reason.message : 'Не удалось остановить запуск.'
+      setStopError(message)
+    } finally {
+      setStopping(false)
+    }
+  }
 
   const feed = useMemo(() => buildFeed(agent.steps, isLive), [agent.steps, isLive])
 
@@ -222,22 +246,34 @@ const AgentCard = memo(function AgentCard({ agent, onClick }: AgentCardProps) {
           type="button"
           className="agent-c__toggle"
           aria-expanded={onClick ? undefined : expanded}
-          aria-label={`${onClick ? 'Открыть запуск: ' : ''}${roleName}: ${task}`}
+          aria-label={`${onClick ? 'Открыть запуск: ' : ''}${displayRoleName}: ${task}`}
           onClick={e => { e.stopPropagation(); (onClick ?? toggle)() }}
         >
           <AgentOrb role={agent.role} status={agent.status} size={18} />
-          <span className="agent-c__name">{roleName}</span>
+          <span className="agent-c__name">{displayRoleName}</span>
           <span className="agent-c__dot">·</span>
           <span className="agent-c__task" title={task}>{task}</span>
           <span className="agent-c__dot">·</span>
           <LiveStatus status={agent.status} createdAt={agent.createdAt} finishedAt={agent.finishedAt} />
         </button>
+        {isLive && (
+          <button
+            type="button"
+            className="agent-c__stop"
+            aria-label="Остановить запуск"
+            title="Остановить запуск"
+            disabled={stopping}
+            onClick={stop}
+          >
+            <AppIcon name="x" size="xs" />
+          </button>
+        )}
         {onClick && (
           <button
             type="button"
             className="agent-c__open"
             aria-expanded={expanded}
-            aria-label={expanded ? 'Скрыть действия' : 'Показать действия'}
+            aria-label={expanded ? 'Скрыть журнал запуска' : 'Показать журнал запуска'}
             onClick={e => { e.stopPropagation(); toggle() }}
           >
             <AppIcon name="chevronDown" size="xs" className={`agent-c__chevron${expanded ? '' : ' agent-c__chevron--closed'}`} />
@@ -265,14 +301,15 @@ const AgentCard = memo(function AgentCard({ agent, onClick }: AgentCardProps) {
               )}
 
               {agent.status === 'error' && error && (
-                <div className="agent-c__error">{error}</div>
+                <div className="agent-c__error" role="alert">{error}</div>
               )}
+              {stopError && <div className="agent-c__error" role="alert">{stopError}</div>}
 
               {agent.status === 'done' && summary && (
-                <div className="agent-c__result">
-                  <span className="agent-c__result-label">Result</span>
+                <section className="agent-c__result" aria-label="Результат запуска">
+                  <span className="agent-c__result-label">Результат</span>
                   <span className="agent-c__result-text">{summary}</span>
-                </div>
+                </section>
               )}
             </div>
           </motion.div>

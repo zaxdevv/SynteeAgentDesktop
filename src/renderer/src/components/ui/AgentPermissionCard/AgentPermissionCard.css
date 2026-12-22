@@ -1,0 +1,149 @@
+.agent-permission-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--overlay-2, rgba(255, 255, 255, 0.04));
+  min-width: 0;
+}
+
+.agent-permission-card--safe {
+  border-color: color-mix(in srgb, #4ade80 28%, var(--border));
+}
+
+.agent-permission-card--warn {
+  border-color: color-mix(in srgb, #fbbf24 34%, var(--border));
+}
+
+.agent-permission-card--dangerous,
+.agent-permission-card--blocked {
+  border-color: color-mix(in srgb, #f87171 42%, var(--border));
+}
+
+.agent-permission-heading,
+.agent-permission-label {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.agent-permission-consequence,
+.agent-permission-reason {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.agent-permission-reason {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.agent-permission-tool {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding-top: 4px;
+}
+
+.agent-permission-tool-name,
+.agent-permission-argument code,
+.agent-permission-preview code {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.agent-permission-tool-name {
+  display: block;
+  max-width: 100%;
+  word-break: break-word;
+}
+
+.agent-permission-arguments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  margin: 0;
+  padding: 9px 10px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 8px);
+}
+
+.agent-permission-argument {
+  display: grid;
+  grid-template-columns: minmax(72px, 28%) minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.agent-permission-argument dt {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.agent-permission-argument dd {
+  min-width: 0;
+  margin: 0;
+}
+
+.agent-permission-argument dd code {
+  display: block;
+  max-width: 100%;
+  word-break: break-word;
+}
+
+.agent-permission-preview {
+  min-width: 0;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.agent-permission-preview summary {
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.agent-permission-preview pre {
+  max-height: 220px;
+  margin: 8px 0 0;
+  padding: 9px 10px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--overlay-2, rgba(255, 255, 255, 0.04));
+}
+
+.agent-permission-preview pre code {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 520px) {
+  .agent-permission-argument {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+}

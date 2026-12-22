@@ -213,20 +213,36 @@
 .graph-hub-chip {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 2px 7px;
-  background: var(--overlay-4);
-  border-radius: var(--radius-pill);
+  gap: 6px;
+  max-width: 180px;
+  padding: 4px 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
   font-size: 11px;
-  color: var(--text-primary);
+  color: var(--text-secondary);
   font-weight: 500;
   white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--transition), border-color var(--transition), color var(--transition);
 }
-
+.graph-hub-chip:hover,
+.graph-hub-chip--active {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.graph-hub-chip-label { overflow: hidden; text-overflow: ellipsis; }
 .graph-hub-chip-degree {
-  font-size: 10px;
+  flex: 0 0 auto;
+  min-width: 18px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-primary);
   color: var(--text-muted);
-  font-weight: 400;
+  font-size: 10px;
+  font-weight: 600;
+  text-align: center;
 }
 
 /* ─── Action buttons ─────────────────────────────────────────── */
@@ -540,13 +556,28 @@
 /* ─── Error ──────────────────────────────────────────────────── */
 
 .memory-graph-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   padding: 10px 14px;
   background: rgba(239, 68, 68, 0.1);
-  border: 1px solid rgba(239, 68, 68, 0.3);
-  border-radius: var(--radius-sm);
-  color: #f87171;
-  font-size: 13px;
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  border-radius: 8px;
+  color: var(--danger, #ef4444);
+  font-size: 12px;
 }
+.memory-graph-error > span { display: inline-flex; align-items: center; gap: 7px; }
+.memory-graph-error button {
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  border: 1px solid color-mix(in srgb, var(--danger, #ef4444) 45%, transparent);
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.memory-graph-error button:hover { background: color-mix(in srgb, var(--danger, #ef4444) 12%, transparent); }
 
 /* ─── Content: canvas + overlays + sidepanel ─────────────────── */
 
@@ -562,14 +593,39 @@
   flex: 1;
   min-height: 0;
   position: relative;
-  border-radius: var(--radius-md);
+  border-radius: 10px;
   overflow: hidden;
   border: 1px solid var(--border-strong);
   background: radial-gradient(ellipse at center, var(--bg-secondary) 0%, var(--bg-primary) 100%);
   background-image:
-    radial-gradient(circle at 1px 1px, var(--border) 1px, transparent 0);
-  background-size: 24px 24px;
+    radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--border) 58%, transparent) 1px, transparent 0);
+  background-size: 28px 28px;
 }
+
+.memory-graph-filter-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px;
+  color: var(--text-muted);
+  text-align: center;
+}
+.memory-graph-filter-empty strong { color: var(--text-primary); font-size: 14px; }
+.memory-graph-filter-empty p { max-width: 360px; margin: 0; font-size: 12px; line-height: 1.5; }
+.memory-graph-filter-empty button {
+  margin-top: 4px;
+  padding: 7px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.memory-graph-filter-empty button:hover { border-color: var(--accent); }
 
 /* ─── Graph canvas ───────────────────────────────────────────── */
 

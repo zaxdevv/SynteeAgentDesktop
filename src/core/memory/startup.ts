@@ -171,5 +171,7 @@ export function buildCuratedSummary(projectId?: string, options: StartupMemoryOp
   const room = allowance(route)
   const occupied = estimateTokens(fixedContext)
   const selected = selectStartupMemory(items, project, { ...route, tokenBudget: Math.max(0, room - occupied), query: `${query}\n${activeWorking}` }, fixedContext)
-  return [activeWorking, summary, selected].filter(Boolean).join('\n\n')
+  // The prompt builder adds working memory and the chat summary separately.
+  // Return only the additional curated items to avoid duplicating both sections.
+  return selected
 }

@@ -1,3 +1,12 @@
+.animated-bg-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  contain: paint;
+}
+
 .animated-bg {
   position: absolute;
   inset: 0;
@@ -9,6 +18,16 @@
      иначе двойное затемнение */
 }
 
+.animated-bg-vignette {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background:
+    linear-gradient(180deg, rgba(var(--shadow-rgb), .08), transparent 32%, rgba(var(--shadow-rgb), .12)),
+    radial-gradient(ellipse at 50% 42%, transparent 42%, rgba(var(--shadow-rgb), .16) 100%);
+  pointer-events: none;
+}
+
 /* Фон плагина (registerBackground): media-слой под UI. */
 .plugin-bg-media {
   object-fit: cover;
@@ -16,4 +35,10 @@
 }
 .plugin-bg-layer--error {
   background: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animated-bg-vignette {
+    transition: none;
+  }
 }

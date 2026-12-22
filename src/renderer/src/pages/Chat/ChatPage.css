@@ -73,10 +73,77 @@
   overflow: hidden;
   background: transparent;
   position: relative;
+  --chat-content-max: 880px;
+  --chat-side-gutter: clamp(16px, 2.2vw, 28px);
+  --chat-chrome-top: clamp(32px, 3.7vw, 44px);
+  --chat-track-max: calc(var(--chat-content-max) + var(--chat-side-gutter) + var(--chat-side-gutter));
+  container: chat-canvas / inline-size;
   /* Layout containment: изолирует re-layout чата от сиблингов (RightPanel).
      Браузер может пропустить re-layout сиблингов при изменении чата,
      и re-layout чата при изменении панели становится дешевле. */
   contain: layout style;
+}
+
+/* Лента, верхние действия и composer используют одну ширину. Ограничение
+   находится на общем треке, а поля задаются его внутренним gutter. */
+.chat-main .chat-topright-actions {
+  left: 0;
+  right: 0;
+  width: 100%;
+  max-width: var(--chat-track-max);
+  margin-inline: auto;
+  padding-inline: var(--chat-side-gutter);
+  box-sizing: border-box;
+  /* Floating controls live in the chrome gutter, never over message text. */
+  pointer-events: none;
+}
+
+.chat-main .chat-goal-top {
+  padding-inline: var(--chat-side-gutter);
+}
+
+.chat-main .chat-goal-banner {
+  max-width: min(var(--chat-content-max), 100%);
+}
+
+.chat-main .chat-goal-banner.is-expanded {
+  width: min(760px, 100%);
+}
+
+.chat-main .chat-input-main {
+  width: 100%;
+  max-width: var(--chat-track-max);
+  margin-inline: auto;
+  padding-inline: var(--chat-side-gutter);
+  box-sizing: border-box;
+}
+
+.chat-main .chat-activity-slot {
+  max-width: calc(var(--chat-track-max) - var(--chat-side-gutter) - var(--chat-side-gutter));
+  padding-inline: 0;
+}
+
+.chat-main .chat-input-main {
+  padding-bottom: 10px;
+}
+
+.chat-main .message-wrap {
+  padding: 6px var(--chat-side-gutter);
+}
+
+.chat-message-track,
+.split-chat-pane .chat-messages > div[style*="position: relative"] {
+  width: min(100%, var(--chat-track-max, 936px));
+  max-width: var(--chat-track-max, 936px);
+  margin-inline: auto;
+  box-sizing: border-box;
+}
+
+/* The split header is in flow, unlike the floating actions in the main chat. */
+.chat-main.split-chat-pane {
+  --chat-content-max: 760px;
+  --chat-side-gutter: clamp(12px, 1.6vw, 20px);
+  --chat-chrome-top: 12px;
 }
 
 .chat-tool-chain-wrap {
@@ -321,11 +388,15 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 24px 16px;
+  padding: var(--chat-chrome-top, 44px) var(--chat-side-gutter, 20px) 24px;
   overflow: hidden;
-  width: 100%;
-  max-width: 900px;
+  width: min(100%, var(--chat-track-max, 976px));
+  max-width: var(--chat-track-max, 976px);
   margin: 0 auto;
+  box-sizing: border-box;
+}
+.chat-main:not(.split-chat-pane) .chat-skeleton {
+  padding-bottom: calc(var(--chat-input-h, 120px) + 24px);
 }
 .chat-skeleton-row {
   display: flex;
@@ -438,6 +509,8 @@ border-top-color: var(--accent, #7c6cff);
   overflow-y: auto;
   overflow-x: hidden;
   position: relative;
+  /* The track owns the readable width; the scrollport keeps a small, stable
+     chrome offset so the first reply does not sit under the floating header. */
   /* content-visibility ЗДЕСЬ НЕЛЬЗЯ. Свойство рассчитано на элементы-элементы
      списка (каждое сообщение), а не на сам скроллер: на скроллере Chromium
      пропускает rendering для невидимой части контейнера и подставляет
@@ -453,7 +526,7 @@ border-top-color: var(--accent, #7c6cff);
      при появлении todo-панели (workdir/planning) и смене размера инпута —
      поэтому transition выключен: ResizeObserver срабатывает уже после того,
      как инпут отрисован, а CSS-transition давал бы «дрожание» контента. */
-  padding: 16px 0 var(--chat-input-h, 120px) 0;
+  padding: var(--chat-chrome-top, 44px) 0 var(--chat-input-h, 120px);
 }
 
 /* Floating-кнопка прокрутки вниз: центрируется по горизонтали, не по низу, если
@@ -495,22 +568,26 @@ border-top-color: var(--accent, #7c6cff);
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 16px;
+  gap: 10px;
+  min-height: 0;
   animation: fade-in-up 0.5s ease;
   position: relative;
   z-index: 1;
-  width: 100%;
-  max-width: 900px;
+  width: min(100%, var(--chat-track-max, 976px));
+  max-width: var(--chat-track-max, 976px);
   margin: 0 auto;
+  padding: var(--chat-chrome-top, 44px) var(--chat-side-gutter, 20px) var(--chat-input-h, 120px);
+  box-sizing: border-box;
+  text-align: center;
 }
 
 .chat-empty-icon {
   display: grid;
   place-items: center;
-  width: 88px;
-  height: 88px;
-  margin-bottom: 5px;
-  border-radius: 29px;
+  width: 68px;
+  height: 68px;
+  margin-bottom: 4px;
+  border-radius: 22px;
   background:
     radial-gradient(ellipse at 25% 12%, rgb(111 148 210 / 22%), transparent 72%),
     color-mix(in srgb, var(--bg-primary), var(--text-primary) 6%);
@@ -518,7 +595,7 @@ border-top-color: var(--accent, #7c6cff);
 }
 
 .chat-empty-state h2 {
-  font-size: clamp(29px, 4vw, 44px);
+  font-size: clamp(25px, 3.2vw, 36px);
   font-weight: 680;
   color: var(--text-primary);
   letter-spacing: -.045em;
@@ -555,6 +632,60 @@ border-top-color: var(--accent, #7c6cff);
   background: color-mix(in srgb, #facc15 8%, transparent);
   border-color: color-mix(in srgb, #facc15 25%, transparent);
   color: var(--text-secondary);
+}
+
+/* The canvas narrows with the right panel, not only with the viewport. This
+   keeps a split chat readable without making the panel feel like a second
+   full-width page. */
+@container chat-canvas (max-width: 760px) {
+  .chat-main:not(.split-chat-pane) > * {
+    --chat-content-max: 680px;
+    --chat-side-gutter: 16px;
+    --chat-track-max: calc(680px + 16px + 16px);
+    --chat-chrome-top: 38px;
+  }
+
+  .chat-main.split-chat-pane > * {
+    --chat-content-max: 640px;
+    --chat-side-gutter: 12px;
+    --chat-track-max: calc(640px + 12px + 12px);
+    --chat-chrome-top: 12px;
+  }
+
+  .chat-main .message-wrap {
+    padding-inline: var(--chat-side-gutter);
+  }
+
+  .chat-empty-state h2 {
+    font-size: clamp(23px, 5vw, 30px);
+  }
+}
+
+@container chat-canvas (max-width: 480px) {
+  .chat-main > * {
+    --chat-side-gutter: 12px;
+    --chat-track-max: calc(680px + 12px + 12px);
+    --chat-chrome-top: 32px;
+  }
+
+  .chat-main .chat-topright-actions {
+    gap: 4px;
+  }
+
+  .chat-main .message-wrap {
+    gap: 8px;
+    padding-inline: var(--chat-side-gutter);
+  }
+
+  .chat-empty-state {
+    padding-inline: 16px;
+  }
+
+  .chat-empty-icon {
+    width: 58px;
+    height: 58px;
+    border-radius: 18px;
+  }
 }
 
 .chat-layout--embedded {
