@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { ModelCatalogOptions, Provider } from '../../../../../shared/types'
-import { chatRequestUrl, modelEndpointLabel, modelRequest, parseModelEndpoint } from '../../../../../shared/modelEndpoint'
+import { chatRequestUrl, modelEndpointLabel, modelRequest, parseChatBody, parseModelEndpoint } from '../../../../../shared/modelEndpoint'
 import DialogShell from './DialogShell'
 import CodexAuthPanel from './CodexAuthPanel'
 import { localInferenceUrl } from '../../../../../shared/localInference'
@@ -32,6 +32,13 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved, onSho
   const [catalog, setCatalog] = useState<ModelCatalogOptions>({ ...provider.modelsCatalog, method: initial.method })
   const [chatEndpoint, setChatEndpoint] = useState(provider.chatEndpoint ?? '')
   const [chatAuth, setChatAuth] = useState<Provider['chatAuth']>(provider.chatAuth ?? 'bearer')
+  const [chatBody, setChatBody] = useState(provider.chatBody ?? '')
+  const [jsonCapability, setJsonCapability] = useState<Provider['jsonCapability']>(provider.jsonCapability ?? 'unknown')
+  let bodyError = ''
+  if (provider.isCustom) {
+    try { parseChatBody({ chatBody, jsonCapability }) }
+    catch (e) { bodyError = e instanceof Error ? e.message : 'Проверьте JSON чата.' }
+  }
   const changeEndpoint = (value: string) => {
     if (/^\s*\/?(?:GET|POST)\s+\S/i.test(value)) {
       try {
@@ -62,6 +69,7 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved, onSho
     if (isLocalPreset && !localInferenceUrl(baseUrl.trim()))
       return 'Укажите адрес сервера на этом ПК.'
     if (provider.isCustom) {
+      if (bodyError) return bodyError
       try { modelRequest(draft()); chatRequestUrl(draft()) }
       catch (e) { return e instanceof Error ? e.message : 'Проверьте настройки каталога.' }
     }
@@ -78,6 +86,7 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved, onSho
     modelsEndpoint: modelsEndpoint.trim() || undefined,
     chatEndpoint: provider.isCustom ? chatEndpoint.trim() || undefined : provider.chatEndpoint,
     chatAuth: provider.isCustom ? chatAuth : provider.chatAuth,
+    ...(provider.isCustom ? { chatBody: chatBody.trim() || undefined, jsonCapability } : {}),
     modelsCatalog: provider.isCustom ? {
       ...catalog, body: catalog.method === 'POST' ? catalog.body?.trim() || undefined : undefined,
       listPath: catalog.listPath?.trim() || undefined,
@@ -244,7 +253,25 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved, onSho
                     placeholder="/chat/completions" onChange={e => setChatEndpoint(e.target.value)} />
                 </label>
               </div>
-              <p className="provider-dialog-hint">Для чата нужен API в формате OpenAI Chat Completions.</p>
+              <p className="provider-dialog-hint">Для чата нужен API в формате OpenAI Chat Completions. Проверка подключения запрашивает только каталог моделей.</p>
+              <div className="provider-chat-options">
+                <label className="provider-form-label" htmlFor="provider-chat-body">Дополнительные поля запроса чата · JSON</label>
+                <textarea id="provider-chat-body" className="provider-form-input" rows={3} spellCheck={false}
+                  placeholder={'{"top_p": 0.9}'} value={chatBody} onChange={e => setChatBody(e.target.value)}
+                  aria-invalid={!!bodyError} aria-describedby={bodyError ? 'provider-body-error' : 'provider-body-hint'} />
+                {bodyError && <p className="provider-dialog-error" id="provider-body-error" role="alert">{bodyError}</p>}
+                <p className="provider-dialog-hint" id="provider-body-hint">Объект до 32 КБ. Поля добавляются к каждому запросу чата. Не вставляйте секреты. Модель, сообщения, инструменты и лимиты задаёт приложение.</p>
+                <label className="provider-form-label" htmlFor="provider-json-capability">Поддержка JSON в ответах</label>
+                <select id="provider-json-capability" className="provider-form-input" value={jsonCapability}
+                  onChange={e => setJsonCapability(e.target.value as Provider['jsonCapability'])}>
+                  <option value="unknown">Неизвестно · по инструкции</option>
+                  <option value="unsupported">По инструкции · без response_format</option>
+                  <option value="object">JSON Object</option>
+                  <option value="schema">JSON Schema</option>
+                  <option value="strict_schema">JSON Schema · строгая</option>
+                </select>
+                <p className="provider-dialog-hint">Только для запросов, где приложению нужен JSON. Обычные ответы останутся текстовыми.</p>
+              </div>
             </details>
           </section>
         )}
@@ -300,7 +327,7 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved, onSho
             Анонимный доступ без API-ключа. Доступны free-модели.
           </p>
         )}
-        {error && (
+        {error && error !== bodyError && (
           <p className="provider-dialog-error" role="alert">
             {error}
           </p>
@@ -311,10 +338,10 @@ export default function ProviderEditorDialog({ provider, onClose, onSaved, onSho
           </p>
         )}
         <footer className="provider-form-actions">
-          <button className="provider-btn" disabled={busy} onClick={test}>
-            {busy && operation === 'test' ? 'Проверка…' : 'Проверить подключение'}
+          <button className="provider-btn" disabled={busy || !!bodyError} onClick={test}>
+            {busy && operation === 'test' ? 'Проверка…' : provider.isCustom ? 'Проверить каталог' : 'Проверить подключение'}
           </button>
-          <button className="provider-btn provider-btn--save" disabled={busy} onClick={save}>
+          <button className="provider-btn provider-btn--save" disabled={busy || !!bodyError} onClick={save}>
             {busy && operation === 'save' ? 'Сохранение…' : provider.isCustom ? 'Сохранить и загрузить' : 'Сохранить'}
           </button>
           <button className="provider-btn" disabled={busy} onClick={onClose}>

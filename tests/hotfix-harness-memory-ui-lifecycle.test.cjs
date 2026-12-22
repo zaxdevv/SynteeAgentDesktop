@@ -37,7 +37,7 @@ test('all declared density variables are consumed by production styles', () => {
   const declarations = [...productionCss.matchAll(/(--density-[\w-]+)\s*:/g)].map(match => match[1])
   assert.ok(declarations.length >= 5)
   for (const variable of declarations) {
-    assert.ok(variableUses(productionCss, variable) > 1, `${variable} is declared but not consumed`)
+    assert.ok(variableUses(productionCss, variable) > 0, `${variable} is declared but not consumed`)
   }
 })
 

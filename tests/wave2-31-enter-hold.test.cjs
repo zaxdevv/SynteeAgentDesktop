@@ -29,7 +29,7 @@ const input = parse(inputDir + '/ChatInput.tsx')
 const body = functionNamed(input, 'ChatInput').body.statements
 const names = ['handleSend', 'handleSteer', 'handleKeyDown', 'handleKeyUp']
 const effects = body.filter(node => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) &&
-  node.expression.expression.getText(input) === 'useEffect' &&
+  ['useEffect', 'useLayoutEffect'].includes(node.expression.expression.getText(input)) &&
   /\b(?:enterHoldTimer|enterHoldChatRef|enterSteerFired|prevClearTokenRef)\b/.test(node.expression.getText(input)))
 assert.ok(effects.length > 0, 'Missing Enter/draft effects')
 
@@ -39,6 +39,7 @@ const code = [
   functionNamed(markdown, 'stripAttachTokens').getText(markdown).replace(/^export\s+/, ''),
   'const ' + variableNamed(action.statements, 'STEER_HOLD_MS').getText(action),
   'function bind(scope) {',
+  'const useLayoutEffect = scope.useEffect;',
   'const { chatId, disabled, isGenerating, onSend, onSteer, liveText, attachments, orchestration, orchestrationBlocked,',
   'enterHoldTimer, enterHoldChatRef, enterSteerFired, setEnterHold, useEffect, window, document, setTimeout, clearTimeout,',
   'historyIdxRef, pluginAutoReqRef, pluginAuto, setPluginAuto, updatePluginAuto, inputHistory, applyHistoryEntry,',

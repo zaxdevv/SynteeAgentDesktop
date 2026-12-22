@@ -128,7 +128,9 @@
 }
 
 .chat-main .message-wrap {
-  padding: 6px var(--chat-side-gutter);
+  gap: var(--density-gap, 10px);
+  padding-block: var(--density-pad-y, 6px);
+  padding-inline: var(--chat-side-gutter);
 }
 
 .chat-message-track,
@@ -505,6 +507,7 @@ border-top-color: var(--accent, #7c6cff);
 .chat-messages {
   flex: 1;
   min-height: 0;
+  padding-bottom: var(--density-chat-gap, 16px);
   width: 100%;
   overflow-y: auto;
   overflow-x: hidden;

@@ -92,6 +92,7 @@ const runEnter = new Function(
 )
 const runKeyUp = new Function(
   'e', 'clearTimeout', 'enterHoldTimer', 'setEnterHold', 'enterSteerFired', 'handleSend',
+  'enterHoldChatRef', 'chatId', 'isGenerating', 'document',
   `return (() => { ${keyupBlock} })()`,
 )
 
@@ -107,7 +108,8 @@ function enterHarness({ generating = true, steerEnabled = true, text = 'follow u
     { querySelector: () => null }, false, null, onSteer, text, [], generating, refs.chat,
     enterHoldTimer, enterHoldChatRef, enterSteerFired, value => { refs.hold = value }, 500,
     () => { calls.steered++ }, () => { calls.sent++ }, value => value)
-  const up = e => runKeyUp(e, clock.clearTimeout, enterHoldTimer, value => { refs.hold = value }, enterSteerFired, () => { calls.sent++ })
+  const up = e => runKeyUp(e, clock.clearTimeout, enterHoldTimer, value => { refs.hold = value }, enterSteerFired,
+    () => { calls.sent++ }, enterHoldChatRef, refs.chat, generating, { querySelector: () => null })
   return { clock, calls, refs, down, up }
 }
 
@@ -195,9 +197,12 @@ test('fixed-height activity slot must leave readable line-height room and preser
   assert.match(stripRule, /overflow:\s*hidden/)
   assert.match(slotRule, /overflow:\s*hidden/)
   const activitySource = read('src/renderer/src/components/ui/ActivityStrip/ChatActivityStrip.tsx')
-  assert.match(activitySource, /items\.some\(item => item\.id === 'persistence'\) \? 28 : 12/)
+  assert.match(activitySource, /items\.length === 0 \? 0 : items\.some\(item => item\.id === 'persistence'\) \? 38 : 24/)
+  assert.match(stripCss, /line-height:\s*1\.15/)
+  assert.match(stripCss, /grid-template-rows:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/)
   assert.match(activitySource, /persistence\?\.enabled && persistence\.value/)
-  assert.match(read('src/renderer/src/components/ui/ActivityStrip/ActivityStrip.tsx'), /title=\{it\.detail \? `\$\{it\.label\} · \$\{it\.detail\}` : it\.label\}/)
-  assert.match(stripCss, /\.activity-strip\s*\{[\s\S]*?display:\s*flex;[\s\S]*?flex-wrap:\s*wrap/s,
-    'the 28px Persistence state needs a second flex line instead of clipping the first line')
+  const stripComponent = read('src/renderer/src/components/ui/ActivityStrip/ActivityStrip.tsx')
+  assert.match(stripComponent, /it\.id === 'persistence' \? ' activity-strip-item--persistence'/)
+  assert.match(stripComponent, /title=\{it\.detail \? `\$\{it\.label\} · \$\{it\.detail\}` : it\.label\}/)
+  assert.match(rule(stripCss, '.activity-strip-item--persistence'), /grid-row:\s*2/)
 })

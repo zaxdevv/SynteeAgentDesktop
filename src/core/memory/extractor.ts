@@ -117,9 +117,10 @@ export async function extractFactsFromTurn(
     await aiClient.streamChat(
       [{ role: 'user', content: prompt }],
       {
+        jsonOutput: 'object',
         onToken: (t) => { raw += t },
         onDone: () => {},
-        onError: () => {},
+        onError: error => { throw error },
       },
       'memory', // бесплатная fast-модель (ling / opencode-free)
       EXTRACT_SYSTEM_PROMPT,

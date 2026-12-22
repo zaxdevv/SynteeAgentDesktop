@@ -57,7 +57,7 @@
 
 .message-bubble {
   border-radius: var(--radius-lg);
-  padding: 10px 14px;
+  padding: var(--density-bubble-pad, 10px 14px);
   position: relative;
   min-width: 0;
   flex: 0 1 auto;
@@ -280,7 +280,7 @@
 .message-content {
   /* --chat-font-size выставляется из настроек (Внешний вид → Размер шрифта
      сообщений) через applyFontSizeToDOM; fallback 14px — прежний дефолт. */
-  font-size: var(--chat-font-size, 14px);
+  font-size: var(--chat-font-size, var(--density-font, 14px));
   line-height: 1.65;
   color: var(--text-primary);
   overflow-wrap: anywhere;

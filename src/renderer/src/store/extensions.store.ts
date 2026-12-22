@@ -182,7 +182,7 @@ export const useExtensionsStore = create<ExtensionsStore>((set, get) => ({
     // изменить запрос до ответа предыдущего, отбрасываем устаревший результат
     // (иначе более быстрый старый ответ перезапишет актуальный поиск).
     const token = ++mcpSearchToken
-    set({ mcpCatalogLoading: true, mcpCatalogSearch: query, mcpCatalogCursor: undefined, mcpCatalogError: null })
+    set({ mcpCatalogLoading: true, mcpCatalogSearch: query, mcpCatalogResults: [], mcpCatalogCursor: undefined, mcpCatalogError: null })
     try {
       const res = await window.syntee.marketplace.searchMcp({ query, limit: 30 }) as { servers: MarketplaceMcpServer[]; nextCursor?: string }
       if (token !== mcpSearchToken) return
@@ -206,14 +206,17 @@ export const useExtensionsStore = create<ExtensionsStore>((set, get) => ({
   },
 
   loadMoreMcpCatalog: async () => {
-    const { mcpCatalogCursor, mcpCatalogSearch, mcpCatalogResults } = get()
-    if (!mcpCatalogCursor) return
-    set({ mcpCatalogLoading: true })
+    const { mcpCatalogCursor, mcpCatalogSearch, mcpCatalogResults, mcpCatalogLoading } = get()
+    if (!mcpCatalogCursor || mcpCatalogLoading) return
+    const token = ++mcpSearchToken
+    set({ mcpCatalogLoading: true, mcpCatalogError: null })
     try {
       const res = await window.syntee.marketplace.searchMcp({ query: mcpCatalogSearch, limit: 30, cursor: mcpCatalogCursor }) as { servers: MarketplaceMcpServer[]; nextCursor?: string }
+      if (token !== mcpSearchToken) return
       set({ mcpCatalogResults: [...mcpCatalogResults, ...(res.servers ?? [])], mcpCatalogCursor: res.nextCursor, mcpCatalogLoading: false })
-    } catch {
-      set({ mcpCatalogLoading: false })
+    } catch (error) {
+      if (token !== mcpSearchToken) return
+      set({ mcpCatalogLoading: false, mcpCatalogError: error instanceof Error ? error.message : 'Не удалось загрузить следующую страницу MCP.' })
     }
   },
 

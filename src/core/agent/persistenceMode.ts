@@ -3,7 +3,9 @@ import { createHash, randomUUID } from 'crypto'
 import { dirname, join } from 'path'
 
 export const PERSISTENCE_MAX_PASSES = 5
-export const PERSISTENCE_MAX_DURATION_MS = 120_000
+export const PERSISTENCE_MAX_DURATION_MS = 60_000
+// Version 1 checkpoints written by previous builds can carry a longer deadline.
+const LEGACY_V1_MAX_DURATION_MS = 120_000
 export const PERSISTENCE_MAX_TOKENS = 240_000
 export const PERSISTENCE_MAX_CHECKPOINT_BYTES = 256_000
 const MAX_ACTIONS = 200
@@ -197,6 +199,15 @@ export class FilePersistenceCheckpointStore implements PersistenceCheckpointStor
     try { value = JSON.parse(buffer.toString('utf8', 0, size)) } catch (error) {
       throw new Error('Повреждённый checkpoint: требуется ручная сверка.', { cause: error })
     }
+    // Clamp only legacy data read from disk. New writes and in-memory checkpoints
+    // must pass the current validator; never rewrite or extend the original file.
+    if (value && typeof value === 'object') {
+      const saved = value as Partial<PersistenceCheckpoint>
+      if (saved.version === 1 && integer(saved.startedAt, 0, Number.MAX_SAFE_INTEGER)
+        && integer(saved.deadlineAt, saved.startedAt + PERSISTENCE_MAX_DURATION_MS + 1, saved.startedAt + LEGACY_V1_MAX_DURATION_MS)) {
+        saved.deadlineAt = saved.startedAt + PERSISTENCE_MAX_DURATION_MS
+      }
+    }
     if (!validPersistenceCheckpoint(value) || value.chatId !== chatId || value.taskGeneration !== this.generation) {
       throw new Error('Некорректный checkpoint: требуется ручная сверка.')
     }
@@ -279,11 +290,13 @@ export class PersistenceSession {
   static async start(input: {
     settings?: Partial<PersistenceSettings> | null; chatId: string; task: string; taskGeneration: string; taskFingerprint: string; workdir?: string
     facts?: string[]; plan?: Array<{ text: string; status: string }>; boundaries?: string[]; goal?: string
-    store: PersistenceCheckpointStore; now?: () => number
+    store: PersistenceCheckpointStore; now?: () => number; responseStartedAt?: number
   }): Promise<PersistenceSession> {
     const now = input.now ?? Date.now
     const settings = normalizePersistenceSettings(input.settings)
-    const startedAt = now()
+    const currentTime = now()
+    const startedAt = input.responseStartedAt ?? currentTime
+    if (!integer(startedAt, 0, currentTime)) throw new Error('Invalid persistence start time.')
     const checkpoint: PersistenceCheckpoint = {
       version: 1, id: randomUUID(), chatId: input.chatId, taskGeneration: input.taskGeneration,
       taskFingerprint: input.taskFingerprint, task: input.task.slice(0, 4000),
@@ -453,7 +466,9 @@ export class PersistenceSession {
       if (!this.settings.enabled) return this.finish('blocked', 'Persistence Mode выключен.')
       if (['completed', 'cancelled', 'failed', 'exhausted', 'blocked'].includes(this.checkpoint.status)) return this.result('Checkpoint уже завершён или заблокирован.')
       if (this.checkpoint.actions.some(action => action.status !== 'completed')) return this.finish('blocked', 'Исход внешней операции неизвестен; требуется ручная сверка, повтор запрещён.')
-      this.timer = setTimeout(() => { this.deadlineExpired = true; this.controller.abort() }, Math.max(0, this.checkpoint.deadlineAt - this.now()))
+      const remaining = this.checkpoint.deadlineAt - this.now()
+      if (remaining <= 0) return this.finish('exhausted', 'Истёк лимит времени Persistence Mode.')
+      this.timer = setTimeout(() => { this.deadlineExpired = true; this.controller.abort() }, remaining)
       let savedDraft = input.verifySavedDraft === true
       if (savedDraft && (!input.claimResume || !input.claimResume(copy(this.checkpoint)))) {
         return this.result('Checkpoint устарел или возобновление уже использовано.')

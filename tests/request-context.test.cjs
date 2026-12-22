@@ -71,12 +71,14 @@ test('billing panel shows incomplete totals even when every accepted request lac
     '../AppIcon/AppIcon': { default: () => null, __esModule: true },
     '../ContextManager/ContextManager': { default: () => null, __esModule: true },
     '../../../store/auth.store': { useAuthStore: selector => selector({ user: null }) },
+    '../../../store/settings.store': { useSettingsStore: selector => selector({ settings: { contextSettings: {} } }) },
+    '../../../../../shared/contextSettings': load('src/shared/contextSettings.ts'),
     '../../../utils/popupAnchor': {},
     './ContextRing.css': {},
   }, { document: { body: {} } })
   const markup = renderToStaticMarkup(React.createElement(ContextRing, { info: {
     total: 174500, limit: 1000000, percent: 17.45, modelId: 'audit', source: 'real',
-    breakdown: {}, systemPrompt: 12600, history: 13900, historyMessages: 2,
+    breakdown: { tools: 148000 }, systemPrompt: 12600, history: 13900, historyMessages: 2,
     toolCallsTokens: 148000, toolCallsCount: 0, currentInput: 0, reserved: 0,
     pricing: null, estimatedCostCents: 20, sessionCostCents: null, lastRequestCostCents: null,
     sessionRequests: 3, sessionUnpricedRequests: 3, sessionIncludesAuxiliary: true,

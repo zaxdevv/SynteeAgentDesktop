@@ -35,6 +35,31 @@ async function start(store, {
   return PersistenceSession.start({ ...checkpoint, chatId, task, taskGeneration, taskFingerprint, settings, store })
 }
 
+test('one 60 second deadline covers passes and verification even for a legacy 120s profile', async t => {
+  const settings = { enabled: true, mode: 'advanced', maxDurationMs: 120_000 }
+  assert.equal(PERSISTENCE_MAX_DURATION_MS, 60_000)
+  assert.equal(normalizePersistenceSettings(settings).maxDurationMs, 60_000)
+  assert.equal(normalizePersistenceSettings({ ...settings, maxDurationMs: 15_000 }).maxDurationMs, 15_000)
+  const store = memoryStore()
+  let now = 1000
+  const session = await start(store, { settings, now: () => now })
+  assert.equal(session.checkpoint.deadlineAt, 61_000)
+  const verifying = deferred()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const result = session.run({
+    executePass: async () => { now += 52_000; t.mock.timers.tick(52_000); return attempt('partial') },
+    verify: async (_, __, signal) => { verifying.resolve(signal); return new Promise(() => {}) },
+  })
+  const signal = await verifying.promise
+  now += 7999; t.mock.timers.tick(7999)
+  assert.equal(signal.aborted, false)
+  now++; t.mock.timers.tick(1)
+  assert.equal(signal.aborted, true)
+  assert.equal((await result).status, 'exhausted')
+  assert.equal(store.peek().lastAnswer, 'partial')
+  assert.equal(store.peek().status, 'exhausted')
+})
+
 test('disabled by default and advanced settings have hard pass, time, and token ceilings', async () => {
   assert.equal(normalizePersistenceSettings().enabled, false)
   const bounded = normalizePersistenceSettings({ enabled: true, mode: 'advanced', maxPasses: 500, maxDurationMs: 999_999, maxTokens: 9_999_999 })
@@ -452,6 +477,30 @@ test('verification failure and expired deadline persist a terminal result', asyn
   const result = await timed.run({ executePass: async () => { calls++; return attempt() }, verify: met })
   assert.equal(result.status, 'exhausted')
   assert.equal(calls, 0)
+})
+
+test('loading a legacy 120s file clamps its original deadline without rewriting the file or granting a fresh minute', async t => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'syntee-legacy-deadline-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const store = new FilePersistenceCheckpointStore(root, 'generation-1')
+  const first = await start(store, { now: () => 10_000 })
+  const file = path.join(root, fs.readdirSync(root)[0], fs.readdirSync(path.join(root, fs.readdirSync(root)[0]))[0])
+  const legacy = { ...first.checkpoint, deadlineAt: 130_000, status: 'running', pass: 1, lastAnswer: 'saved' }
+  fs.writeFileSync(file, JSON.stringify(legacy))
+  const saved = await store.load('chat-1')
+  assert.equal(saved.deadlineAt, 70_000)
+  assert.equal(persistenceResumeIssue(saved, { enabled: true }, 69_999), null)
+  assert.match(persistenceResumeIssue(saved, { enabled: true }, 70_000), /исчерпан/)
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).deadlineAt, 130_000)
+  fs.writeFileSync(file, JSON.stringify({ ...legacy, deadlineAt: 130_001 }))
+  await assert.rejects(store.load('chat-1'), /checkpoint/)
+})
+
+test('preparation counts towards the deadline and an expired response cannot start a provider call', async () => {
+  const session = await start(memoryStore(), { responseStartedAt: 1000, now: () => 61_000 })
+  assert.equal(session.checkpoint.deadlineAt, 61_000)
+  const result = await session.run({ executePass: async () => assert.fail('expired'), verify: met })
+  assert.equal(result.status, 'exhausted')
 })
 
 test('restore requires the exact generation and task fingerprint', async () => {

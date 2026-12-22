@@ -1,6 +1,6 @@
 import { join, resolve } from 'path'
 import { getChatGoal, getChatModes, getChatWorkdirContext, getDB, getMessagesPage } from '../../core/db'
-import { FilePersistenceCheckpointStore, persistenceResumeIssue, persistenceTaskFingerprint } from '../../core/agent/persistenceMode'
+import { FilePersistenceCheckpointStore, normalizePersistenceSettings, persistenceResumeIssue, persistenceTaskFingerprint } from '../../core/agent/persistenceMode'
 import type { PersistenceCheckpointStatus, PersistenceModeSettings } from '../../shared/assistants'
 import type { Message } from '../../shared/types'
 import { activeRunMeta, activeRuns, chatQueues, compactRuns } from './chatShared'
@@ -98,10 +98,11 @@ export async function getPersistenceRecovery(
   const reason = persistenceChatBusy(chatId, !ignoreRecoveryReservation) ? 'В чате уже идёт работа.'
     : recoveryModeIssue(chatId, checkpoint.workdir) ?? (storage.resumeClaimed(chatId)
       ? 'Попытка возобновления уже использована.' : persistenceResumeIssue(checkpoint, settings))
+  const limits = normalizePersistenceSettings(settings)
   const info: PersistenceCheckpointStatus = {
     status: checkpoint.status, pass: checkpoint.pass,
-    passLimit: Math.min(checkpoint.passLimit, settings?.maxPasses ?? checkpoint.passLimit),
-    deadlineAt: Math.min(checkpoint.deadlineAt, checkpoint.startedAt + (settings?.maxDurationMs ?? 120_000)),
+    passLimit: Math.min(checkpoint.passLimit, limits.maxPasses),
+    deadlineAt: Math.min(checkpoint.deadlineAt, checkpoint.startedAt + limits.maxDurationMs),
     reason, resume: reason ? null : { checkpointId: checkpoint.id, taskGeneration: checkpoint.taskGeneration },
   }
   return { userMessage: current, info }

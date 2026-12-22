@@ -267,12 +267,14 @@ export class Agent {
   private autoReviewCorrection: { remaining: number; roundsRemaining: number; textOnly: boolean; allowedActions: Set<string> } | null = null
   /** Worker starts once per response; this generation is supplied by main, never inferred from chat id alone. */
   taskGeneration?: string
+  /** Start of this response in main, before preparing the worker (not enqueue time). */
+  persistenceStartedAt?: number
   resumePersistence?: { checkpointId: string }
   /** Main supplies the authoritative eligibility decision from IPC/DB. */
   persistenceEligible?: boolean
   persistenceStatus?: 'ready' | 'running' | 'completed' | 'failed' | 'cancelled' | 'exhausted' | 'approval_required' | 'blocked'
   private activePersistence: PersistenceSession | null = null
-  private persistenceActionContext: PersistencePassContext | null = null
+  private persistenceActionContext: (PersistencePassContext & { route: Pick<ModelAssignment, 'providerId' | 'modelId'> }) | null = null
   private persistenceBudgetExhausted = false
   private persistenceBlockedAction: string | undefined
   private janitorRoundCounter = 0
@@ -537,10 +539,11 @@ export class Agent {
         if (input.signal.aborted) return
         used = observedRequestTokens(prompt, completion)
         input.onUsage?.(prompt, completion, read, write)
-      }, undefined, undefined, undefined, { reasoningValue: '' }, charge.local,
+      }, undefined, undefined, undefined, { reasoningValue: '', jsonOutput: 'object', bounded: true }, charge.local,
     ), input.signal)
     input.signal.throwIfAborted()
     if (!settle(used)) throw new Error('Автопроверка остановлена: недостаточно бюджета.')
+    if (answer.tool_calls?.length) return null
     const verdict = parseAutoReviewVerdict(answer.content)
     if (!verdict) return null
     if (verdict.status === 'issues' && !validateAutoReviewEvidenceLinks(verdict.issues, input.evidence)) return null
@@ -714,8 +717,16 @@ export class Agent {
       return this.runInternal(userMessage, callbacks, maxSteps, signal, systemPrompt, history, toolSchemas, options)
     }
     if (signal?.aborted) { callbacks.onDone(''); return }
+    // The main process already substituted the per-chat assignment in this worker's snapshot.
+    // Pin both IDs for the whole turn, including verification and any revised passes.
+    const selected = (this.store.get('modelAssignments') as ModelAssignment[] | undefined)?.find(item => item.role === 'main')
+    if (!selected?.providerId?.trim() || !selected.modelId?.trim() || !this.mainProvider()) {
+      callbacks.onError(new Error('Persistence Mode: модель чата или её провайдер недоступны. Проверьте выбор модели и подключение. Запрос не отправлен.'))
+      return
+    }
+    const chatRoute = { providerId: selected.providerId, modelId: selected.modelId, reasoningValue: '', bounded: true }
     if (!this.canBoundReviewModel()) {
-      callbacks.onError(new Error('Persistence Mode: выбранный провайдер не поддерживает ограничение генерации. Смените модель или выключите режим.'))
+      callbacks.onError(new Error('Persistence Mode: проверьте адрес и авторизацию модели чата. Для работы нужен провайдер с лимитом генерации.'))
       return
     }
     const store = new FilePersistenceCheckpointStore(join(userDataPath, 'persistence-checkpoints'), taskGeneration)
@@ -740,7 +751,8 @@ export class Agent {
         if (!restored || signal?.aborted) throw new Error('Checkpoint устарел или уже использован.')
         session = restored
       } else {
-        session = await PersistenceSession.start({ ...binding, task: redact(userMessage), workdir: this.workdir })
+        session = await PersistenceSession.start({ ...binding, task: redact(userMessage), workdir: this.workdir,
+          responseStartedAt: this.persistenceStartedAt })
       }
     } catch (error) {
       log('[Persistence] setup stopped: %s', redact(error instanceof Error ? error.message : String(error)))
@@ -771,7 +783,7 @@ export class Agent {
           let plan: Array<{ text: string; status: string }> | undefined
           this.persistenceBlockedAction = undefined
           this.persistenceBudgetExhausted = false
-          this.persistenceActionContext = context
+          this.persistenceActionContext = { ...context, route: chatRoute }
           const passCallbacks: AgentCallbacks = {
             ...callbacks,
             signal: context.signal,
@@ -846,21 +858,22 @@ export class Agent {
               if (verifySignal.aborted) return
               used = observedRequestTokens(prompt, completion)
               callbacks.onUsage?.(prompt, completion, read, write)
-            }, undefined, undefined, undefined, { reasoningValue: '' }, charge.local,
+            }, undefined, undefined, undefined, { ...chatRoute, jsonOutput: 'persistence' }, charge.local,
           ), verifySignal)
+          verifySignal.throwIfAborted()
           if (!await settle(used)) return { status: 'exhausted', detail: 'Проверка вышла за оставшийся бюджет.' }
-          const verdict = parsePersistenceVerdict(response.content)
-          if (!verdict) return { status: 'error', detail: 'Проверяющий не вернул однозначный вердикт.' }
+          const verdict = response.tool_calls?.length ? null : parsePersistenceVerdict(response.content)
+          if (!verdict) return { status: 'error', detail: 'Проверка не подтверждена: нужен JSON со статусом met или not_met и пояснением detail, без вызова инструментов.' }
           return { ...verdict, detail: redact(verdict.detail) }
         },
         onStatus: checkpoint => callbacks.onStatus?.(
-          `Persistence Mode · проход ${checkpoint.pass}/${Math.min(checkpoint.passLimit, persistence.maxPasses)} · ${checkpoint.tokensSpent}/${checkpoint.tokenLimit} токенов`),
+          `Persistence Mode · ${chatRoute.modelId} · проход ${checkpoint.pass}/${Math.min(checkpoint.passLimit, persistence.maxPasses)} · ${checkpoint.tokensSpent}/${checkpoint.tokenLimit} токенов`),
       })
       this.persistenceStatus = result.status
       const draft = liveDraft || result.checkpoint.lastAnswer
       const detail = signal?.aborted || result.status === 'cancelled' ? 'Остановлено' : redact(result.detail)
       final = {
-        answer: session.signal.aborted || signal?.aborted ? '' : result.status === 'completed' ? draft
+        answer: result.status === 'cancelled' || signal?.aborted ? '' : result.status === 'completed' ? draft
           : [`Persistence Mode: ${detail}`, !resume && draft && `**Неподтверждённый черновик:**\n\n${draft}`].filter(Boolean).join('\n\n'),
         detail,
         error: result.status === 'failed' && (resume !== undefined || !draft),
@@ -1752,7 +1765,7 @@ export class Agent {
                 callId: `pending-${step}-${index}`,
               })
             },
-            bounded ? { reasoningValue: '' } : phaseModelOverride,
+            bounded ? { ...persistenceContext?.route, reasoningValue: '', bounded: true } : phaseModelOverride,
             charge?.local ?? (local ? { ...local.settings,
               maxOutputTokens: Math.min(localSampling(local.settings).maxTokens, localReportReserve(realContextWindow)) } : undefined),
           )

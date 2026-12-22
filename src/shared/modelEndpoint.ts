@@ -84,6 +84,45 @@ export function modelEndpointLabel(provider: Connection): string {
   } catch { return '' }
 }
 
+// Protocol fields belong to the agent, not to the provider-specific extension object.
+const reservedChatFields = new Set([
+  'model', 'messages', 'input', 'prompt', 'instructions', 'system', 'stream', 'stream_options', 'n',
+  'tools', 'tool_choice', 'functions', 'function_call', 'parallel_tool_calls', 'max_tokens',
+  'max_output_tokens', 'max_completion_tokens', 'response_format', 'json_schema', 'strict', 'text',
+  'thinking', 'reasoning', 'reasoning_effort', 'enable_thinking', 'store', 'previous_response_id',
+  'headers', 'url', 'method', 'body', 'api_key', 'apikey', 'authorization', 'modalities',
+])
+
+/** Validate at edit/save time and again for profiles loaded from disk. Never echo the body on error. */
+export function parseChatBody(provider: Pick<Provider, 'chatBody' | 'jsonCapability'>): Record<string, unknown> | undefined {
+  if (provider.jsonCapability !== undefined && !['unknown', 'unsupported', 'object', 'schema', 'strict_schema'].includes(provider.jsonCapability)) {
+    throw new Error('Неизвестный режим JSON-ответа чата.')
+  }
+  const raw = provider.chatBody
+  if (raw === undefined || raw === '') return undefined
+  if (typeof raw !== 'string') throw new Error('Параметры чата должны быть текстом JSON.')
+  if (raw.length > 32768 || new TextEncoder().encode(raw).length > 32768) throw new Error('JSON чата больше 32 КБ.')
+  if (!raw.trim()) return undefined
+  let parsed: unknown
+  try { parsed = JSON.parse(raw) } catch { throw new Error('Исправьте синтаксис JSON в параметрах чата.') }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Для чата нужен JSON-объект, например {"top_p":0.9}.')
+  const check = (node: unknown, depth: number): void => {
+    if (depth > 32) throw new Error('JSON чата содержит больше 32 уровней вложенности.')
+    if (typeof node === 'number' && !Number.isFinite(node)) throw new Error('Число в JSON чата выходит за допустимые пределы.')
+    if (!node || typeof node !== 'object') return
+    for (const [key, child] of Object.entries(node)) {
+      const lower = key.toLowerCase()
+      if (depth === 0 && reservedChatFields.has(lower)) throw new Error(`Поле «${lower}» в JSON чата задаёт приложение. Уберите его.`)
+      if (/^(?:__proto__|constructor|prototype|authorization|(?:x[-_])?api[-_]?key|access[-_]?token|password|secret)$/i.test(key)) {
+        throw new Error('JSON чата содержит служебное поле или ключ доступа. Для авторизации используйте отдельное поле.')
+      }
+      check(child, depth + 1)
+    }
+  }
+  check(parsed, 0)
+  return parsed as Record<string, unknown>
+}
+
 /** Custom providers sometimes give a complete generation URL instead of an SDK root. */
 export function chatRequestUrl(provider: Pick<Provider, 'baseUrl' | 'chatEndpoint'>): URL {
   const parsed = parseModelEndpoint(provider.chatEndpoint, 'POST')

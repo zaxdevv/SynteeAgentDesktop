@@ -8,9 +8,19 @@
   width: 100%;
   min-width: 0;
   overflow: hidden;
-  font-size: 11px;
-  line-height: 1;
+  font-size: max(10px, calc(var(--density-font, 14px) - 3px));
+  line-height: 1.15;
   color: var(--text-muted);
+  flex-wrap: wrap;
+}
+
+.activity-strip:has(.activity-strip-item--persistence) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  align-content: stretch;
+  column-gap: 8px;
+  row-gap: 2px;
 }
 
 .activity-strip-item {
@@ -22,9 +32,21 @@
   overflow: hidden;
 }
 
-.activity-strip-item + .activity-strip-item {
+.activity-strip-item + .activity-strip-item:not(.activity-strip-item--persistence) {
   border-left: 1px solid color-mix(in srgb, var(--text-muted) 22%, transparent);
   padding-left: 14px;
+}
+
+/* Persistence owns the second row in the paired 38px activity rail. */
+.activity-strip-item--persistence {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  border-left: 0;
+  padding-left: 0;
+  overflow: hidden;
 }
 
 .activity-strip-spinner {

@@ -604,6 +604,8 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
   // Check both channels against the same live policy after async lookup.
   const live = getMemorySettings()
   if (!live.enabled) return []
+  // Identity follows provenance. Same text can contain distinct project IDs,
+  // instructions, dates, or source rows; only identity duplicates are droppable.
   const seen = new Set<string>()
   const merged: MultiSourceResult[] = []
   const pushDedup = (r: MultiSourceResult): void => {
@@ -618,8 +620,9 @@ export async function searchAllSources(params: SearchMemoryParams): Promise<Mult
         if (tag && tag !== branch) return
       }
     } else if (!live.chat || (chatOnly && r.chatId !== chatId)) return
-    // A common prefix is not identity: the differing tail can be a prohibition.
-    const dedupKey = r.content.replace(/\s+/g, ' ').trim()
+    const sourceId = r.sourceId ?? r.item?.id ?? r.messageId
+    const dedupKey = sourceId ? JSON.stringify([r.source, sourceId]) : undefined
+    // Without a stable identity, neither equal text nor equal timestamps prove a duplicate.
     if (dedupKey && seen.has(dedupKey)) return
     if (dedupKey) seen.add(dedupKey)
     merged.push(r)

@@ -277,6 +277,7 @@ function loadClient(FakeSDK, overrides = {}) {
     '../tokens/modelCatalog': { getCatalogModel: () => null },
     '../../shared/roundRobin': { getNextApiKey: providers => ({ key: 'fixture', updatedProviders: providers }) },
     '../../shared/modelEndpoint': load('src/shared/modelEndpoint.ts'),
+    './providerJson': load('src/core/ai/providerJson.ts'),
     './keyFailover': { KeyFailover: class { forProvider() { return undefined } } },
     '../../shared/localInference': { localInferenceUrl: () => undefined },
     '../../shared/constants': constants,
@@ -333,7 +334,8 @@ test('AIClient SDK boundary counts complete, plugin tools, empty-stream fallback
 
     queued.push({ choices: [{ message: { tool_calls: [{ id: 't1', type: 'function', function: { name: 'fixture_tool', arguments: '{}' } }] } }], usage: { prompt_tokens: 40, completion_tokens: 4 } })
     queued.push({ choices: [{ message: { content: 'tool-result' } }], usage: { prompt_tokens: 50, completion_tokens: 5 } })
-    assert.equal(await client.completeWithTools([{ role: 'user', content: 'hello' }], [], async () => 'tool output'), 'tool-result')
+    const allowed = [{ type: 'function', function: { name: 'fixture_tool', parameters: { type: 'object' } } }]
+    assert.equal(await client.completeWithTools([{ role: 'user', content: 'hello' }], allowed, async () => 'tool output'), 'tool-result')
 
     queued.push({ data: [{ embedding: [0.1, 0.2] }], usage: { prompt_tokens: 7, total_tokens: 7 } })
     assert.deepEqual(await client.embed('fixture'), [0.1, 0.2])
@@ -476,6 +478,135 @@ test('Go routing recognizes explicit IDs and only the official custom endpoints'
   assert.ok(constants.isOpencodeGo('https://opencode.ai/zen/go/v1'))
   for (const base of ['https://opencode.ai/zen/v1', 'https://opencode.ai/inference/gone', 'https://example.com/?q=opencode.ai/inference/go', 'http://opencode.ai/inference/go']) {
     assert.equal(constants.isOpencodeGo(base), false)
+  }
+})
+
+test('JSON negotiation is opt-in: real SDK wire shape, no format on ordinary prompts and no strict without capability', async () => {
+  const { OpenAI } = require('openai')
+  const bodies = []
+  class WireSDK extends OpenAI {
+    constructor(options) {
+      super({ ...options, fetch: async (_url, init) => {
+        const body = JSON.parse(init.body)
+        bodies.push(body)
+        const msg = { content: '{"status":"met","detail":"ok"}' }
+        if (!body.stream) return Response.json({ choices: [{ message: msg }] })
+        return new Response('data: ' + JSON.stringify({ choices: [{ delta: msg, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n',
+          { headers: { 'content-type': 'text/event-stream' } })
+      } })
+    }
+  }
+  const { AIClient } = loadClient(WireSDK)
+  const provider = { type: 'custom', id: 'custom-1', enabled: true, baseUrl: 'https://proxy.invalid/v1', apiKey: 'fixture' }
+  const data = { providers: [provider], modelAssignments: [{ role: 'main', providerId: provider.id, modelId: 'actual' }] }
+  const client = new AIClient({ get: (name, fallback) => data[name] ?? fallback })
+  const messages = [{ role: 'user', content: 'Return JSON' }]
+  const send = () => client.chatWithTools(messages, [], undefined, 'main', ...Array(8).fill(undefined), { jsonOutput: 'persistence' })
+  for (const mode of ['unknown', 'unsupported', 'object', 'schema', 'strict_schema']) {
+    provider.jsonCapability = mode
+    await send()
+    const body = bodies.at(-1)
+    assert.equal(body.model, 'actual')
+    assert.ok(!('tools' in body) && !('tool_choice' in body))
+    if (mode === 'unknown' || mode === 'unsupported') assert.ok(!('response_format' in body))
+    else if (mode === 'object') assert.deepEqual(body.response_format, { type: 'json_object' })
+    else {
+      assert.equal(body.response_format.type, 'json_schema')
+      assert.equal(body.response_format.json_schema.strict, mode === 'strict_schema' ? true : undefined)
+      assert.deepEqual(body.response_format.json_schema.schema.properties.status.enum, ['met', 'not_met'])
+    }
+  }
+  await client.chatWithTools(messages, [])
+  assert.ok(!('response_format' in bodies.at(-1)))
+  await client.complete(messages, 'main', undefined, { jsonOutput: 'object' })
+  assert.deepEqual(bodies.at(-1).response_format, { type: 'json_object' })
+  await client.streamChat(messages, { jsonOutput: 'object', onDone() {}, onToken() {}, onError(e) { throw e } })
+  assert.deepEqual(bodies.at(-1).response_format, { type: 'json_object' })
+  provider.type = 'openai'; provider.baseUrl = 'https://api.openai.com/v1'; data.modelAssignments[0].modelId = 'gpt-5-mini'
+  await send()
+  assert.ok(!('temperature' in bodies.at(-1)) && !('max_tokens' in bodies.at(-1)))
+  assert.ok(bodies.at(-1).max_completion_tokens > 0)
+  assert.equal(bodies.at(-1).response_format.json_schema.strict, true)
+})
+
+test('Responses uses the explicit provider, no empty tools, and final argument JSON rather than an invented empty object', async () => {
+  const bodies = []
+  const events = [
+    [{ type: 'response.output_text.delta', delta: 'answer' }, { type: 'response.completed' }],
+    [{ type: 'response.output_item.added', item: { type: 'function_call', id: 'item', call_id: 'call', name: 'lookup' } },
+      { type: 'response.function_call_arguments.delta', item_id: 'item', delta: '{"q":' },
+      { type: 'response.function_call_arguments.done', item_id: 'item', arguments: '{"q":"text"}' }, { type: 'response.completed' }],
+  ]
+  class SDK {
+    constructor() {
+      this.chat = { completions: { create: () => assert.fail('wrong route') } }
+      this.embeddings = { create() {} }
+      this.responses = { create: async body => { bodies.push(body); return packets(events.shift()) } }
+    }
+  }
+  const { AIClient } = loadClient(SDK)
+  const provider = { id: 'opencode-free', type: 'opencode-free', baseUrl: 'https://fixture.invalid/v1', enabled: true, apiKey: 'fixture' }
+  const client = new AIClient({ get: (name, fallback) => name === 'providers' ? [provider] : fallback })
+  const send = tools => client.chatWithTools([], tools, undefined, 'main', ...Array(8).fill(undefined), { providerId: provider.id, modelId: 'muse-spark-demo' })
+  assert.equal((await send([])).content, 'answer')
+  assert.ok(!('tools' in bodies[0]) && !('tool_choice' in bodies[0]))
+  const result = await send([{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }])
+  assert.equal(result.tool_calls[0].function.arguments, '{"q":"text"}')
+  assert.equal(bodies[1].tools[0].name, 'lookup')
+  const added = { type: 'response.output_item.added', item: { type: 'function_call', id: 'item', call_id: 'id', name: 'lookup' } }
+  events.push([added, { type: 'response.completed' }], [added, added], [{ type: 'response.incomplete' }],
+    [{ type: 'response.output_text.delta', delta: 'partial' }])
+  await assert.rejects(send([]), /JSON/)
+  await assert.rejects(send([]), /повторный/)
+  await assert.rejects(send([]), /не завершён/)
+  await assert.rejects(send([]), /оборвался/)
+  assert.equal(bodies.length, 6)
+})
+
+test('format errors and truncated verification are not paid twice or exposed as success', async () => {
+  const replies = [400, 422].map(status => Object.assign(new Error('unsupported response_format: fixture-secret'), { status }))
+  replies.push(packets([{ choices: [{ delta: { content: '{"status":"met"}' }, finish_reason: 'length' }] }]))
+  replies.push(packets([{ choices: [{ delta: { refusal: '{"status":"met"}' }, finish_reason: 'stop' }] }]))
+  let requests = 0
+  class SDK {
+    constructor() {
+      this.chat = { completions: { create: async () => {
+        requests++
+        const next = replies.shift()
+        if (next instanceof Error) throw next
+        return next
+      } } }
+      this.embeddings = this.responses = { create() {} }
+    }
+  }
+  const provider = { id: 'custom-fixture', type: 'custom', enabled: true, baseUrl: 'https://proxy.invalid/v1', jsonCapability: 'object' }
+  const data = { providers: [provider], modelAssignments: [{ role: 'main', modelId: 'actual', providerId: provider.id }] }
+  const { AIClient } = loadClient(SDK)
+  const client = new AIClient({ get: (name, fallback) => data[name] ?? fallback })
+  const verify = () => client.chatWithTools([], [], undefined, 'main', ...Array(8).fill(undefined), { jsonOutput: 'persistence', bounded: true })
+  for (const status of [400, 422]) {
+    await assert.rejects(verify(), e => e.message.includes('JSON') && e.message.includes(String(status)) && !e.message.includes('fixture-secret'))
+  }
+  await assert.rejects(verify(), /JSON/)
+  await assert.rejects(verify(), /JSON/)
+  assert.equal(requests, 4)
+})
+
+test('plugin tool round validates the entire JSON batch before executing any callback', async () => {
+  const valid = { type: 'function', id: 'first', function: { name: 'lookup', arguments: '{}' } }
+  const schema = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }]
+  for (const bad of [valid, { ...valid, id: 'second', function: { ...valid.function, name: 'other' } },
+    ...['', '[]', 'null', '1', '{"unfinished":'].map(args => ({ ...valid, id: 'second', function: { ...valid.function, arguments: args } }))]) {
+    let executions = 0
+    class SDK {
+      constructor() {
+        this.chat = { completions: { create: async () => ({ choices: [{ message: { tool_calls: [valid, bad] } }] }) } }
+        this.embeddings = this.responses = { create() {} }
+      }
+    }
+    const { AIClient } = loadClient(SDK)
+    await assert.rejects(new AIClient({ get: (_name, fallback) => fallback }).completeWithTools([], schema, async () => { executions++ }), /JSON|инструмент/i)
+    assert.equal(executions, 0)
   }
 })
 

@@ -1,5 +1,5 @@
 import type { Provider } from '../../shared/types'
-import { chatRequestUrl } from '../../shared/modelEndpoint'
+import { chatRequestUrl, parseChatBody } from '../../shared/modelEndpoint'
 
 const MAX_REPLY_BYTES = 8 * 1024 * 1024
 const badReply = (message: string) => Response.json({ error: { message } }, { status: 422 })
@@ -61,6 +61,7 @@ async function asStream(response: Response): Promise<Response> {
 /** Only OpenAI-compatible custom providers opt in. Keep chat credentials on the configured origin. */
 export function customChatFetch(provider: Provider, send: typeof fetch, unsupported: Set<string>): typeof fetch {
   const target = chatRequestUrl(provider)
+  const extra = parseChatBody(provider)
   const auth = provider.chatAuth ?? 'bearer'
   return async (input, init) => {
     if (input instanceof Request) throw new Error('Для чата требуется URL запроса.')
@@ -74,32 +75,35 @@ export function customChatFetch(provider: Provider, send: typeof fetch, unsuppor
     }
     const options = { ...init, headers, redirect: 'error' as const }
     if (!url.pathname.endsWith('/chat/completions')) return send(url, options)
+    options.signal?.throwIfAborted()
     const body = init?.body
-    if (typeof body !== 'string' || !/"stream"\s*:\s*true\b/.test(body)) return send(target, options)
-    // On the ordinary streaming path reuse the SDK body byte-for-byte, even for
-    // multi-megabyte prompts. Parse it only if this route needs compatibility.
-    let request: { model: string; stream: boolean; stream_options?: unknown } | undefined
-    let omitOptions = ''
-    let noStream = ''
-    const parsedRequest = () => {
-      if (request) return request
-      const parsed = JSON.parse(body)
-      const scope = JSON.stringify([provider.id, target.href, parsed.model])
-      omitOptions = scope + ':options'
-      noStream = scope + ':stream'
-      return (request = parsed as { model: string; stream: boolean; stream_options?: unknown })
+    if (typeof body !== 'string') {
+      if (extra) throw new Error('Для параметров чата требуется тело запроса JSON.')
+      return send(target, options)
     }
+    // Read the top-level flag, not a nested "stream" in a tool schema or vendor options.
+    const request = JSON.parse(body) as { model: string; stream?: boolean; stream_options?: unknown }
+    const serialize = () => {
+      // The SDK calculated this for its original body, not the rewritten UTF-8 bytes.
+      headers.delete('content-length')
+      options.body = JSON.stringify(request)
+    }
+    if (extra) {
+      Object.assign(request, extra)
+      serialize()
+    }
+    if (request.stream !== true) return send(target, options)
+    const scope = JSON.stringify([provider.id, target.href, request.model])
+    const omitOptions = scope + ':options'
+    const noStream = scope + ':stream'
     // Retry only an explicit pre-generation validation failure. Never retry
     // timeouts, partial output, a content policy error or an unknown 400 here.
     for (let attempt = 0; ; attempt++) {
       options.signal?.throwIfAborted()
-      if (unsupported.size) {
-        const parsed = parsedRequest()
-        if (unsupported.has(noStream)) parsed.stream = false
-        if (!parsed.stream || unsupported.has(omitOptions)) {
-          delete parsed.stream_options
-          options.body = JSON.stringify(parsed)
-        }
+      if (unsupported.has(noStream)) request.stream = false
+      if (!request.stream || unsupported.has(omitOptions)) {
+        delete request.stream_options
+        serialize()
       }
       const response = await send(target, options)
       if (response.ok) {
@@ -113,11 +117,11 @@ export function customChatFetch(provider: Provider, send: typeof fetch, unsuppor
       if (attempt >= 2 || ![400, 422].includes(response.status)) return response
       const detail = await readReply(response.clone(), 8192)
       if (!/unsupported|not supported|does not support|unrecognized|unknown|not allowed|unexpected|extra_forbidden|extra inputs|not permitted/i.test(detail)) return response
-      const parsed = parsedRequest()
-      // Validation knowledge is only a small route cache, never an unbounded history of model IDs.
+      // Do not mistake a JSON format rejection for a streaming error.
+      if (/\b(?:response_format|json_schema|json_object)\b/i.test(detail)) return response
       if (unsupported.size >= 256) unsupported.delete(unsupported.values().next().value!)
-      if (parsed.stream_options && /stream_options|include_usage/i.test(detail)) unsupported.add(omitOptions)
-      else if (parsed.stream && /\bstream(?:ing)?\b/i.test(detail) && !/stream_options|include_usage/i.test(detail)) unsupported.add(noStream)
+      if (request.stream_options && /stream_options|include_usage/i.test(detail)) unsupported.add(omitOptions)
+      else if (request.stream && /\bstream(?:ing)?\b/i.test(detail) && !/stream_options|include_usage/i.test(detail)) unsupported.add(noStream)
       else return response
       void response.body?.cancel().catch(() => {})
     }

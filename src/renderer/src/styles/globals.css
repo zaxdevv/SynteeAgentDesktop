@@ -217,6 +217,13 @@ body {
 }
 
 /* ── DENSITY — compact / comfortable / spacious ────────────────── */
+[data-density="comfortable"] {
+  --density-gap: 12px;
+  --density-pad-y: 10px;
+  --density-font: 14px;
+  --density-bubble-pad: 12px 16px;
+  --density-chat-gap: 16px;
+}
 [data-density="compact"] {
   --density-gap: 8px;
   --density-pad-y: 6px;

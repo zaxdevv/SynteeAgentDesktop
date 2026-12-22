@@ -103,7 +103,7 @@ export function normalizePersistenceModeSettings(value?: Partial<PersistenceMode
     ? {
         enabled: value?.enabled === true, mode: 'advanced',
         maxPasses: clamp(value?.maxPasses, 3, 1, 5),
-        maxDurationMs: clamp(value?.maxDurationMs, 60_000, 5_000, 120_000),
+        maxDurationMs: clamp(value?.maxDurationMs, 60_000, 5_000, 60_000),
         maxTokens: clamp(value?.maxTokens, 40_000, 1_000, 240_000),
       }
     : { enabled: value?.enabled === true, mode: 'simple', maxPasses: 3, maxDurationMs: 60_000, maxTokens: 40_000 }

@@ -49,13 +49,13 @@ test('ChatPage keeps virtualized rows width-aware and the canvas typography/over
   assert.match(chatSource, /chatTrackWidthRef\.current = nextWidth[\s\S]{0,180}virtualizer\.measure\(\)/)
   assert.match(chatSource, /getChatRowHeightCacheKey\(id, chatTrackWidthRef\.current\)/)
   assert.match(chatSource, /ref=\{chatMessageTrackRef\}/)
-  assert.match(chatSource, /style=\{\{\.\.\.itemStyle, transform: `translateY\(\$\{vItemStart\}px\)` \}\}/)
+  assert.match(chatSource, /style=\{\{\s*\.\.\.itemStyle,\s*transform:\s*`translateY\(\$\{vItemStart\}px\)`\s*\}\}/)
   assert.doesNotMatch(chatSource, /itemStyle[\s\S]{0,180}height:/)
   assert.match(chatCss, /\.chat-main\s*\{[\s\S]{0,350}overflow:\s*hidden/)
   assert.match(chatCss, /\.chat-messages\s*\{[\s\S]{0,260}overflow-y:\s*auto[\s\S]{0,80}overflow-x:\s*hidden/)
-  assert.match(chatCss, /\.chat-main \.message-wrap\s*\{\s*padding:\s*6px var\(--chat-side-gutter\)/)
+  assert.match(chatCss, /\.chat-main \.message-wrap\s*\{[^}]*padding-inline:\s*var\(--chat-side-gutter\)/)
   assert.match(chatCss, /\.chat-main\.split-chat-pane\s*\{[\s\S]{0,180}--chat-content-max:/)
-  assert.match(bubbleCss, /\.message-content\s*\{[\s\S]{0,180}line-height:\s*1\.65/)
+  assert.match(bubbleCss, /\.message-content\s*\{[^}]*\bline-height:\s*1\.65\s*;/)
 })
 
 test('Chromium visual diagnostic: long rows do not overlap after right-panel resize', { skip: chrome ? false : 'Chrome/Chromium is not installed' }, () => {

@@ -163,8 +163,9 @@ export function submitRunSteer(run: ActiveRun, card: SteerCard, payload: {
   }
   const existing = pending.get(card.steerId)
   if (existing) return existing.result
-  const { promise, resolve } = Promise.withResolvers<boolean>()
-  pending.set(card.steerId, { card, result: promise, settle: resolve })
+  let settle!: (accepted: boolean) => void
+  const promise = new Promise<boolean>(resolve => { settle = resolve })
+  pending.set(card.steerId, { card, result: promise, settle })
   try {
     run.worker.postMessage({ type: 'steer', steerId: card.steerId, ...payload })
   } catch (error) {
@@ -253,6 +254,7 @@ async function runChatSendScoped(
     assistantMsgId: string,
   ): Promise<{ userMsg: Message; assistantMsgId: string }> {
     const recoveryRun = params.resumePersistence !== undefined
+    const responseStartedAt = Date.now()
     let summaryTaskId: string | undefined
     if (!params.incognito && !recoveryRun && !params.sideChatParentId) {
       try {
@@ -299,7 +301,7 @@ async function runChatSendScoped(
       const dbId = params.sideChatParentId ?? params.chatId
       const chatModel = getChatModel(dbId)
       if (chatModel) {
-        const assignments = (storeData.modelAssignments as Array<{ role: string; modelId: string; providerId: string }> | undefined) ?? []
+        const assignments = [...((storeData.modelAssignments as Array<{ role: string; modelId: string; providerId: string }> | undefined) ?? [])]
         const idx = assignments.findIndex(a => a.role === 'main')
         const override = { role: 'main', modelId: chatModel.modelId, providerId: chatModel.modelProvider }
         if (idx >= 0) assignments[idx] = override
@@ -312,7 +314,10 @@ async function runChatSendScoped(
         const chatReasoning = getChatReasoning(dbId)
         if (chatReasoning !== null) storeData.reasoningValue = chatReasoning
       }
-    } catch { /* ok — чат мог быть удалён */ }
+    } catch (error) {
+      // A failed lookup is not the same as a chat with no override. Never send its content to a fallback provider.
+      if (!params.incognito) throw new Error('Не удалось прочитать модель чата. Проверьте доступность чата и повторите отправку.', { cause: error })
+    }
 
     const mainAssignment = (storeData.modelAssignments as Array<{ role: string; modelId: string; providerId: string }> | undefined)
       ?.find(a => a.role === 'main')
@@ -1226,6 +1231,7 @@ if (!recoveryRun && !isIncognitoRun) {
         userDataPath: app.getPath('userData'),
         taskGeneration: params.resumePersistence?.taskGeneration ?? (persistenceEligible ? userMsg.id : undefined),
         persistenceEligible: recoveryRun || persistenceEligible,
+        persistenceStartedAt: persistenceEligible && !recoveryRun ? responseStartedAt : undefined,
         persistenceCheckpointId: params.resumePersistence?.checkpointId,
         verificationCommand,
         projectId: chatProjectId,
@@ -2519,6 +2525,7 @@ if (!recoveryRun && !isIncognitoRun) {
                 success: true,
                 results: results.map(r => ({
                   source: r.source,
+                  sourceId: r.sourceId ?? r.item?.id ?? r.messageId,
                   title: r.item?.title ?? null,
                   content: r.content,
                   score: r.score,

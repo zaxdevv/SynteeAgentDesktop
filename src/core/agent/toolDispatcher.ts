@@ -586,6 +586,7 @@ export class ToolDispatcher {
           for (const r of sorted) {
             const scoreStr = r.score.toFixed(2)
             const meta: string[] = []
+            if (r.sourceId) meta.push(`id: ${r.sourceId}`)
             if (r.chatTitle) meta.push(`chat: ${r.chatTitle}`)
             if (r.role) meta.push(r.role)
             if (r.date) meta.push(new Date(r.date).toISOString().slice(0, 10))

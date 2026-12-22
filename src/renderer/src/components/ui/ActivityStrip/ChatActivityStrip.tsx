@@ -162,13 +162,13 @@ export default function ChatActivityStrip() {
     })
   }
 
-  // Слот анимируется по высоте: нет активностей → 0 (не занимает разметку),
-  // есть → 12px. Плавное появление/исчезновение, чат не дёргается рывком.
+  const activityRows = items.length === 0 ? 0 : items.some(item => item.id === 'persistence') ? 38 : 24
+  // Reserve two compact, responsive status lines without overlapping message text.
   return (
     <motion.div
       className="chat-activity-slot"
       initial={false}
-      animate={{ height: items.length > 0 ? (items.some(item => item.id === 'persistence') ? 28 : 12) : 0, opacity: items.length > 0 ? 1 : 0 }}
+      animate={{ height: activityRows, opacity: items.length > 0 ? 1 : 0 }}
       transition={{ duration: 0.22, ease: [0.4, 0, 0.2, 1] }}
     >
       <ActivityStrip items={items} />

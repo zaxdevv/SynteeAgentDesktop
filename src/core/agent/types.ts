@@ -207,6 +207,7 @@ export interface AgentCallbacks {
     success: boolean
     results: Array<{
       source: string
+      sourceId?: string
       title: string | null
       content: string
       score: number

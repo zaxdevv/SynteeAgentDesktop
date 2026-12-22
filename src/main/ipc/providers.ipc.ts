@@ -6,6 +6,7 @@ import { getCatalogModel, getExactCatalogModel, inferSpeed, getCatalogStatus, ty
 import { getGatewayModelsCache, GATEWAY_PROVIDER_ID } from '../../core/tokens/gatewayModelsCache'
 import { isOpencodeProvider } from '../../shared/constants'
 import { listProviderModels } from '../services/providerModels'
+import { parseChatBody } from '../../shared/modelEndpoint'
 import type { ListedModel } from '../services/modelList'
 import { fetchCodexModels } from '../services/codexAuth'
 import { getGatewayApiUrl } from '../services/gatewayClient'
@@ -340,6 +341,7 @@ export function registerProviderIPC(store: Store): void {
   ipcMain.handle('providers:getAll', () => store.get('providers', []) as Provider[])
 
   ipcMain.handle('providers:save', (_e, provider: Provider) => {
+    if (provider.type === 'custom') parseChatBody(provider)
     if (provider.id === GATEWAY_PROVIDER_ID && isSynteeGatewayRemoved(store)) {
       throw new Error('Syntee Gateway удалён. Восстановите его во вкладке провайдеров.')
     }

@@ -542,6 +542,9 @@ parentPort?.on('message', async (msg: Record<string, unknown>) => {
       const persistenceData = workerData as Record<string, unknown>
       if (!incognito && !isSubAgent && typeof persistenceData.taskGeneration === 'string') {
         agent.taskGeneration = persistenceData.taskGeneration
+        if (typeof persistenceData.persistenceStartedAt === 'number' && Number.isSafeInteger(persistenceData.persistenceStartedAt)) {
+          agent.persistenceStartedAt = persistenceData.persistenceStartedAt
+        }
       }
       // The main send handler validates the checkpoint and restores the original user input.
       if (typeof persistenceData.persistenceCheckpointId === 'string') {

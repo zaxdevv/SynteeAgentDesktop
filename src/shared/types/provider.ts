@@ -25,6 +25,8 @@ export interface ModelCatalogOptions {
   nameField?: string
 }
 
+export type JsonCapability = 'unsupported' | 'object' | 'schema' | 'strict_schema' | 'unknown'
+
 export interface Provider {
   id: string               // уникальный slug: 'openai', 'my-custom-1'
   type: ProviderType
@@ -44,6 +46,10 @@ export interface Provider {
   /** Optional custom OpenAI-compatible chat route. Never reuse a public catalog's auth implicitly. */
   chatEndpoint?: string
   chatAuth?: Exclude<ModelCatalogOptions['auth'], 'auto'>
+  /** Extra Chat Completions fields, never reused for model discovery or authentication. */
+  chatBody?: string
+  /** Explicit structured-output support of a custom chat endpoint, not a forced response mode. */
+  jsonCapability?: JsonCapability
   modelAliases?: Record<string, string>
   /** Провайдер работает без API-ключа (анонимный, шлёт Bearer public). */
   anonymous?: boolean

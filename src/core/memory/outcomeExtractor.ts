@@ -94,9 +94,10 @@ export async function extractOutcomesFromLogs(
     await aiClient.streamChat(
       [{ role: 'user', content: prompt }],
       {
+        jsonOutput: 'object',
         onToken: (t) => { raw += t },
         onDone: () => {},
-        onError: () => {},
+        onError: error => { throw error },
       },
       'memory',
       OUTCOME_SYSTEM_PROMPT,

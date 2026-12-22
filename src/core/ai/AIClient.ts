@@ -25,6 +25,7 @@ import { currentChatId, observeAIRequest, cacheReadTokensOf, cacheWriteTokensOf,
 import type { RealUsage } from '../tokens/usageTracker'
 import { randomUUID } from 'node:crypto'
 import { KeyFailover } from './keyFailover'
+import { chatJsonFields, chatSampling, jsonRejection, parseToolObject, type JsonOutput } from './providerJson'
 import { localInferenceUrl, localSampling, type LocalInferenceSettings } from '../../shared/localInference'
 
 // ── Gateway token holder + refresher (ретрай на 401) ────────────────────────
@@ -149,6 +150,8 @@ function codexHeaders(accountId: string | null): Record<string, string> {
 }
 
 export interface StreamCallbacks {
+  /** Internal structured tasks only, never inferred from user text. */
+  jsonOutput?: JsonOutput
   onToken: (token: string) => void
   onDone: (fullText: string) => void
   onError: (error: Error) => void
@@ -177,6 +180,9 @@ export interface ModelOverride {
   providerId?: string
   modelId?: string
   reasoningValue?: string
+  jsonOutput?: JsonOutput
+  /** A bounded pass cannot spend an extra SDK attempt outside its reservation. */
+  bounded?: boolean
 }
 
 type ChatUsage = RealUsage & { totalTokens: number }
@@ -415,7 +421,13 @@ export class AIClient {
   /** Responses-API нужен модели по её провайдеру (фазовый override). */
   private usesResponsesApiForProvider(model: string, provider: Provider | undefined): boolean {
     if (this.responsesOnlyModels.has(this.responsesRouteKey(model, provider))) return true
-    return provider?.type === 'openai-codex'
+    return provider?.type === 'openai-codex' || (model.startsWith('muse-spark') && isOpencodeProvider(provider?.id))
+  }
+
+  /** Metadata only: do not advance round-robin a second time to build a request. */
+  private providerForRole(role: string): Provider | undefined {
+    const id = (this.store.get('modelAssignments') as ModelAssignment[] | undefined)?.find(item => item.role === role)?.providerId
+    return (this.store.get('providers') as Provider[] | undefined)?.find(item => item.id === id && item.enabled && item.baseUrl)
   }
 
   /**
@@ -785,6 +797,9 @@ export class AIClient {
     let retried401 = false
     // Usage текущего запроса — ровно один onUsage на вызов модели (см. ниже).
     let requestUsage: ChatUsage | null = null
+    const provider = this.providerForRole(modelType)
+    const format = chatJsonFields(provider, model, callbacks.jsonOutput)
+    const sampling = chatSampling(provider, model, DEFAULT_MAX_TOKENS, temperatureOverride ?? DEFAULT_TEMPERATURE)
     const deadlineMs = Date.now() + OVERALL_TIMEOUT_MS
 
     while (attempt <= this.maxRetries) {
@@ -796,8 +811,8 @@ export class AIClient {
           messages: allMessages,
           stream: true,
           stream_options: { include_usage: true },
-          temperature: temperatureOverride ?? DEFAULT_TEMPERATURE,
-          max_tokens: DEFAULT_MAX_TOKENS,
+          ...sampling,
+          ...format,
           ...reasoningExtra,
         }, { signal, maxRetries: 0 })
 
@@ -870,12 +885,11 @@ export class AIClient {
         finishThinking()
 
         // Фоллбэк: стрим дал 0 токенов
-        if (!fullText && !thinkingStartMs && !requestUsage?.completionTokens && !signal?.aborted) {
+        if (!fullText && !thinkingStartMs && !requestUsage?.completionTokens && !signal?.aborted && !callbacks.jsonOutput) {
           const res = await (client.chat.completions.create as any)({
             model, messages: allMessages, stream: false,
-            temperature: temperatureOverride ?? DEFAULT_TEMPERATURE,
-            max_tokens: DEFAULT_MAX_TOKENS,
-          }, { signal })
+            ...sampling, ...reasoningExtra,
+          }, { signal, maxRetries: 0 })
           fullText = extractReasoningText(res.choices[0]?.message?.content || res.choices[0]?.message?.refusal)
           if (fullText) callbacks.onToken(fullText)
           const u = res.usage as { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined
@@ -902,6 +916,8 @@ export class AIClient {
           callbacks.onDone(fullText ?? '')
           return
         }
+        const rejection = jsonRejection(err, model, format)
+        if (rejection && !receivedOutput && !requestUsage) { callbacks.onError(rejection); return }
         if (receivedOutput || requestUsage) {
           if (requestUsage) callbacks.onUsage?.(requestUsage)
           callbacks.onError(new Error('Поток прерван. Ответ уже начался, повторная отправка отключена.'))
@@ -1009,9 +1025,11 @@ export class AIClient {
     messages: ChatMessage[],
     modelType: 'main' | 'fast' | 'memory' | 'summary' | 'router' | 'emotion' = 'fast',
     systemPrompt?: string,
-    opts?: { model?: string; maxTokens?: number },
+    opts?: { model?: string; maxTokens?: number; jsonOutput?: JsonOutput },
   ): Promise<string> {
     const model = opts?.model || this.getModel(modelType)
+    const provider = this.providerForRole(modelType)
+    const format = chatJsonFields(provider, model, opts?.jsonOutput)
     let client = await this.getClientForRoleAsync(modelType)
     const allMessages: OpenAI.Chat.ChatCompletionMessageParam[] = []
     if (systemPrompt) allMessages.push({ role: 'system', content: systemPrompt })
@@ -1047,12 +1065,21 @@ export class AIClient {
       try {
         const res = await client.chat.completions.create({
           model, messages: allMessages, stream: false,
-          temperature: 0.3, max_tokens: opts?.maxTokens ?? 1024,
+          ...chatSampling(provider, model, opts?.maxTokens ?? 1024, 0.3),
+          ...format,
           ...reasoningExtra,
         })
-        return res.choices[0]?.message?.content || ''
+        const choice = res.choices[0]
+        if (opts?.jsonOutput && (choice?.message?.refusal || choice?.message?.tool_calls?.length
+          || !choice?.message?.content?.trim() || (choice.finish_reason && choice.finish_reason !== 'stop'))) {
+          throw new Error('Вместо полного JSON провайдер вернул отказ, вызов инструмента или неполный ответ.')
+        }
+        return choice?.message?.content || ''
       } catch (err: unknown) {
+        const rejection = jsonRejection(err, model, format)
+        if (rejection) throw rejection
         const error = err as { status?: number; message?: string }
+        if (opts?.jsonOutput && !error.status) throw err
         if (error?.status === 429) {
           if (Date.now() >= deadlineMs) {
             throw new Error(`Overall AI response wait time exceeded (${Math.round(OVERALL_TIMEOUT_MS / 1000)}s). Try again later or switch provider.`)
@@ -1116,22 +1143,33 @@ export class AIClient {
     if (systemPrompt) msgs.push({ role: 'system', content: systemPrompt })
     msgs.push(...messages)
     const MAX_ROUNDS = 8
+    const allowed = new Set(tools.map(tool => tool.function.name))
+    const seen = new Set<string>()
+    const sampling = chatSampling(this.providerForRole(modelType), model, opts?.maxTokens ?? 2048)
     for (let round = 0; round < MAX_ROUNDS; round++) {
       const resp = await client.chat.completions.create({
         model,
         messages: msgs,
-        tools: tools as OpenAI.Chat.ChatCompletionTool[],
-        tool_choice: 'auto',
-        max_tokens: opts?.maxTokens ?? 2048,
-      })
+        ...(tools.length ? { tools, tool_choice: 'auto' as const } : {}),
+        ...sampling,
+      }, { maxRetries: 0 })
       const choice = resp.choices?.[0]
       const toolCalls = choice?.message?.tool_calls
+      if (choice?.finish_reason === 'length' || choice?.finish_reason === 'content_filter') {
+        throw new Error('Провайдер прервал ответ. Инструменты из этого ответа не запускались.')
+      }
       if (toolCalls?.length) {
+        // Preflight the whole round before a single plugin callback can have side effects.
+        const batch = toolCalls.map(call => {
+          if (call?.type !== 'function' || typeof call.id !== 'string' || !call.id.trim()
+            || seen.has(call.id) || !allowed.has(call.function?.name)) {
+            throw new Error('Неизвестный или повторный вызов инструмента. Раунд отклонён.')
+          }
+          seen.add(call.id)
+          return { call, args: parseToolObject(call.function.arguments) }
+        })
         msgs.push(choice.message)
-        for (const call of toolCalls) {
-          if (call.type !== 'function') continue
-          let args: Record<string, unknown> = {}
-          try { args = JSON.parse(call.function.arguments || '{}') as Record<string, unknown> } catch { /* пустые args */ }
+        for (const { call, args } of batch) {
           let result: unknown
           try {
             result = await execTool(call.function.name, args)
@@ -1260,8 +1298,7 @@ export class AIClient {
       model,
       instructions: typeof systemMsg?.content === 'string' ? systemMsg.content : undefined,
       input,
-      tools: responsesTools,
-      tool_choice: 'auto',
+      ...(responsesTools.length ? { tools: responsesTools, tool_choice: 'auto' } : {}),
       stream: true,
       // Reasoning-модели сжигают бюджет на скрытые рассуждения → запас.
       // Бэкенд Codex не принимает max_output_tokens и требует store:false.
@@ -1277,10 +1314,11 @@ export class AIClient {
     let thinkingStartMs = 0
     let thinkingDoneSent = false
     let hasToolCalls = false
-    let tcIndex = 0
-    // item_id (responses) → { index, call } для сбора аргументов по дельтам
-    const callByItemId = new Map<string, { index: number; call: { id: string; name: string; arguments: string } }>()
-    const calls: Array<{ id: string; name: string; arguments: string }> = []
+    let completed = false
+    // item_id associates argument snapshots with the original call_id.
+    type ResponseCall = { id: string; name: string; arguments: string }
+    const callByItemId = new Map<string, ResponseCall>()
+    const calls: ResponseCall[] = []
 
     for await (const event of stream) {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
@@ -1298,21 +1336,38 @@ export class AIClient {
           reasoning += event.delta
           cb.onThinkingToken?.(event.delta)
           break
-        case 'response.output_item.added': {
-          const item = (event as AnyItem).item
-          if (item?.type === 'function_call') {
-            hasToolCalls = true
-            const call = { id: item.call_id ?? item.id ?? '', name: item.name ?? '', arguments: '' }
-            callByItemId.set(item.id, { index: tcIndex, call })
-            calls.push(call)
-            if (call.name) cb.onToolCallStarted?.(tcIndex, call.name)
-            tcIndex++
+        case 'response.output_item.added':
+        case 'response.output_item.done': {
+          const item = event.item
+          if (item?.type !== 'function_call') break
+          const id = item.call_id ?? item.id
+          const itemId = item.id ?? id
+          const existing = callByItemId.get(itemId)
+          if (existing) {
+            if (event.type !== 'response.output_item.done' || id !== existing.id || item.name !== existing.name) {
+              throw new Error('Responses API: повторный или противоречивый вызов инструмента.')
+            }
+            if (typeof item.arguments === 'string') existing.arguments = item.arguments
+            break
           }
+          if (!id || !item.name || calls.some(call => call.id === id)) {
+            throw new Error('Responses API: нет имени или уникального ID инструмента.')
+          }
+          hasToolCalls = true
+          const call = { id, name: item.name, arguments: item.arguments ?? '' }
+          callByItemId.set(itemId, call)
+          calls.push(call)
+          cb.onToolCallStarted?.(calls.length - 1, call.name)
           break
         }
-        case 'response.function_call_arguments.delta': {
-          const entry = callByItemId.get((event as AnyItem).item_id)
-          if (entry) entry.call.arguments += (event as AnyItem).delta ?? ''
+        case 'response.function_call_arguments.delta':
+        case 'response.function_call_arguments.done': {
+          const entry = callByItemId.get(event.item_id)
+          const final = event.type === 'response.function_call_arguments.done'
+          const fragment = final ? event.arguments : event.delta
+          if (!entry || typeof fragment !== 'string') throw new Error('Responses API: аргументы JSON без соответствующего вызова.')
+          // done contains a complete snapshot, not another delta.
+          entry.arguments = final ? fragment : entry.arguments + fragment
           break
         }
         case 'response.incomplete':
@@ -1321,6 +1376,8 @@ export class AIClient {
           if (usage?.input_tokens != null) {
             cb.onUsage?.(usage.input_tokens, usage.output_tokens ?? 0, cacheReadTokensOf(usage), cacheWriteTokensOf(usage))
           }
+          if (event.type === 'response.incomplete') throw new Error('Responses API: ответ не завершён, инструменты не запускались.')
+          completed = true
           break
         }
         case 'response.failed':
@@ -1335,13 +1392,12 @@ export class AIClient {
       cb.onThinkingDone?.(Date.now() - thinkingStartMs)
     }
 
-    const tool_calls = calls.length > 0
-      ? calls.map(tc => ({
-          id: tc.id,
-          type: 'function',
-          function: { name: tc.name, arguments: tc.arguments || '{}' },
-        }))
-      : undefined
+    signal?.throwIfAborted()
+    if (!completed) throw new Error('Responses API: поток оборвался до завершения ответа. Повтор отключён.')
+    const tool_calls = calls.length ? calls.map(tc => {
+      parseToolObject(tc.arguments)
+      return { id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments } }
+    }) : undefined
 
     return {
       content,
@@ -1396,6 +1452,7 @@ export class AIClient {
       ? this.getProviderInfoExplicit(override.providerId)
       : this.getProviderInfoForRole(resolvedRole)
     if (override?.providerId && !providerInfo) {
+      if (override.bounded) throw new Error('Провайдер выбранной модели чата недоступен. Другая модель не использовалась.')
       throw new Error(
         `Orchestration: provider "${override.providerId}" is not available (disabled, missing base URL or API key). `
         + 'Fix the orchestration model selection — no fallback provider is used.',
@@ -1537,11 +1594,13 @@ export class AIClient {
       ? this.observeClient(new OpenAI({
           apiKey: isGateway ? gatewayToken! : isCodex ? codexToken! : providerInfo.apiKey,
           baseURL: sdkBaseUrl(providerInfo.provider),
-          ...(providerInfo.provider.type === 'custom' ? { maxRetries: 0 } : {}),
+          ...(providerInfo.provider.type === 'custom' || override?.bounded ? { maxRetries: 0 } : {}),
           defaultHeaders: isCodex
             ? { ...this.identityHeaders(), ...codexHeaderExtras }
             : this.providerHeaders(providerInfo.provider),
-          fetch: local ? (url, init) => fetch(url as string | URL, { ...init, redirect: 'error' } as RequestInit)
+          // A local output cap must not bypass a custom provider's POST path, auth or JSON fields.
+          fetch: local && providerInfo.provider.type !== 'custom'
+            ? (url, init) => fetch(url as string | URL, { ...init, redirect: 'error' } as RequestInit)
             : isGateway || isCodex ? undefined : this.keyFailover.forProvider(providerInfo.provider, providerInfo.apiKey),
         }), providerInfo.provider.id, resolvedRole, false, providerInfo.provider.type)
       : this.client
@@ -1585,6 +1644,7 @@ export class AIClient {
     // при Abort/ошибке после получения пакета; сбрасывается на каждой попытке,
     // иначе ретрай сложил бы usage двух запросов в один.
     let usageOfRequest: ChatUsage | null = null
+    const format = chatJsonFields(providerInfo?.provider, model, tools.length ? undefined : override?.jsonOutput)
     const maxAttempts = 5
     const deadlineMs = Date.now() + OVERALL_TIMEOUT_MS
     while (attempt < maxAttempts) {
@@ -1599,11 +1659,11 @@ export class AIClient {
           stream: true,
           stream_options: { include_usage: true },
           ...this.promptCacheKeyParam(providerInfo?.provider, model),
-          temperature,
-          max_tokens: maxTokens,
+          ...chatSampling(providerInfo?.provider, model, maxTokens, temperature),
+          ...format,
           ...(providerInfo?.provider.type === 'llama-cpp' && typeof local?.cachePrompt === 'boolean' ? { cache_prompt: local.cachePrompt } : {}),
           ...reasoningExtra,
-        }, { signal })
+        }, { signal, maxRetries: 0 })
         console.log('[AIClient] stream opened, reading chunks...')
 
         let content = ''
@@ -1624,7 +1684,14 @@ export class AIClient {
             }
             usageOfRequest = mergeChatUsage(usageOfRequest, usage)
           }
-          const delta = chunk.choices?.[0]?.delta
+          const choice = chunk.choices?.[0]
+          const delta = choice?.delta
+          if (override?.jsonOutput && (delta?.refusal || delta?.tool_calls?.length || (choice?.finish_reason && choice.finish_reason !== 'stop'))) {
+            throw new Error('Вместо полного JSON провайдер вернул отказ, вызов инструмента или неполный ответ.')
+          }
+          if (choice?.finish_reason === 'length' && (hasToolCalls || delta?.tool_calls?.length)) {
+            throw new Error('Провайдер обрезал JSON аргументов инструмента. Действия не выполнялись.')
+          }
           if (!delta) continue
 
           // Keep the text once, without retaining every individual chunk.
@@ -1709,6 +1776,8 @@ export class AIClient {
       } catch (err: unknown) {
         const error = err as { status?: number; statusCode?: number; code?: string; name?: string; message?: string }
         const realStatus = error?.status ?? error?.statusCode ?? 0
+        const rejection = !receivedOutput && !usageOfRequest && !signal?.aborted && jsonRejection(err, model, format)
+        if (rejection) throw rejection
         console.log('[AIClient] chatWithTools CATCH: status=%s statusCode=%s name=%s msg=%s (attempt=%d/%d)',
           error?.status ?? '—', error?.statusCode ?? '—', error?.name ?? '—',
           (error?.message ?? String(err)).slice(0, 200), attempt + 1, maxAttempts)

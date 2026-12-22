@@ -90,9 +90,11 @@ export async function chatWithToolsAnthropic(
 
   while (attempt < maxAttempts) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    let streamOpened = false
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const stream = await (client.messages.create as any)(params, { signal })
+      const stream = await (client.messages.create as any)(params, { signal, maxRetries: 0 })
+      streamOpened = true
 
       let content = ''
       let reasoning = ''
@@ -270,8 +272,8 @@ export async function chatWithToolsAnthropic(
 
     } catch (err: unknown) {
       const error = err as { status?: number; code?: string; name?: string; message?: string }
-      // AbortError — не ретраим, бросаем сразу
-      if (error?.name === 'AbortError' || signal?.aborted) throw err
+      // An accepted stream may have delivered text or tool calls. Never start it over.
+      if (streamOpened || error?.name === 'AbortError' || signal?.aborted) throw err
       // 429 Rate limit — ретраим с backoff + уведомляем
       if (error?.status === 429) {
         const delay = backoffDelay(attempt)
@@ -282,7 +284,7 @@ export async function chatWithToolsAnthropic(
         if (Date.now() >= deadlineMs) {
           throw new Error(`Overall AI response wait time exceeded (${Math.round(OVERALL_TIMEOUT_MS / 1000)}s). Try again later or switch provider.`)
         }
-        await sleep(delay)
+        await sleep(delay, signal)
         attempt++
         continue
       }
@@ -300,7 +302,7 @@ export async function chatWithToolsAnthropic(
         if (Date.now() >= deadlineMs) {
           throw new Error(`Overall AI response wait time exceeded (${Math.round(OVERALL_TIMEOUT_MS / 1000)}s). Try again later or switch provider.`)
         }
-        await sleep(delay)
+        await sleep(delay, signal)
         attempt++
         continue
       }

@@ -113,6 +113,23 @@ test('a default subagent starts with fresh context, forwards mini-agent events a
   assert.equal(timers.size, 0)
 })
 
+test('duplicate agent ID cannot replace the live record or create another worker', async () => {
+  const { workers, result, agentManager } = startSubagent(undefined)
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    const existing = agentManager.get('a1')
+    const duplicate = await agentManager.spawn({
+      id: 'a1', chatId: 'other', parentId: 'other-run', task: 'Duplicate', isolation: 'none', storeData: {},
+    })
+    assert.match(duplicate.error, /ID уже зарегистрирован/)
+    assert.equal(agentManager.get('a1'), existing)
+    assert.equal(workers.length, 1)
+  } finally {
+    agentManager.cancel('a1')
+    await result
+  }
+})
+
 test('a configured overall timeout reports the actual limit and clears timers', async () => {
   const { timers, result, agentManager } = startSubagent(15)
   await new Promise(resolve => setImmediate(resolve))

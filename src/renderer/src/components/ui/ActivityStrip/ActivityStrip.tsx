@@ -39,7 +39,7 @@ export default function ActivityStrip({ items }: { items: ActivityItem[] }) {
           {items.map(it => (
             <div
               key={it.id}
-              className={`activity-strip-item activity-strip-item--${it.state}`}
+              className={`activity-strip-item activity-strip-item--${it.state}${it.id === 'persistence' ? ' activity-strip-item--persistence' : ''}`}
               title={it.detail ? `${it.label} · ${it.detail}` : it.label}
             >
               {it.state === 'busy' && <span className="activity-strip-spinner" />}

@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, memo, useCallback, KeyboardEvent } from 'react'
+import { useState, useRef, useEffect, useLayoutEffect, memo, useCallback, KeyboardEvent } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import ApprovalModeSelector from '../ApprovalModeSelector/ApprovalModeSelector'
 import ContextRing from '../ContextRing/ContextRing'
@@ -397,12 +397,17 @@ function ChatInput({
   // Таймер уже сработал → keyup не должен отправлять второй раз.
   const enterSteerFired = useRef(false)
 
-  useEffect(() => {
-    if (enterHoldTimer.current !== null) clearTimeout(enterHoldTimer.current)
-    enterHoldTimer.current = null
+  // A held key belongs to a single draft and generation. Invalidate it on commit,
+  // before the old timer can run against the next chat or a replaced draft.
+  useLayoutEffect(() => {
+    if (enterHoldTimer.current !== null) {
+      clearTimeout(enterHoldTimer.current)
+      enterHoldTimer.current = null
+      setEnterHold(false)
+    }
     enterHoldChatRef.current = chatId
     enterSteerFired.current = false
-  }, [chatId])
+  }, [chatId, isGenerating, disabled, clearDraftToken, liveText, orchestration])
 
   useEffect(() => {
     window.syntee.agent.getSettings().then((s: { approvalMode: ApprovalMode }) => {
@@ -1100,47 +1105,39 @@ function ChatInput({
       // (AgentConfirmDialog ловит тот же keydown на window и вызывает
       // respond), а не отправляет набранный в инпуте текст.
       if (document.querySelector('.agent-confirm-overlay')) return
-      // §steer — удержание Enter = внедрить реплику в контекст работающего
-      // агента (клавиатурный аналог удержания кнопки отправки). Условия те же:
-      // есть текст или вложения, идёт генерация — то есть обычный Enter ушёл
-      // бы в очередь. Отправку НЕ делаем сразу: ждём keyup (короткое нажатие)
-      // либо порога STEER_HOLD_MS (внедрение).
+      // One physical press must not change from hold to normal send when a run ends.
+      if (e.repeat || enterHoldTimer.current !== null) return
       const canSteerKeyboard = !!onSteer &&
         !orchestration &&
         (!!stripAttachTokens(liveText).trim() || attachments.length > 0) &&
         !!isGenerating
       if (canSteerKeyboard) {
-        // Автоповтор удержания не должен перезапускать таймер.
-        if (e.repeat || enterHoldTimer.current !== null) return
         enterSteerFired.current = false
         enterHoldChatRef.current = chatId
         setEnterHold(true)
-        enterHoldTimer.current = window.setTimeout(() => {
+        const timer = window.setTimeout(() => {
+          if (enterHoldTimer.current !== timer) return
           enterHoldTimer.current = null
           setEnterHold(false)
-          // The draft/chat may have changed while Enter was held. Never steer
-          // a different conversation or a newly disabled composer with stale text.
-          if (enterHoldChatRef.current !== chatId || disabled || !isGenerating) {
-            enterSteerFired.current = false
-            return
-          }
+          if (enterHoldChatRef.current !== chatId || disabled || !isGenerating || document.querySelector('.agent-confirm-overlay')) return
           enterSteerFired.current = true
           handleSteer()
         }, STEER_HOLD_MS)
+        enterHoldTimer.current = timer
         return
       }
       handleSend()
     }
   }
 
-  // §steer — keyup Enter: короткое нажатие отправляет как обычно, удержание
-  // уже сработало в таймере (флаг не даёт отправить второй раз).
+  // Only release the original hold into its own chat, never a new draft.
   const handleKeyUp = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== 'Enter') return
     if (enterHoldTimer.current !== null) {
       clearTimeout(enterHoldTimer.current)
       enterHoldTimer.current = null
       setEnterHold(false)
+      if (enterHoldChatRef.current !== chatId || !isGenerating || document.querySelector('.agent-confirm-overlay')) return
       if (!enterSteerFired.current) handleSend()
       return
     }

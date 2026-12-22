@@ -176,6 +176,7 @@ async function main() {
 
     const { analyzeImageFile } = loadTS('src/core/tools/image.ts', {
       openai: { default: class {} }, '../ai/AIClient': {}, '../ai/visionSupport': vision,
+      '../ai/opencodeGo': { goGenerationHeaders: () => ({}) },
       '../../shared/constants': {}, '../../shared/mentions': mentions,
       '../../shared/imageFormat': imageFormat,
       './_shared': { resolveToolPath: (p, cwd) => path.resolve(cwd || root, p) },
@@ -281,14 +282,18 @@ async function main() {
       openai: { default: class {} }, '@anthropic-ai/sdk': { default: class {} },
       '../../shared/reasoningModels': { responsesReasoningParam: () => ({}) },
       '../tokens/gatewayModelsCache': {}, '../tokens/modelCatalog': {},
-      '../../shared/roundRobin': {}, '../../shared/constants': {},
+      '../../shared/roundRobin': {}, '../../shared/constants': loadTS('src/shared/constants.ts'),
+      '../../shared/modelEndpoint': loadTS('src/shared/modelEndpoint.ts'),
+      '../../shared/localInference': loadTS('src/shared/localInference.ts'),
+      './requestUsage': {}, './keyFailover': {}, './opencodeGo': {},
       './anthropicConverters': { isAnthropicProvider: p => p.type === 'anthropic' },
-      './shared': { DEFAULT_TEMPERATURE: 0, DEFAULT_MAX_TOKENS: 4096, OVERALL_TIMEOUT_MS: 10000, extractReasoningText: () => '', log: () => {} },
+      './shared': loadTS('src/core/ai/shared.ts', { '../logger': { log() {} } }),
       './anthropicNative': { chatWithToolsAnthropic: async (_c, messages) => {
         nativeCalled = true
         assert.equal(messages[2].content[0].type, 'image_url')
         return { content: 'native' }
       } },
+      './providerJson': loadTS('src/core/ai/providerJson.ts'),
       './toolImageMessages': toolImageMessages, '../tokens/usageTracker': {},
       './toolCallHistory': { repairToolCallHistory: (messages) => messages },
       './mediaSupport': { resolveMediaTransport: () => 'unsupported', requestMediaAnalysis: async () => '' },
@@ -300,15 +305,19 @@ async function main() {
     ai.usesResponsesApi = () => false
     const fakeStream = async function* () { yield { choices: [{ delta: { content: 'ok' } }] } }
     let chatPayload
-    ai.client = { chat: { completions: { create: async payload => { chatPayload = payload; return fakeStream() } } } }
+    ai.observeClient = client => client
+    ai.defaultClient = { chat: { completions: { create: async payload => { chatPayload = payload; return fakeStream() } } } }
     const chatResult = await ai.chatWithTools(source, [])
     assert.equal(chatResult.content, 'ok')
     assert.equal(typeof chatPayload.messages[2].content, 'string')
     assert.equal(chatPayload.messages.at(-1).content[1].type, 'image_url')
     assert.equal(JSON.stringify(source), before)
     let responsePayload
-    const client = { responses: { create: async payload => { responsePayload = payload; return (async function* () {})() } } }
-    await ai.chatWithToolsViaResponses(client, 'test', source, [], undefined, 4096, {}, {})
+    const client = { responses: { create: async payload => {
+      responsePayload = payload
+      return (async function* () { yield { type: 'response.completed' } })()
+    } } }
+    await ai.chatWithToolsViaResponses(client, 'test', source, [], undefined, 4096, {}, false, {})
     const outputs = responsePayload.input.filter(i => i.type === 'function_call_output')
     assert.equal(outputs[0].output, 'question')
     assert.equal(outputs[1].output, 'file text')
@@ -341,6 +350,7 @@ async function main() {
       './gatewayModelsCache': { getGatewayModelsCache: () => null, GATEWAY_PROVIDER_ID: 'syntee-gateway' },
       './ModelPricing': { getModelPrice: () => null },
       '../../shared/data/builtinModels': { BUILTIN_MODELS: [] },
+      '../../shared/contextUsage': loadTS('src/shared/contextUsage.ts'),
       '../../shared/imageFormat': imageFormat,
     })
     const tokenImagePart = { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }

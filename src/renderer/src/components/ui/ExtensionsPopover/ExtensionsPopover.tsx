@@ -1444,16 +1444,14 @@ function McpCatalog({
   projectId?: string
   onInstalled?: (chatId: string, projectId: string | undefined, userMsg: Message) => void
 }): JSX.Element {
-  void onInstallRequest
   const [query, setQuery] = useState('')
   const [remoteTriggered, setRemoteTriggered] = useState(false)
-  const [remoteQuery, setRemoteQuery] = useState('')
-  const [remoteReady, setRemoteReady] = useState(false)
-  const [remoteRequestError, setRemoteRequestError] = useState<string | null>(null)
-  const remoteRequestRef = useRef(0)
+  const remoteQuery = useExtensionsStore(s => s.mcpCatalogSearch)
+  const currentSearch = remoteTriggered && remoteQuery === query
   const results = useExtensionsStore(s => s.mcpCatalogResults)
+  const remoteResults = currentSearch ? results : []
   const loading = useExtensionsStore(s => s.mcpCatalogLoading)
-  const error = useExtensionsStore(s => s.mcpCatalogError)
+  const remoteError = useExtensionsStore(s => currentSearch ? s.mcpCatalogError : null)
   const cursor = useExtensionsStore(s => s.mcpCatalogCursor)
   const search = useExtensionsStore(s => s.searchMcpCatalog)
   const cancelSearch = useExtensionsStore(s => s.cancelMcpCatalogSearch)
@@ -1496,26 +1494,23 @@ function McpCatalog({
     onInstallRequest(fakeServer, { type: 'package', package: fakePackage })
   }
 
-  // Remote поиск — ТОЛЬКО по кнопке. Не запускаем автоматически при вводе.
+  // Only an explicit click starts a registry request. The store owns its query and generation.
   const triggerRemoteSearch = () => {
-    setRemoteQuery(q)
     setRemoteTriggered(true)
-    search(query)
+    void search(query)
   }
-
-
 
   return (
     <div className="ext-catalog">
       <div className="ext-catalog-header">
-        <button className="ext-action-btn" onClick={onBack}>
+        <button className="ext-action-btn" onClick={() => { if (loading) cancelSearch(); onBack() }}>
           <AppIcon name="chevronLeft" size="xs" />
           Назад
         </button>
         <input
           className="ext-catalog-search"
           value={query}
-onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); setRemoteQuery(''); cancelSearch() }}
+          onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); if (loading) cancelSearch() }}
           placeholder="Поиск MCP-серверов…"
           autoFocus
         />
@@ -1584,18 +1579,18 @@ onChange={e => { setQuery(e.target.value); setRemoteTriggered(false); setRemoteQ
       )}
 
       {/* Remote: результаты из официального реестра */}
-      {remoteTriggered && (
+      {currentSearch && (
         <>
           <div className="ext-curated-title ext-curated-title--mt">
             <AppIcon name="globe" size="sm" tone="muted" />
             Из реестра MCP
           </div>
           {remoteError ? (
-            <div className="ext-empty">
+            <div className="ext-empty" role="alert">
               <AppIcon name="alertCircle" size="lg" tone="danger" />
-              <div className="ext-empty-extra">{error}</div>
+              <div className="ext-empty-extra">{remoteError}</div>
               <div className="ext-empty-extra-btn">
-                <button className="ext-action-btn" onClick={() => search(query)}>Повторить</button>
+                <button className="ext-action-btn" onClick={() => cursor ? loadMore() : search(query)}>Повторить</button>
               </div>
             </div>
           ) : loading && remoteResults.length === 0 ? (

@@ -35,7 +35,7 @@ export type CompleteFn = (
   messages: Array<{ role: 'user' | 'assistant'; content: string }>,
   modelType: 'fast' | 'main',
   systemPrompt?: string,
-  opts?: { maxTokens?: number },
+  opts?: { maxTokens?: number; jsonOutput?: 'object' },
 ) => Promise<string>
 
 const DEFAULT_MAX_CHARS = 24_000
@@ -213,7 +213,7 @@ export function makeGoalJudge(complete: CompleteFn, modelType: 'fast' | 'main' =
         [{ role: 'user', content: userContent }],
         modelType,
         GOAL_EVALUATOR_SYSTEM_PROMPT,
-        { maxTokens: 400 },
+        { maxTokens: 400, jsonOutput: 'object' },
       )
       const parsed = parseVerdict(raw)
       if (parsed) return parsed

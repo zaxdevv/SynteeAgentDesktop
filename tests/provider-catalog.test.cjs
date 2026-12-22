@@ -161,6 +161,7 @@ function ipcFixture(getModels, catalog = {}) {
   const { registerProviderIPC } = load('src/main/ipc/providers.ipc.ts', {
     electron: { ipcMain: { handle: (name, fn) => { handlers[name] = (...args) => fn(null, ...args) } }, BrowserWindow: { getAllWindows: () => [] } },
     '../../shared/constants': constants,
+    '../../shared/modelEndpoint': route,
     '../../shared/data/builtinModels': { BUILTIN_MODELS: [] },
     '../../core/tokens/modelCatalog': { getCatalogStatus: () => ({ lastFetch: 1 }), getCatalogModel: () => null, getExactCatalogModel: () => null, inferSpeed: () => 'medium', ...catalog },
     '../../core/tokens/gatewayModelsCache': { GATEWAY_PROVIDER_ID: 'gateway' },
@@ -240,6 +241,52 @@ test('proxy metadata never inherits a vendor tariff and keeps explicitly entered
 })
 
 const chatBody = { model: 'real-id', messages: [{ role: 'user', content: 'hello' }], stream: true, stream_options: { include_usage: true } }
+
+test('custom chat JSON survives real SDK serialization for stream, non-stream and negotiated fallback, not catalog requests', async () => {
+  const extra = { top_p: 0.8, temperature: 0, vendor: { tags: ['Русский', '🧪'], flag: false, value: null } }
+  const provider = { ...p, chatBody: JSON.stringify(extra), modelsEndpoint: '/v1/models', modelsCatalog: { method: 'POST', body: '{"catalog":true}' } }
+  const requests = []
+  const transport = customChatFetch(provider, async (_, init) => {
+    const body = JSON.parse(init.body)
+    const size = new Headers(init.headers).get('content-length')
+    if (size) assert.equal(Number(size), Buffer.byteLength(init.body))
+    requests.push(body)
+    if (body.stream_options) return Response.json({ error: 'unsupported stream_options' }, { status: 422 })
+    return Response.json(reply)
+  }, new Set())
+  const client = new OpenAI({ baseURL: route.sdkBaseUrl(provider), apiKey: 'fixture', fetch: transport, maxRetries: 0 })
+  const messages = [{ role: 'user', content: '{"stream":true,"model":"not-the-model"}' }]
+  const params = { ...chatBody, temperature: 0.7, messages }
+  for await (const packet of await client.chat.completions.create(params)) assert.equal(packet.choices[0].delta.content, 'Answer')
+  await client.chat.completions.create({ model: params.model, messages, stream: false })
+  assert.deepEqual(requests[0], { ...params, ...extra })
+  const retryBody = { ...requests[0] }
+  delete retryBody.stream_options
+  assert.deepEqual(requests[1], retryBody, 'retry should omit stream_options')
+  assert.deepEqual(requests[2], { model: params.model, messages, stream: false, ...extra })
+  assert.equal(route.modelRequest(provider).body, provider.modelsCatalog.body)
+  assert.equal(params.temperature, 0.7)
+})
+
+test('provider IPC validates extra JSON and capability before writes; invalid bodies never reach transport', async () => {
+  const { handlers, data } = ipcFixture(async () => [])
+  const original = structuredClone(data.providers)
+  const invalid = ['null', '[]', '1', '{', '{"n":1e999}', '{"x":{"__proto__":{}}}', '{"x":"' + 'я'.repeat(17000) + '"}',
+    ...['model', 'messages', 'input', 'tools', 'stream', 'stream_options', 'max_tokens', 'max_completion_tokens', 'tool_choice',
+      'reasoning_effort', 'response_format', 'n', 'api_key', 'Authorization'].map(key => JSON.stringify({ [key]: 'fixture-secret' }))]
+  for (const chatBody of invalid) {
+    const invalidProvider = { ...p, chatBody }
+    const safe = error => /JSON/.test(error.message) && !error.message.includes('fixture-secret')
+    assert.throws(() => handlers['providers:save'](invalidProvider), safe)
+    await assert.rejects(async () => customChatFetch(invalidProvider, () => assert.fail('transport called'), new Set())(
+      'https://proxy.example/v1/chat/completions', { body: JSON.stringify({ model: 'm', stream: false }) }), safe)
+  }
+  assert.throws(() => handlers['providers:save']({ ...p, jsonCapability: 'always' }), /JSON/)
+  assert.deepEqual(data.providers, original)
+  handlers['providers:save']({ ...p, chatBody: '{"top_p":0.5}', jsonCapability: 'schema' })
+  assert.equal(data.providers[0].jsonCapability, 'schema')
+  assert.deepEqual(JSON.parse(data.providers[0].chatBody), { top_p: 0.5 })
+})
 const reply = { choices: [{ message: { content: 'Answer', reasoning: 'Reason' } }], usage: { prompt_tokens: 10, completion_tokens: 4 } }
 test('real SDK sends the API ID to a custom POST route, rotates the configured header and consumes JSON once', async () => {
   const provider = { ...p, baseUrl: 'https://proxy.example/v1/chat/completions', chatEndpoint: 'POST /v1/generate',

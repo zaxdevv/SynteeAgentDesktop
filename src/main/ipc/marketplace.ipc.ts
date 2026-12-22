@@ -32,16 +32,15 @@ export function registerMarketplaceIPC(store: Store): void {
   ipcMain.handle('marketplace:searchMcp', async (_e, params: { query: string; limit?: number; cursor?: string }) => {
     // Отменяем предыдущий поиск если он ещё идёт
     mcpSearchAbort?.abort()
-    mcpSearchAbort = new AbortController()
+    const controller = new AbortController()
+    mcpSearchAbort = controller
     try {
-      return await searchMcpServers(params.query ?? '', params.limit ?? 30, params.cursor, mcpSearchAbort.signal)
+      return await searchMcpServers(params.query ?? '', params.limit ?? 30, params.cursor, controller.signal)
     } catch (e) {
-      // AbortError — пользователь нажал "Отмена" или начал новый поиск.
-      // Возвращаем пустой результат вместо throw (чтобы не спамить консоль Electron).
-      if ((e as Error).name === 'AbortError') return { servers: [], nextCursor: undefined }
+      if (controller.signal.aborted) return { servers: [], nextCursor: undefined }
       throw e
     } finally {
-      mcpSearchAbort = null
+      if (mcpSearchAbort === controller) mcpSearchAbort = null
     }
   })
 

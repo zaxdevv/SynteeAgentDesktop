@@ -546,7 +546,7 @@ export default function AssistantsSettingsTab() {
       <Group id="assistants-persistence" icon="clock" title="Persistence Mode"
         note={!loaded ? undefined : !s.enabled ? 'Мини-агенты выключены' : persistence.enabled ? 'Включён' : 'Выключен'}>
         <Field id="persistence-enabled" label="Сохранять ход работы и проверять черновик"
-          description="Для обычных текстовых задач. Первый проход может читать проект и править файлы после подтверждения. Следующие проходы работают только с текстом.">
+          description="Ответ и проверку выполняет модель чата. На все проходы вместе — до 60 секунд. Только на первом проходе агент может читать проект и править файлы после подтверждения.">
           <Toggle aria-label="Persistence Mode" value={persistence.enabled} disabled={locked || !s.enabled}
             onChange={enabled => upd({ persistenceMode: { ...persistence, enabled } })} />
         </Field>
@@ -561,8 +561,8 @@ export default function AssistantsSettingsTab() {
             <Stepper value={persistence.maxPasses} min={1} max={5} disabled={locked || !s.enabled || !persistence.enabled}
               onChange={maxPasses => upd({ persistenceMode: { ...persistence, maxPasses } })} />
           </Field>
-          <Field label="Максимум времени, сек." description="От 5 до 120 секунд от начала исходного запуска, включая время до восстановления.">
-            <Stepper value={Math.floor(persistence.maxDurationMs / 1000)} min={5} max={120} step={5}
+          <Field label="Максимум времени, сек." description="От 5 до 60 секунд на весь ответ, включая проверку. Восстановление не сбрасывает таймер.">
+            <Stepper value={Math.floor(persistence.maxDurationMs / 1000)} min={5} max={60} step={5}
               disabled={locked || !s.enabled || !persistence.enabled}
               onChange={seconds => upd({ persistenceMode: { ...persistence, maxDurationMs: seconds * 1000 } })} />
           </Field>

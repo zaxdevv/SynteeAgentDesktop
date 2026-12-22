@@ -503,6 +503,7 @@ class AgentManager {
     local?: boolean
     onFileSnapshot?: (snapshots: Array<{ path: string; contentBefore: string | null }>) => void
   }): Promise<{ summary: string; error?: string }> {
+    if (this.agents.has(opts.id)) return { summary: '', error: 'Субагент с этим ID уже зарегистрирован.' }
     const maxParallel = this.getMaxParallel()
     const running = this.getRunningCount()
     if (running >= maxParallel) {
@@ -1166,7 +1167,8 @@ resolve({ summary: record.summary, error: record.error })
                   if (ids.length) bumpMemoryHit(ids)
                 } catch (e) { console.warn('[AgentManager] recall feedback failed:', e) }
                 worker.postMessage({ type: 'recall_memory_reply', replyId, success: true, results: results.map(r => ({
-                  source: r.source, title: r.item?.title ?? null, content: r.content, score: r.score,
+                  source: r.source, sourceId: r.sourceId ?? r.item?.id ?? r.messageId,
+                  title: r.item?.title ?? null, content: r.content, score: r.score,
                   kind: r.item?.kind, scope: r.item?.scope, key: r.item?.key ?? null,
                   chatId: r.chatId, chatTitle: r.chatTitle, messageId: r.messageId, role: r.role, date: r.date,
                 })) })

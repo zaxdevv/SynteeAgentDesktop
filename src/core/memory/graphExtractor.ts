@@ -253,9 +253,10 @@ Return JSON with nodes and edges.`
     await aiClient.streamChat(
       [{ role: 'user', content: prompt }],
       {
+        jsonOutput: 'object',
         onToken: (t) => { raw += t },
         onDone: () => {},
-        onError: () => {},
+        onError: error => { throw error },
       },
       'memory',
       GRAPH_EXTRACT_SYSTEM_PROMPT,

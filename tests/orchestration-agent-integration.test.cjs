@@ -210,7 +210,11 @@ function harness(responses, options = {}) {
     '../tools': { runCommand: async () => ({ success: true, output: '' }), TOOL_SCHEMAS: [] },
     '../logger': { log: (...args) => persistedLogs.push(args) },
   })
-  const store = { get: key => options.store?.[key], set: () => {}, delete: () => {}, has: () => false }
+  const values = options.store ?? (options.assistantsSettings?.persistenceMode?.enabled ? {
+    modelAssignments: [{ role: 'main', modelId: 'fixture-chat', providerId: 'fixture-provider' }],
+    providers: [{ id: 'fixture-provider', type: 'custom', baseUrl: 'https://fixture.invalid/v1', enabled: true, chatAuth: 'none' }],
+  } : {})
+  const store = { get: key => values[key], set: () => {}, delete: () => {}, has: () => false }
   const agent = new Agent(store, options.role ?? 'main')
   agent.projectId = options.projectId
   agent.workdir = options.workdir
@@ -679,6 +683,41 @@ const persistenceRuntimeSettings = {
 const persistenceTestApi = loadTsModule('src/core/agent/persistenceMode.ts')
 const checkpointStoreFor = (dir, generation) => new persistenceTestApi.FilePersistenceCheckpointStore(path.join(dir, 'persistence-checkpoints'), generation)
 const acceptDraft = JSON.stringify({ status: 'met', detail: 'Evidence matches.' })
+
+test('Persistence pins the chat provider/model for generation, verification and revised passes; missing provider never falls back', async t => {
+  const userDataPath = fixtureWorkdir(t)
+  const store = {
+    providers: [{ id: 'chat-route', type: 'custom', chatAuth: 'none', baseUrl: 'https://fixture.invalid/v1', enabled: true }],
+    modelAssignments: [{ role: 'main', modelId: 'chat-model', providerId: 'chat-route' }, { role: 'fast', modelId: 'other', providerId: 'other' }],
+  }
+  const base = { userDataPath, chatId: 'selected', taskGeneration: 'selection', assistantsSettings: persistenceRuntimeSettings, store }
+  const h = harness(['draft', JSON.stringify({ status: 'not_met', detail: 'clarify' }), 'revised', acceptDraft], base)
+  await h.run('Check this task')
+  assert.equal(h.done.answer, 'revised')
+  assert.equal(h.calls.length, 4)
+  for (const [i, call] of h.calls.entries()) {
+    assert.equal(call.phaseModelOverride.providerId, 'chat-route')
+    assert.equal(call.phaseModelOverride.modelId, 'chat-model')
+    assert.equal(call.phaseModelOverride.jsonOutput, i % 2 ? 'persistence' : undefined)
+    if (i % 2) assert.equal(call.schemas.length, 0)
+  }
+  store.providers[0].enabled = false
+  const blocked = harness([], { ...base, taskGeneration: 'disabled' })
+  await assert.rejects(blocked.run('Unreachable'), /Persistence Mode/)
+  assert.equal(blocked.calls.length, 0)
+})
+
+test('Persistence never accepts a verdict with tools or a truncated JSON answer', async t => {
+  const userDataPath = fixtureWorkdir(t)
+  const responses = [{ ...toolResponse('unexpected', 'write_file'), content: acceptDraft }, '{"status":"met","detail":"unfinished']
+  for (const [i, response] of responses.entries()) {
+    const h = harness(['draft', response], { userDataPath, chatId: 'selected', taskGeneration: 'invalid-' + i, assistantsSettings: persistenceRuntimeSettings })
+    await h.run('Check this task')
+    assert.equal(h.agent.persistenceStatus, 'failed')
+    assert.equal(h.executedTools.length, 0)
+    assert.match(h.done.answer, /Неподтверждённый/)
+  }
+})
 
 test('Agent starts Persistence only when opted in and admits model calls before sending', async t => {
   const userDataPath = fixtureWorkdir(t)
